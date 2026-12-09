@@ -62,7 +62,7 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 
 ## Sidebar cues (GitHub color coding)
 
-- **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `●` in review (blue) · `✓` done/closed (purple)
+- **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `◕` in review (blue) · `✓` done/closed (purple)
 - **PRs (two orthogonal channels on line 1):**
   - **Review state (`PR`/`↳` + `#number` color):** **bold green** = approved · **bold red** = changes requested · **blue** = in review · **gray** = draft
   - **CI state (icon):** `✓` passing (green) · `✗` failing (red) · `◔` running (yellow)

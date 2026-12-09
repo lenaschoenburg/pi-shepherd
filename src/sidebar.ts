@@ -109,7 +109,7 @@ function formatIssueDot(
 	// GitHub color coding: purple = done, blue = in review, yellow = in progress, gray = backlog/todo
 	if (state && state !== "OPEN") return theme.fg("accent", "✓");
 	const lower = (status?.trim() ?? "").toLowerCase();
-	if (lower === "in review" || lower.includes("review")) return theme.fg("mdLink", "●");
+	if (lower === "in review" || lower.includes("review")) return theme.fg("mdLink", "◕");
 	if (lower === "in progress" || lower === "working" || category === "started") {
 		return theme.fg("warning", "◐");
 	}
