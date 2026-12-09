@@ -58,19 +58,6 @@ export function formatWakeMessage(item: BacklogItem, worktreeRes: WorktreeResolu
 		lines.push("", `Comment by @${item.actorLogin ?? "unknown"}:`, item.details.issueCommentBody);
 	}
 
-	if (item.details.flakyTests && item.details.flakyTests.length > 0) {
-		lines.push("", `Flaky test(s) flagged (${item.details.flakyTests.length}):`);
-		for (const t of item.details.flakyTests) {
-			const name = t.className === "FlakyTestAlert" ? t.key : `${t.className}.${t.methodName}`;
-			const pathPart = t.filePath ? ` (${t.filePath})` : "";
-			const shaPart = t.firstFlaggedSha ? ` [flagged at ${t.firstFlaggedSha.slice(0, 7)}]` : "";
-			lines.push(`- ${name}${pathPart}${shaPart}`);
-			if (t.jobs && t.jobs.length > 0) {
-				lines.push(`    Jobs: ${t.jobs.join(", ")}`);
-			}
-		}
-	}
-
 	if (item.details.failedChecks && item.details.failedChecks.length > 0) {
 		lines.push("", `Failed checks (${item.details.failedChecks.length}):`);
 		for (const c of item.details.failedChecks) {
@@ -78,17 +65,11 @@ export function formatWakeMessage(item: BacklogItem, worktreeRes: WorktreeResolu
 			const urlPart = c.detailsUrl ? ` — ${c.detailsUrl}` : "";
 			lines.push(`- ${label} (${c.conclusion})${urlPart}`);
 		}
-		if (item.details.ciFailureAnalysis) {
-			lines.push("", "CI Failure Analysis bot summary:", item.details.ciFailureAnalysis);
-		}
 	}
 
 	if (item.kind === "ci_passed") {
-		if (item.details.onGreenIntent === "copilot") {
-			lines.push(
-				"",
-				"Armed one-shot action: CI is green — verify the PR is clean/ready and request a GitHub Copilot Adaptive review (`requestCopilotCodeReview(input: { pullRequestId, reviewEffort: ADAPTIVE })`)."
-			);
+		if (item.details.onGreenNote) {
+			lines.push("", `Armed one-shot CI-green action: ${item.details.onGreenNote}`);
 		} else {
 			lines.push("", "Armed one-shot notification: CI is now green on this PR.");
 		}
@@ -114,11 +95,7 @@ export function formatWakeMessage(item: BacklogItem, worktreeRes: WorktreeResolu
 	}
 
 	lines.push("", "Routing & exit doors:");
-	if (item.kind === "flaky_test") {
-		lines.push(
-			"- New flaky test alert: inspect whether this PR introduced a real race/flakiness in the flagged test(s) (reproduce, fix, verify, and push). If clearly unrelated/pre-existing, verify and park/report so the user can handle or bypass it."
-		);
-	} else if (item.kind === "pr_approved") {
+	if (item.kind === "pr_approved") {
 		lines.push(
 			"- Check readiness (CI green, unresolved threads, base branch / stack order); enqueue/act or park for user merge ack as appropriate, then call `done` or `park`."
 		);
@@ -128,7 +105,7 @@ export function formatWakeMessage(item: BacklogItem, worktreeRes: WorktreeResolu
 		);
 	} else if (item.actorKind === "bot" || item.actorKind === "ci") {
 		lines.push(
-			"- Automated feedback / CI: handle it directly (fix & verify in the PR's worktree/checkout, push, and reply/resolve bot threads via `gh` if needed)."
+			"- Automated feedback / CI: handle actionable findings directly (fix & verify in the PR's worktree/checkout, push, and reply/resolve bot threads via `gh` if needed), or call `done` immediately if purely informational / passing."
 		);
 	} else if (item.actorKind === "self") {
 		lines.push(
@@ -176,23 +153,11 @@ export function formatItemDetail(item: BacklogItem, worktreeRes: WorktreeResolut
 		}
 	}
 
-	if (item.details.flakyTests && item.details.flakyTests.length > 0) {
-		lines.push("", `Flaky tests (${item.details.flakyTests.length}):`);
-		for (const t of item.details.flakyTests) {
-			const name = t.className === "FlakyTestAlert" ? t.key : `${t.className}.${t.methodName}`;
-			const pathPart = t.filePath ? ` (${t.filePath})` : "";
-			lines.push(`- ${name}${pathPart}`);
-		}
-	}
-
 	if (item.details.failedChecks && item.details.failedChecks.length > 0) {
 		lines.push("", `Failed checks (${item.details.failedChecks.length}):`);
 		for (const c of item.details.failedChecks) {
 			const label = c.workflowName ? `${c.workflowName} / ${c.name}` : c.name;
 			lines.push(`- ${label} (${c.conclusion})${c.detailsUrl ? ` — ${c.detailsUrl}` : ""}`);
-		}
-		if (item.details.ciFailureAnalysis) {
-			lines.push("", "CI Failure Analysis:", item.details.ciFailureAnalysis);
 		}
 	}
 
@@ -227,7 +192,9 @@ export function formatStatusReport(
 			} else if (wt.siblingWorktreeHint) {
 				wtTag = ` · stack wt: ${wt.siblingWorktreeHint.path}`;
 			}
-			const greenTag = pr.onGreen ? ` [onGreen: ${pr.onGreen}]` : "";
+			const greenTag = pr.onGreen
+				? ` [onGreen${typeof pr.onGreen === "string" ? `: ${pr.onGreen}` : ""}]`
+				: "";
 			const draftTag = pr.isDraft ? " [draft]" : "";
 			const queueTag = pr.inMergeQueue ? " [merge queue]" : "";
 			const pendingTag = pr.lastRollupPending ? " [CI running]" : "";

@@ -10,7 +10,7 @@ A self-contained [Pi](https://pi.dev/) extension for shepherding GitHub epics an
   - Works in plain git repos without an epic config too — displays your watched PRs directly.
 - **Idle-waking PR Backlog** (`shepherd` tool + `/shepherd`):
   - Polls GitHub via batched `gh api graphql` while Pi is idle (no background daemon) and wakes the agent one event at a time when `auto` is armed.
-  - Detects bot, human, and PR-author review feedback, bare approvals (`pr_approved`), sticky flaky-test bot alerts (`flaky_test`), real CI failures (ignoring `CANCELLED`-only rollups and configured `ignoreChecks`), merge conflicts, merge-queue ejections, merges (with stacked child detection), and one-shot CI-green triggers (`copilotOnGreen` / `notifyOnGreen`).
+  - Detects new PR reviews, threads, approvals, and comments (human, author, and bot — deduplicated by ID), real CI failures (ignoring `CANCELLED`-only rollups and configured `ignoreChecks`), merge conflicts, merge-queue ejections, merges (with stacked child detection), and one-shot `onGreen` wakes.
   - Single durable per-project store in `~/.pi/agent/shepherd/<slug>-<hash>.json` (safe across sibling Pi sessions in the same folder).
 
 ## Requirements
@@ -65,7 +65,7 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 - **Issues:** native status (`rev` / `wip` / `todo` / `bklg`) + blue `#issue`
 - **PRs:** `PR` (targets `main`/`master`) or `↳` (stacked child; `↑<num>` when stacked on a PR in another issue)
 - **CI & merge status:** `MQ` (merge queue) · `cf` (merge conflict) · `✓` (green) · `✗` (failing) · `◔` (pending)
-- **Review & activity:** `ok` (approved) · `chg` (changes requested) · `drf` (draft) · `Nt` (unresolved threads) · `!` (parked for your ack) · `▶` (agent working) · `•` (queued) · `→c` (Copilot review armed on green)
+- **Review & activity:** `ok` (approved) · `chg` (changes requested) · `drf` (draft) · `Nt` (unresolved threads) · `!` (parked for your ack) · `▶` (agent working) · `•` (queued) · `→✓` (one-shot `onGreen` armed)
 
 ## Tests
 

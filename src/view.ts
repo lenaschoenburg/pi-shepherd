@@ -9,6 +9,7 @@ import {
 	type CheckState,
 	type EpicConfig,
 	type EpicIssueNode,
+	type OnGreenTrigger,
 	type PrSummary,
 	type WatchStore,
 } from "./types.ts";
@@ -24,7 +25,7 @@ export interface PrRowView {
 	conflicting: boolean;
 	unresolvedThreads: number;
 	watched: boolean;
-	onGreen?: "copilot" | "notify";
+	onGreen?: OnGreenTrigger;
 	hasNeedsYou: boolean;
 	hasOpenBacklog: boolean;
 	isWorking: boolean;

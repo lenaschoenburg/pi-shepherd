@@ -63,7 +63,7 @@ import {
 	prKey,
 	type EpicConfig,
 	type EpicTopology,
-	type OnGreenAction,
+	type OnGreenTrigger,
 	type WatchStore,
 	type WorktreeInfo,
 } from "./types.ts";
@@ -154,14 +154,10 @@ const prBacklogSchema = Type.Object({
 	),
 	remove: Type.Optional(Type.Boolean({ description: "With action='watch': unsubscribe the specified `prs`" })),
 	armed: Type.Optional(Type.Boolean({ description: "With action='watch': enable (true) or pause (false) idle auto-wake" })),
-	copilotOnGreen: Type.Optional(
-		Type.Boolean({
-			description: "With action='watch': one-shot trigger to emit ci_passed (request Copilot Adaptive review) once checks turn green",
-		})
-	),
-	notifyOnGreen: Type.Optional(
-		Type.Boolean({
-			description: "With action='watch': one-shot trigger to emit ci_passed (notify) once checks turn green",
+	onGreen: Type.Optional(
+		Type.Union([Type.Boolean(), Type.String()], {
+			description:
+				"With action='watch': one-shot trigger to wake once CI turns green (pass true to notify, or a short follow-up note like 'request review')",
 		})
 	),
 	backfill: Type.Optional(
@@ -578,7 +574,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		ctx: ExtensionContext,
 		repo: string,
 		prNumbers: number[],
-		options: { backfill?: boolean; onGreen?: OnGreenAction; signal?: AbortSignal } = {}
+		options: { backfill?: boolean; onGreen?: OnGreenTrigger; signal?: AbortSignal } = {}
 	): Promise<{
 		added: number[];
 		updated: number[];
@@ -862,11 +858,11 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		name: "shepherd",
 		label: "Shepherd",
 		description:
-			"Subscribe to GitHub PR reviews, CI failures, flaky-test alerts, approvals, merge-queue ejections, and one-shot CI-green triggers with native idle auto-wake (status, watch, done, park). Subscribe with armed:true and return control — never write bash sleep/poll loops.",
+			"Subscribe to GitHub PR reviews, comments, approvals, CI failures, merge-queue ejections, and one-shot CI-green triggers with native idle auto-wake (status, watch, done, park). Subscribe with armed:true and return control — never write bash sleep/poll loops.",
 		promptSnippet: "Monitor GitHub epic PRs/reviews/CI/merge-queue events and manage the auto-waking shepherd backlog",
 		promptGuidelines: [
-			"Use shepherd({ action: 'watch', prs: [...], armed: true }) (or epic: true) whenever asked to monitor PRs, wait for CI/reviews/merge queue, or request a review once green (copilotOnGreen: true) — then return control; the extension polls in the background while Pi is idle and wakes this session automatically. Never write bash sleep/for polling loops.",
-			"When woken by a shepherd event: auto-handle bot reviews, clear CI failures, flaky-test alerts, merge-queue ejections, simple human nits, and the PR author's own review comments, then call shepherd({ action: 'done', id, note }); park substantial human design/scope discussions via shepherd({ action: 'park', id, summary, draftReply }) without posting a reply to GitHub.",
+			"Use shepherd({ action: 'watch', prs: [...], armed: true }) (or epic: true) whenever asked to monitor PRs, wait for CI/reviews/merge queue, or run a follow-up once green (onGreen: true or a short follow-up note) — then return control; the extension polls in the background while Pi is idle and wakes this session automatically. Never write bash sleep/for polling loops.",
+			"When woken by a shepherd event: auto-handle bot reviews/comments (or mark done if purely informational), clear CI failures, merge-queue ejections, simple human nits, and the PR author's own review comments, then call shepherd({ action: 'done', id, note }); park substantial human design/scope discussions via shepherd({ action: 'park', id, summary, draftReply }) without posting a reply to GitHub.",
 		],
 		executionMode: "sequential",
 		parameters: prBacklogSchema,
@@ -954,11 +950,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						if (!resolvedRepo) {
 							throw new Error("Cannot determine GitHub repository; pass `repo: 'owner/name'`.");
 						}
-						const onGreen: OnGreenAction | undefined = params.copilotOnGreen
-							? "copilot"
-							: params.notifyOnGreen
-								? "notify"
-								: undefined;
+						const onGreen: OnGreenTrigger | undefined =
+							params.onGreen === true
+								? true
+								: typeof params.onGreen === "string" && params.onGreen.trim()
+									? params.onGreen.trim()
+									: undefined;
 						const sub = await subscribePrs(ctx, resolvedRepo, targetPrs, {
 							backfill: params.backfill,
 							onGreen,
@@ -973,7 +970,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						if (onGreen) {
 							const armedFor = [...sub.added, ...sub.updated].filter((n) => !sub.alreadyGreen.includes(n));
 							if (armedFor.length > 0) {
-								messages.push(`Armed one-shot onGreen='${onGreen}' for ${armedFor.map((n) => `#${n}`).join(", ")}.`);
+								const label = typeof onGreen === "string" ? ` (${onGreen})` : "";
+								messages.push(`Armed one-shot onGreen${label} for ${armedFor.map((n) => `#${n}`).join(", ")}.`);
 							}
 							if (sub.alreadyGreen.length > 0) {
 								messages.push(

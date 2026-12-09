@@ -221,7 +221,7 @@ export class WorkSidebarPanel implements Component {
 		if (pr.isDraft) stateParts.push(th.fg("dim", "drf"));
 		else if (pr.reviewDecision === "APPROVED") stateParts.push(th.fg("success", "ok"));
 		else if (pr.reviewDecision === "CHANGES_REQUESTED") stateParts.push(th.fg("warning", "chg"));
-		if (pr.onGreen === "copilot") stateParts.push(th.fg("accent", "→c"));
+		if (pr.onGreen) stateParts.push(th.fg("accent", "→✓"));
 		if (pr.crossIssueBasePr) stateParts.push(th.fg("dim", `↑${pr.crossIssueBasePr}`));
 
 		const statePart = stateParts.length > 0 ? ` ${stateParts.join(" ")}` : "";

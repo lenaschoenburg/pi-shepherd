@@ -464,16 +464,6 @@ ${PR_FIELDS_FRAGMENT}`;
 					authorType: c.author?.__typename ?? "User",
 				}));
 
-			// Extract latest <!-- ci-failure-analysis --> sticky bot comment if present
-			let ciFailureAnalysis: string | undefined;
-			for (let idx = issueComments.length - 1; idx >= 0; idx--) {
-				const c = issueComments[idx]!;
-				if (c.body.includes("<!-- ci-failure-analysis -->")) {
-					ciFailureAnalysis = c.body;
-					break;
-				}
-			}
-
 			const rollup = raw.commits?.nodes?.[0]?.commit?.statusCheckRollup;
 			const checks = parseContextNodes(rollup?.contexts?.nodes);
 			if (rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor) {
@@ -512,7 +502,6 @@ ${PR_FIELDS_FRAGMENT}`;
 				reviewThreads: threads,
 				issueComments,
 				checks,
-				ciFailureAnalysis,
 			});
 		}
 	}

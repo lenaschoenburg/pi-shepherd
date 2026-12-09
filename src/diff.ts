@@ -11,7 +11,6 @@ import {
 	type BacklogItem,
 	type CheckItemSnapshot,
 	type FailedCheckInfo,
-	type FlakyTestInfo,
 	type IgnoreCheckRule,
 	type PrSnapshot,
 	type PrWatermark,
@@ -27,7 +26,6 @@ import {
 export const CI_FAIL_SETTLE_MS = 25_000;
 const MAX_DONE_ITEMS = 80;
 const MAX_COMMENT_BODY_CHARS = 3000;
-const MAX_ANALYSIS_CHARS = 2200;
 
 const REAL_FAILURE_CONCLUSIONS = new Set([
 	"FAILURE",
@@ -278,16 +276,6 @@ export function createInitialWatermark(
 		.map((r) => r.id);
 
 	const seenIssueCommentIds = snapshot.issueComments.map((c) => c.id);
-	const seenFlakyTestKeys: string[] = [];
-	if (!backfill) {
-		for (const c of snapshot.issueComments) {
-			const parsed = parseFlakyTestAlertComment(c);
-			if (!parsed) continue;
-			for (const t of parsed.activeTests) {
-				addUnique(seenFlakyTestKeys, t.dedupeKey);
-			}
-		}
-	}
 	const classified = classifyChecks(snapshot.checks, {
 		baseRefName: snapshot.baseRefName,
 		ignoreChecks: options.ignoreChecks,
@@ -301,113 +289,13 @@ export function createInitialWatermark(
 		seenReviewIds,
 		seenThreadCommentIds,
 		seenIssueCommentIds,
-		seenFlakyTestKeys,
 		seenFailedChecksSha: snapshot.headRefOid,
 		seenFailedCheckNames,
 	};
 }
 
-function isInformationalBotIssueComment(body: string): boolean {
-	return (
-		body.includes("<!-- dependency-vuln-check -->") ||
-		body.includes("<!-- release-notes-pr-gate -->") ||
-		body.includes("<!-- ci-failure-analysis -->")
-	);
-}
-
-interface ParsedFlakyTestEntry {
-	dedupeKey: string;
-	info: FlakyTestInfo;
-}
-
-interface ParsedFlakyAlert {
-	commentId: string;
-	authorLogin: string;
-	activeTests: ParsedFlakyTestEntry[];
-	allCleared: boolean;
-	fallbackSummaryBody?: string;
-}
-
-function parseFlakyTestAlertComment(comment: {
-	id: string;
-	body: string;
-	createdAt: string;
-	updatedAt: string;
-	authorLogin: string;
-}): ParsedFlakyAlert | null {
-	const body = comment.body ?? "";
-	const isFlakyAlert =
-		body.includes("<!-- new-flaky-tests-alert -->") || /#\s*⚠️?\s*New Flaky Tests Detected/i.test(body);
-	if (!isFlakyAlert) return null;
-
-	const stateMatch = body.match(/<!--\s*flaky-gate-state:\s*([A-Za-z0-9+/=]+)\s*-->/);
-	if (stateMatch?.[1]) {
-		try {
-			const raw = JSON.parse(Buffer.from(stateMatch[1], "base64").toString("utf8")) as {
-				tests?: Array<{
-					key?: string;
-					class_name?: string;
-					method_name?: string;
-					file_path?: string;
-					flagged_jobs?: string[];
-					first_flagged_sha?: string;
-					cleared_at?: string | null;
-					status?: string;
-				}>;
-			};
-			if (Array.isArray(raw?.tests)) {
-				const activeTests: ParsedFlakyTestEntry[] = [];
-				for (const t of raw.tests) {
-					const isActive = t.status ? t.status === "active" : !t.cleared_at;
-					if (!isActive) continue;
-					const className = t.class_name?.trim() || "UnknownTest";
-					const methodName = t.method_name?.trim() || "unknownMethod";
-					const testKey = t.key?.trim() || `${className}.${methodName}`;
-					const flaggedSha = t.first_flagged_sha?.trim() || undefined;
-					activeTests.push({
-						dedupeKey: `${testKey}@${flaggedSha ?? ""}`,
-						info: {
-							key: testKey,
-							className,
-							methodName,
-							filePath: t.file_path?.trim() || undefined,
-							jobs: Array.isArray(t.flagged_jobs) ? t.flagged_jobs.filter(Boolean) : undefined,
-							firstFlaggedSha: flaggedSha,
-						},
-					});
-				}
-				return {
-					commentId: comment.id,
-					authorLogin: comment.authorLogin,
-					activeTests,
-					allCleared: raw.tests.length > 0 && activeTests.length === 0,
-				};
-			}
-		} catch {
-			// Fall through to plain-markdown fallback below
-		}
-	}
-
-	const cleaned = body
-		.replace(/<!--[\s\S]*?-->/g, "")
-		.replace(/<details>[\s\S]*?<\/details>/gi, "")
-		.trim();
-	return {
-		commentId: comment.id,
-		authorLogin: comment.authorLogin,
-		activeTests: [
-			{
-				dedupeKey: `comment:${comment.id}`,
-				info: {
-					key: comment.id,
-					className: "FlakyTestAlert",
-					methodName: "see comment",
-				},
-			},
-		],
-		allCleared: false,
-		fallbackSummaryBody: truncateText(cleaned, MAX_COMMENT_BODY_CHARS),
-	};
+function stripHtmlComments(body: string): string {
+	return body.replace(/<!--[\s\S]*?-->/g, "").trim();
 }
 
 function addUnique(arr: string[], value: string): void {
@@ -440,11 +328,7 @@ function combineActorKinds(kinds: ActorKind[]): ActorKind {
 	return "bot";
 }
 
-function describeReviewer(authorLogin: string, actorKind: ActorKind, reviewBody?: string): string {
-	if (authorLogin === "copilot-pull-request-reviewer") return "Copilot";
-	if (authorLogin === "github-actions" && reviewBody && /\bPIT\b|mutat/i.test(reviewBody)) {
-		return "PIT mutation bot";
-	}
+function describeReviewer(authorLogin: string, actorKind: ActorKind): string {
 	if (actorKind === "self") return `you (@${authorLogin})`;
 	if (actorKind === "bot") return `bot @${authorLogin}`;
 	return `@${authorLogin}`;
@@ -748,7 +632,7 @@ export function applyPollSnapshots(
 				continue;
 			}
 
-			const who = describeReviewer(review.authorLogin, actorKind, trimmedBody);
+			const who = describeReviewer(review.authorLogin, actorKind);
 			const threadPart =
 				threads.length > 0 ? ` (${threads.length} inline ${threads.length === 1 ? "thread" : "threads"})` : "";
 			const stateLabel =
@@ -804,51 +688,18 @@ export function applyPollSnapshots(
 			result.newItems.push(item);
 		}
 
-		// 4. Top-level PR issue comments (surface human & self + sticky flaky-test alerts; skip noisy bot comments)
-		if (!wm.seenFlakyTestKeys) wm.seenFlakyTestKeys = [];
-		const seenFlakySet = new Set(wm.seenFlakyTestKeys);
-		const newlyDetectedFlaky: FlakyTestInfo[] = [];
-		let flakyAlertCommentId: string | undefined;
-		let flakyAlertAuthor: string | undefined;
-		let flakyFallbackBody: string | undefined;
-		let sawFlakyAlert = false;
-		let anyActiveFlaky = false;
-
+		// 4. Top-level PR issue comments (all new comments — human, self, and bot — deduplicated by comment.id)
 		for (const comment of snap.issueComments) {
-			const actorKind = classifyActor(comment.authorType, comment.authorLogin, viewerLogin);
-
-			// Always inspect flaky-test bot alerts even when comment.id was already seen,
-			// because the flaky-test gate edits its sticky comment in-place as new flakes appear or clear.
-			if (actorKind === "bot") {
-				const flaky = parseFlakyTestAlertComment(comment);
-				if (flaky) {
-					sawFlakyAlert = true;
-					if (flaky.activeTests.length > 0) anyActiveFlaky = true;
-					for (const entry of flaky.activeTests) {
-						if (!seenFlakySet.has(entry.dedupeKey)) {
-							addUnique(wm.seenFlakyTestKeys, entry.dedupeKey);
-							seenFlakySet.add(entry.dedupeKey);
-							newlyDetectedFlaky.push(entry.info);
-							flakyAlertCommentId = flaky.commentId;
-							flakyAlertAuthor = flaky.authorLogin;
-							if (flaky.fallbackSummaryBody) flakyFallbackBody = flaky.fallbackSummaryBody;
-						}
-					}
-				}
-			}
-
 			if (seenIssueCommentSet.has(comment.id)) continue;
 			addUnique(wm.seenIssueCommentIds, comment.id);
 			seenIssueCommentSet.add(comment.id);
 
-			if (actorKind === "bot") {
-				// Skip noisy sticky bot comments (dependency-vuln-check, release-notes-pr-gate, ci-failure-analysis, etc.)
-				continue;
-			}
-			if (isInformationalBotIssueComment(comment.body)) continue;
+			const cleaned = stripHtmlComments(comment.body);
+			if (!cleaned) continue;
 
+			const actorKind = classifyActor(comment.authorType, comment.authorLogin, viewerLogin);
 			const who = describeReviewer(comment.authorLogin, actorKind);
-			const firstLine = comment.body.trim().split(/\r?\n/)[0]?.slice(0, 80) ?? "";
+			const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 80) ?? "";
 			const item = allocateItem(store, snap, now, {
 				kind: "pr_comment",
 				actorKind,
@@ -856,44 +707,10 @@ export function applyPollSnapshots(
 				summary: `${who} commented: "${firstLine}"`,
 				details: {
 					issueCommentId: comment.id,
-					issueCommentBody: truncateText(comment.body, MAX_COMMENT_BODY_CHARS),
+					issueCommentBody: truncateText(cleaned, MAX_COMMENT_BODY_CHARS),
 				},
 			});
 			result.newItems.push(item);
-		}
-
-		if (newlyDetectedFlaky.length > 0) {
-			const names = newlyDetectedFlaky
-				.map((t) => (t.className === "FlakyTestAlert" ? "see alert" : `${t.className}.${t.methodName}`))
-				.slice(0, 3)
-				.join(", ");
-			const extra = newlyDetectedFlaky.length > 3 ? ` (+${newlyDetectedFlaky.length - 3} more)` : "";
-			const item = allocateItem(store, snap, now, {
-				kind: "flaky_test",
-				actorKind: "bot",
-				actorLogin: flakyAlertAuthor ?? "github-actions",
-				summary: `New flaky ${newlyDetectedFlaky.length === 1 ? "test" : "tests"} detected: ${names}${extra}`,
-				details: {
-					issueCommentId: flakyAlertCommentId,
-					flakyTests: newlyDetectedFlaky,
-					issueCommentBody: flakyFallbackBody,
-				},
-			});
-			result.newItems.push(item);
-		} else if (sawFlakyAlert && !anyActiveFlaky) {
-			for (const item of store.items) {
-				if (
-					item.repo === snap.repo &&
-					item.prNumber === snap.number &&
-					item.kind === "flaky_test" &&
-					item.status === "open"
-				) {
-					item.status = "done";
-					item.updatedAt = now;
-					item.resolutionNote = "Flaky test alert cleared";
-					result.autoClosedItemIds.push(item.id);
-				}
-			}
 		}
 
 		// 5. Merge conflict detection (transition into DIRTY)
@@ -1039,12 +856,6 @@ export function applyPollSnapshots(
 							}
 						}
 						existingOpen.details.failedChecks = prev;
-						if (snap.ciFailureAnalysis) {
-							existingOpen.details.ciFailureAnalysis = truncateText(
-								snap.ciFailureAnalysis,
-								MAX_ANALYSIS_CHARS
-							);
-						}
 						existingOpen.summary = formatCiFailureSummary(prev);
 						existingOpen.updatedAt = now;
 						result.updatedItemIds.push(existingOpen.id);
@@ -1055,9 +866,6 @@ export function applyPollSnapshots(
 							summary: formatCiFailureSummary(flushed),
 							details: {
 								failedChecks: flushed,
-								ciFailureAnalysis: snap.ciFailureAnalysis
-									? truncateText(snap.ciFailureAnalysis, MAX_ANALYSIS_CHARS)
-									: undefined,
 							},
 						});
 						result.newItems.push(item);
@@ -1068,20 +876,19 @@ export function applyPollSnapshots(
 			}
 		}
 
-		// 7. One-shot `onGreen` trigger (e.g. request Copilot Adaptive review once CI passes)
+		// 7. One-shot `onGreen` trigger
 		if (watched.onGreen && classified.allGreen) {
-			const intent = watched.onGreen;
+			const note = typeof watched.onGreen === "string" && watched.onGreen.trim() ? watched.onGreen.trim() : undefined;
 			watched.onGreen = undefined;
 			watched.onGreenArmedAt = undefined;
 			const item = allocateItem(store, snap, now, {
 				kind: "ci_passed",
 				actorKind: "ci",
-				summary:
-					intent === "copilot"
-						? `CI passed (${classified.passedCount} checks) — ready to request Copilot Adaptive review`
-						: `CI passed (${classified.passedCount} checks)`,
+				summary: note
+					? `CI passed (${classified.passedCount} checks) — ${note}`
+					: `CI passed (${classified.passedCount} checks)`,
 				details: {
-					onGreenIntent: intent,
+					onGreenNote: note,
 				},
 			});
 			result.newItems.push(item);

@@ -17,7 +17,6 @@ export type EventKind =
 	| "pr_approved"
 	| "thread_reply"
 	| "pr_comment"
-	| "flaky_test"
 	| "ci_failed"
 	| "ci_passed"
 	| "merge_conflict"
@@ -27,7 +26,8 @@ export type EventKind =
 
 export type ItemStatus = "open" | "needs_you" | "done";
 
-export type OnGreenAction = "copilot" | "notify";
+/** One-shot CI-green trigger: `true` for a plain notification, or a short follow-up note. */
+export type OnGreenTrigger = true | string;
 
 export interface ThreadCommentSnapshot {
 	id: string;
@@ -94,7 +94,6 @@ export interface PrSnapshot {
 	reviewThreads: ReviewThreadSnapshot[];
 	issueComments: IssueCommentSnapshot[];
 	checks: CheckItemSnapshot[];
-	ciFailureAnalysis?: string;
 }
 
 export interface FailedCheckInfo {
@@ -117,7 +116,6 @@ export interface PrWatermark {
 	seenReviewIds: string[];
 	seenThreadCommentIds: string[];
 	seenIssueCommentIds: string[];
-	seenFlakyTestKeys?: string[];
 	seenFailedChecksSha: string;
 	seenFailedCheckNames: string[];
 	pendingCiFailure?: PendingCiFailureBuffer;
@@ -145,7 +143,7 @@ export interface WatchedPr extends PrSummary {
 	addedAt: number;
 	lastPolledAt?: number;
 	lastRollupPending?: boolean;
-	onGreen?: OnGreenAction;
+	onGreen?: OnGreenTrigger;
 	onGreenArmedAt?: number;
 	watermark?: PrWatermark;
 }
@@ -175,15 +173,6 @@ export interface IgnoreCheckRule {
 	whenStacked?: boolean;
 }
 
-export interface FlakyTestInfo {
-	key: string;
-	className: string;
-	methodName: string;
-	filePath?: string;
-	jobs?: string[];
-	firstFlaggedSha?: string;
-}
-
 export interface StackedChildRef {
 	prNumber: number;
 	headRefName: string;
@@ -198,10 +187,8 @@ export interface BacklogItemDetails {
 	threads?: ReviewThreadPayload[];
 	issueCommentId?: string;
 	issueCommentBody?: string;
-	flakyTests?: FlakyTestInfo[];
 	failedChecks?: FailedCheckInfo[];
-	ciFailureAnalysis?: string;
-	onGreenIntent?: OnGreenAction;
+	onGreenNote?: string;
 	mergedBasePr?: number;
 	mergedFromQueue?: boolean;
 	mergedInto?: string;

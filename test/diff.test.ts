@@ -136,8 +136,8 @@ describe("classifyChecks", () => {
 	});
 });
 
-describe("applyPollSnapshots — reviews & bots", () => {
-	it("coalesces Copilot and PIT mutation-testing bot reviews into one item each while ignoring sticky bot issue comments", () => {
+describe("applyPollSnapshots — reviews & comments", () => {
+	it("coalesces bot reviews into one item per review and surfaces new bot issue comments once with HTML comments stripped", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
 		store.viewerLogin = "alice";
 
@@ -147,17 +147,17 @@ describe("applyPollSnapshots — reviews & bots", () => {
 		const updated = baseSnapshot({
 			reviews: [
 				{
-					id: "PRR_copilot",
+					id: "PRR_bot1",
 					state: "COMMENTED",
-					body: "Copilot reviewed 4 files.",
+					body: "Automated review across 4 files.",
 					submittedAt: "2026-12-08T11:00:00Z",
-					authorLogin: "copilot-pull-request-reviewer",
+					authorLogin: "review-bot",
 					authorType: "Bot",
 				},
 				{
-					id: "PRR_pit",
+					id: "PRR_bot2",
 					state: "COMMENTED",
-					body: "Ran PIT on changed classes: 45 mutants, 39 killed.",
+					body: "Mutation report: 45 mutants, 39 killed.",
 					submittedAt: "2026-12-08T11:10:00Z",
 					authorLogin: "github-actions",
 					authorType: "Bot",
@@ -175,9 +175,9 @@ describe("applyPollSnapshots — reviews & bots", () => {
 							id: "C1",
 							body: "Possible NPE",
 							createdAt: "2026-12-08T11:00:00Z",
-							authorLogin: "copilot-pull-request-reviewer",
+							authorLogin: "review-bot",
 							authorType: "Bot",
-							reviewId: "PRR_copilot",
+							reviewId: "PRR_bot1",
 						},
 					],
 				},
@@ -192,9 +192,9 @@ describe("applyPollSnapshots — reviews & bots", () => {
 							id: "C2",
 							body: "Close resource",
 							createdAt: "2026-12-08T11:00:00Z",
-							authorLogin: "copilot-pull-request-reviewer",
+							authorLogin: "review-bot",
 							authorType: "Bot",
-							reviewId: "PRR_copilot",
+							reviewId: "PRR_bot1",
 						},
 					],
 				},
@@ -211,23 +211,23 @@ describe("applyPollSnapshots — reviews & bots", () => {
 							createdAt: "2026-12-08T11:10:00Z",
 							authorLogin: "github-actions",
 							authorType: "Bot",
-							reviewId: "PRR_pit",
+							reviewId: "PRR_bot2",
 						},
 					],
 				},
 			],
 			issueComments: [
 				{
-					id: "IC_vuln",
-					body: "<!-- dependency-vuln-check --> Stacked PR note",
+					id: "IC_bot_alert",
+					body: "<!-- state-blob: eyJmb28iOiJiYXIifQ== -->\n# ⚠️ New Flaky Tests Detected\n- BackupRestoreIT.shouldRestore",
 					createdAt: "2026-12-08T11:05:00Z",
 					updatedAt: "2026-12-08T11:05:00Z",
 					authorLogin: "github-actions",
 					authorType: "Bot",
 				},
 				{
-					id: "IC_rn",
-					body: "<!-- release-notes-pr-gate --> ### ✅ Release-notes checks passed",
+					id: "IC_html_only",
+					body: "<!-- empty-marker-only -->",
 					createdAt: "2026-12-08T11:06:00Z",
 					updatedAt: "2026-12-08T11:06:00Z",
 					authorLogin: "github-actions",
@@ -237,19 +237,40 @@ describe("applyPollSnapshots — reviews & bots", () => {
 		});
 
 		const diff = applyPollSnapshots(store, [updated], { now: 2000, viewerLogin: "alice" });
-		assert.equal(diff.newItems.length, 2);
+		assert.equal(diff.newItems.length, 3);
 
-		const copilot = diff.newItems[0]!;
-		assert.equal(copilot.kind, "review_submitted");
-		assert.equal(copilot.actorKind, "bot");
-		assert.equal(copilot.details.threads?.length, 2);
-		assert.match(copilot.summary, /Copilot reviewed \(2 inline threads\)/);
+		const rev1 = diff.newItems[0]!;
+		assert.equal(rev1.kind, "review_submitted");
+		assert.equal(rev1.actorKind, "bot");
+		assert.equal(rev1.details.threads?.length, 2);
+		assert.match(rev1.summary, /bot @review-bot reviewed \(2 inline threads\)/);
 
-		const pit = diff.newItems[1]!;
-		assert.equal(pit.kind, "review_submitted");
-		assert.equal(pit.actorKind, "bot");
-		assert.equal(pit.details.threads?.length, 1);
-		assert.match(pit.summary, /PIT mutation bot reviewed/);
+		const rev2 = diff.newItems[1]!;
+		assert.equal(rev2.kind, "review_submitted");
+		assert.equal(rev2.actorKind, "bot");
+		assert.equal(rev2.details.threads?.length, 1);
+		assert.match(rev2.summary, /bot @github-actions reviewed \(1 inline thread\)/);
+
+		const botComment = diff.newItems[2]!;
+		assert.equal(botComment.kind, "pr_comment");
+		assert.equal(botComment.actorKind, "bot");
+		assert.match(botComment.summary, /New Flaky Tests Detected/);
+		assert.doesNotMatch(botComment.details.issueCommentBody ?? "", /state-blob/);
+
+		// Subsequent sticky edit of the same comment.id does NOT re-trigger
+		const edited = baseSnapshot({
+			...updated,
+			issueComments: [
+				{
+					...updated.issueComments[0]!,
+					body: "<!-- state-blob: updated -->\n# ⚠️ New Flaky Tests Detected (1/3 clean runs)",
+					updatedAt: "2026-12-08T12:00:00Z",
+				},
+				updated.issueComments[1]!,
+			],
+		});
+		const d2 = applyPollSnapshots(store, [edited], { now: 3000, viewerLogin: "alice" });
+		assert.equal(d2.newItems.length, 0);
 	});
 
 	it("enqueues pr_approved on bare APPROVED reviews (auto-closing on merge queue entry) and review_submitted when APPROVED has comments", () => {
@@ -303,131 +324,6 @@ describe("applyPollSnapshots — reviews & bots", () => {
 		assert.equal(d2.newItems[0]!.kind, "review_submitted");
 		assert.equal(d2.newItems[0]!.actorKind, "human");
 		assert.match(d2.newItems[0]!.summary, /approved with comment/);
-	});
-
-	it("surfaces sticky flaky-test bot alerts, ignores progress re-edits, catches added flakes, and auto-closes when cleared", () => {
-		const store = createEmptyStore("/tmp/proj", "acme/app");
-		addWatched(store, baseSnapshot());
-
-		const encodeState = (tests: unknown[]) =>
-			`<!-- new-flaky-tests-alert -->\n<!-- flaky-gate-state: ${Buffer.from(
-				JSON.stringify({ schema_version: 1, tests }),
-				"utf8"
-			).toString("base64")} -->\n# ⚠️ New Flaky Tests Detected`;
-
-		const test1 = {
-			key: "com.acme.app.BackupRestoreIT.shouldRestoreToMarker",
-			class_name: "BackupRestoreIT",
-			method_name: "shouldRestoreToMarker",
-			file_path: "tests/integration/BackupRestoreIT.java",
-			flagged_jobs: ["integration-tests/Cluster QA (1)"],
-			first_flagged_sha: "0ff486abbe99",
-			clean_runs_since_modified: 0,
-			cleared_at: null,
-			status: "active",
-		};
-
-		// 1. Initial flaky-test bot comment fires flaky_test item
-		const d1 = applyPollSnapshots(
-			store,
-			[
-				baseSnapshot({
-					issueComments: [
-						{
-							id: "IC_flaky",
-							body: encodeState([test1]),
-							createdAt: "2026-12-09T14:43:29Z",
-							updatedAt: "2026-12-09T14:43:29Z",
-							authorLogin: "github-actions",
-							authorType: "Bot",
-						},
-					],
-				}),
-			],
-			{ now: 2000, viewerLogin: "alice" }
-		);
-		assert.equal(d1.newItems.length, 1);
-		assert.equal(d1.newItems[0]!.kind, "flaky_test");
-		assert.equal(d1.newItems[0]!.actorKind, "bot");
-		assert.match(d1.newItems[0]!.summary, /BackupRestoreIT\.shouldRestoreToMarker/);
-		assert.equal(d1.newItems[0]!.details.flakyTests?.length, 1);
-
-		// 2. Sticky comment edited for clean_runs_since_modified progress -> no duplicate wake
-		const d2 = applyPollSnapshots(
-			store,
-			[
-				baseSnapshot({
-					issueComments: [
-						{
-							id: "IC_flaky",
-							body: encodeState([{ ...test1, clean_runs_since_modified: 1 }]),
-							createdAt: "2026-12-09T14:43:29Z",
-							updatedAt: "2026-12-09T15:00:00Z",
-							authorLogin: "github-actions",
-							authorType: "Bot",
-						},
-					],
-				}),
-			],
-			{ now: 3000, viewerLogin: "alice" }
-		);
-		assert.equal(d2.newItems.length, 0);
-
-		// 3. Same sticky comment edited to add a second flaky test -> fires for the new test only
-		const test2 = {
-			...test1,
-			key: "com.acme.app.OtherIT.shouldNotFlake",
-			class_name: "OtherIT",
-			method_name: "shouldNotFlake",
-			first_flagged_sha: "11223344",
-		};
-		const d3 = applyPollSnapshots(
-			store,
-			[
-				baseSnapshot({
-					issueComments: [
-						{
-							id: "IC_flaky",
-							body: encodeState([test1, test2]),
-							createdAt: "2026-12-09T14:43:29Z",
-							updatedAt: "2026-12-09T15:10:00Z",
-							authorLogin: "github-actions",
-							authorType: "Bot",
-						},
-					],
-				}),
-			],
-			{ now: 4000, viewerLogin: "alice" }
-		);
-		assert.equal(d3.newItems.length, 1);
-		assert.equal(d3.newItems[0]!.kind, "flaky_test");
-		assert.equal(d3.newItems[0]!.details.flakyTests?.length, 1);
-		assert.match(d3.newItems[0]!.summary, /OtherIT\.shouldNotFlake/);
-
-		// 4. All flaky tests cleared -> auto-closes open flaky_test items
-		const d4 = applyPollSnapshots(
-			store,
-			[
-				baseSnapshot({
-					issueComments: [
-						{
-							id: "IC_flaky",
-							body: encodeState([
-								{ ...test1, status: "cleared", cleared_at: "2026-12-09T16:00:00Z" },
-								{ ...test2, status: "cleared", cleared_at: "2026-12-09T16:00:00Z" },
-							]),
-							createdAt: "2026-12-09T14:43:29Z",
-							updatedAt: "2026-12-09T16:00:00Z",
-							authorLogin: "github-actions",
-							authorType: "Bot",
-						},
-					],
-				}),
-			],
-			{ now: 5000, viewerLogin: "alice" }
-		);
-		assert.equal(d4.newItems.length, 0);
-		assert.deepEqual(d4.autoClosedItemIds, [d1.newItems[0]!.id, d3.newItems[0]!.id]);
 	});
 });
 
@@ -814,7 +710,7 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", () => {
 	it("debounces failures while checks are pending, coalesces them, and auto-closes when SHA moves or rerun passes", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
-		addWatched(store, baseSnapshot(), { onGreen: "copilot", onGreenArmedAt: 1000 });
+		addWatched(store, baseSnapshot(), { onGreen: "request review", onGreenArmedAt: 1000 });
 
 		// t=10_000: Check A fails while Check B is still IN_PROGRESS -> buffered, not emitted yet
 		const s1 = baseSnapshot({
@@ -827,21 +723,19 @@ describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", 
 		assert.equal(d1.newItems.length, 0);
 		assert.equal(d1.hasPendingCiBuffer, true);
 
-		// t=36_000: Check B also fails, settle window elapsed -> flushes 1 coalesced item with both checks + analysis
+		// t=36_000: Check B also fails, settle window elapsed -> flushes 1 coalesced item with both checks
 		const s2 = baseSnapshot({
 			checks: [
 				{ kind: "check_run", name: "Unit Tests", workflowName: "Gradle", status: "COMPLETED", conclusion: "FAILURE" },
 				{ kind: "check_run", name: "ITs", workflowName: "Gradle", status: "COMPLETED", conclusion: "FAILURE" },
 				{ kind: "check_run", name: "Checkstyle", workflowName: "Gradle", status: "IN_PROGRESS", conclusion: null },
 			],
-			ciFailureAnalysis: "<!-- ci-failure-analysis --> FooTest#bar failed with NPE",
 		});
 		const d2 = applyPollSnapshots(store, [s2], { now: 36_000, viewerLogin: "alice", ciSettleMs: 25_000 });
 		assert.equal(d2.newItems.length, 1);
 		const failItem = d2.newItems[0]!;
 		assert.equal(failItem.kind, "ci_failed");
 		assert.equal(failItem.details.failedChecks?.length, 2);
-		assert.match(failItem.details.ciFailureAnalysis ?? "", /FooTest#bar/);
 
 		// t=60_000: New commit pushed & all checks pass -> old ci_failed superseded AND one-shot onGreen fires once
 		const s3 = baseSnapshot({
@@ -856,7 +750,7 @@ describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", 
 		assert.match(failItem.resolutionNote ?? "", /Superseded by commit eeee555/);
 		assert.equal(d3.newItems.length, 1);
 		assert.equal(d3.newItems[0]!.kind, "ci_passed");
-		assert.equal(d3.newItems[0]!.details.onGreenIntent, "copilot");
+		assert.equal(d3.newItems[0]!.details.onGreenNote, "request review");
 
 		// Next poll on same green commit must NOT fire onGreen again
 		const d4 = applyPollSnapshots(store, [s3], { now: 90_000, viewerLogin: "alice" });
