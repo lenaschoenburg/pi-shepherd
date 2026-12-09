@@ -100,33 +100,24 @@ function shortMilestone(milestone: string | null): string | null {
 	return `${prefix}${m[2]}`;
 }
 
-function formatIssueStatus(
+function formatIssueDot(
 	status: string | null | undefined,
 	category: string | null | undefined,
 	state: string | undefined,
 	theme: Theme
 ): string {
-	if (state && state !== "OPEN") return theme.fg("dim", "done");
-	const raw = status?.trim() ?? "";
-	const lower = raw.toLowerCase();
-	if (!raw) return theme.fg("dim", "----");
-	if (lower === "in review" || lower.includes("review")) return theme.fg("success", "rev ");
-	if (lower === "in progress" || lower === "working") return theme.fg("accent", "wip ");
-	if (lower === "todo" || lower === "ready" || category === "planned") return theme.fg("muted", "todo");
-	if (lower === "backlog" || category === "backlog") return theme.fg("dim", "bklg");
-	const short = raw.slice(0, 4).toLowerCase().padEnd(4, " ");
-	if (category === "started") return theme.fg("accent", short);
-	return theme.fg("dim", short);
+	if (state && state !== "OPEN") return theme.fg("dim", "✓");
+	const lower = (status?.trim() ?? "").toLowerCase();
+	if (lower === "in review" || lower.includes("review")) return theme.fg("success", "●");
+	if (lower === "in progress" || lower === "working" || category === "started") {
+		return theme.fg("accent", "◐");
+	}
+	return theme.fg("dim", "○");
 }
 
-function shortStatusLabel(status: string | null | undefined): string | null {
-	const raw = status?.trim();
-	if (!raw) return null;
-	const lower = raw.toLowerCase();
-	if (lower === "in progress") return "wip";
-	if (lower === "in review") return "rev";
-	if (lower === "backlog") return "bklg";
-	return lower.slice(0, 8);
+function cleanPrTitle(title: string): string {
+	// Strip Conventional Commit prefixes (`feat:`, `fix(scope):`, etc.) to give titles breathing room
+	return title.replace(/^(?:feat|fix|refactor|test|chore|docs|perf|ci|build|style)(?:\([^)]*\))?!?:\s*/i, "");
 }
 
 function safeLink(text: string, url: string | undefined): string {
@@ -194,38 +185,28 @@ export class WorkSidebarPanel implements Component {
 		return undefined;
 	}
 
-	private renderPrLine(pr: PrRowView, treePrefix: string, contentW: number, th: Theme): string {
+	private renderPrLines(
+		pr: PrRowView,
+		treePrefix: string,
+		continuationIndent: string,
+		contentW: number,
+		th: Theme
+	): string[] {
 		const prPill = pr.isStacked
 			? th.fg("dim", "↳ ")
 			: pr.isDraft
 				? th.fg("dim", "PR")
 				: th.fg("accent", th.bold("PR"));
 
-		const ciIcon = pr.inMergeQueue
-			? th.fg("accent", "MQ")
-			: pr.conflicting
-				? th.fg("error", th.bold("cf"))
-				: pr.checkState === "green"
-					? th.fg("success", "✓")
-					: pr.checkState === "failing"
-						? th.fg("error", "✗")
-						: pr.checkState === "pending"
-							? th.fg("warning", "◔")
-							: th.fg("dim", "·");
+		const ciIcon = pr.conflicting || pr.checkState === "failing"
+			? th.fg("error", "✗")
+			: pr.checkState === "green"
+				? th.fg("success", "✓")
+				: pr.checkState === "pending"
+					? th.fg("warning", "◔")
+					: th.fg("dim", "·");
 
-		const stateParts: string[] = [];
-		if (pr.hasNeedsYou) stateParts.push(th.fg("warning", th.bold("!")));
-		else if (pr.isWorking) stateParts.push(th.fg("accent", "▶"));
-		else if (pr.hasOpenBacklog) stateParts.push(th.fg("accent", "•"));
-		if (pr.unresolvedThreads > 0) stateParts.push(th.fg("warning", `${pr.unresolvedThreads}t`));
-		if (pr.isDraft) stateParts.push(th.fg("dim", "drf"));
-		else if (pr.reviewDecision === "APPROVED") stateParts.push(th.fg("success", "ok"));
-		else if (pr.reviewDecision === "CHANGES_REQUESTED") stateParts.push(th.fg("warning", "chg"));
-		if (pr.onGreen) stateParts.push(th.fg("accent", "→✓"));
-		if (pr.crossIssueBasePr) stateParts.push(th.fg("dim", `↑${pr.crossIssueBasePr}`));
-
-		const statePart = stateParts.length > 0 ? ` ${stateParts.join(" ")}` : "";
-		const lead = `${treePrefix}${prPill} ${ciIcon}${statePart} `;
+		const lead = `${treePrefix}${prPill} ${ciIcon} `;
 		const linkBudget = Math.max(8, contentW - visibleWidth(lead));
 
 		const numColor =
@@ -237,9 +218,27 @@ export class WorkSidebarPanel implements Component {
 						? "dim"
 						: "accent";
 		const titleColor = pr.isDraft ? "dim" : "muted";
-		const prText = `${th.fg(numColor, `#${pr.number}`)} ${th.fg(titleColor, pr.title)}`;
+		const prText = `${th.fg(numColor, `#${pr.number}`)} ${th.fg(titleColor, cleanPrTitle(pr.title))}`;
 		const linked = safeLink(truncateToWidth(prText, linkBudget, "…", false), pr.url);
-		return `${lead}${linked}`;
+		const lines = [`${lead}${linked}`];
+
+		// Line 2: shown ONLY when there is noteworthy plain-English state beyond plain ✓
+		const details: string[] = [];
+		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
+		if (pr.inMergeQueue) details.push(th.fg("accent", "in merge queue"));
+		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
+		if (pr.checkState === "failing") details.push(th.fg("error", "CI failing"));
+		else if (pr.checkState === "pending") details.push(th.fg("warning", "CI running"));
+		if (pr.isDraft) details.push(th.fg("dim", "draft"));
+		else if (pr.reviewDecision === "APPROVED") details.push(th.fg("success", "approved"));
+		else if (pr.reviewDecision === "CHANGES_REQUESTED") details.push(th.fg("warning", "changes requested"));
+		if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
+
+		if (details.length > 0) {
+			lines.push(`${continuationIndent}     ${details.join(th.fg("dim", " · "))}`);
+		}
+
+		return lines;
 	}
 
 	render(width: number): string[] {
@@ -273,8 +272,7 @@ export class WorkSidebarPanel implements Component {
 		let titleStr: string;
 		if (view.epic) {
 			const labelLink = safeLink(th.fg("mdLink", th.bold(`▸ ${view.epic.label}`)), view.epic.url);
-			const stShort = shortStatusLabel(view.epic.status);
-			const stTag = stShort ? ` ${th.fg("accent", `[${stShort}]`)}` : "";
+			const stTag = view.epic.status ? ` ${th.fg("dim", `· ${view.epic.status}`)}` : "";
 			titleStr = `${labelLink}${th.fg("dim", ` #${view.epic.number}`)}${stTag}`;
 		} else {
 			titleStr = th.fg("accent", th.bold("👁 Shepherd"));
@@ -352,24 +350,30 @@ export class WorkSidebarPanel implements Component {
 					childIndent: string,
 					sectionMilestone: string | null
 				) => {
-					const st = formatIssueStatus(node.status, node.statusCategory, node.state, th);
+					const dot = formatIssueDot(node.status, node.statusCategory, node.state, th);
 					const ms =
 						node.milestone && node.milestone !== sectionMilestone
 							? shortMilestone(node.milestone)
 							: null;
-					const msTag = ms ? `${th.fg("dim", ms)} ` : "";
-					const blkTag = node.blocked ? `${th.fg("warning", "!")} ` : "";
+					const msTag = ms ? `${th.fg("dim", `[${ms}]`)} ` : "";
+					const blkTag = node.blocked ? `${th.fg("warning", "blocked")} ` : "";
 
-					const lead = `${linePrefix}${st} ${msTag}${blkTag}`;
+					const lead = `${linePrefix}${dot} ${msTag}${blkTag}`;
 					const linkBudget = Math.max(8, contentW - visibleWidth(lead));
+					const isClosed = node.state !== "OPEN";
 					const isBacklog =
-						(node.status ?? "").toLowerCase() === "backlog" || node.statusCategory === "backlog";
+						isClosed ||
+						(node.status ?? "").toLowerCase() === "backlog" ||
+						node.statusCategory === "backlog";
 					const isFeature = depth === 0;
-					const numPart = isFeature
-						? th.fg("mdLink", th.bold(`#${node.number}`))
-						: th.fg("mdLink", `#${node.number}`);
-					const titlePart =
-						isFeature && !isBacklog
+					const numPart = isClosed
+						? th.fg("dim", `#${node.number}`)
+						: isFeature
+							? th.fg("mdLink", th.bold(`#${node.number}`))
+							: th.fg("mdLink", `#${node.number}`);
+					const titlePart = isClosed
+						? th.fg("dim", node.title)
+						: isFeature && !isBacklog
 							? th.fg("text", th.bold(node.title))
 							: th.fg(isBacklog ? "muted" : "text", node.title);
 					const linked = safeLink(
@@ -393,7 +397,15 @@ export class WorkSidebarPanel implements Component {
 						if (entry.kind === "issue") {
 							renderNode(entry.node, depth + 1, `${childIndent}${branchGlyph}`, nextIndent, sectionMilestone);
 						} else {
-							pushRow(this.renderPrLine(entry.pr, `${childIndent}${branchGlyph}`, contentW, th));
+							for (const line of this.renderPrLines(
+								entry.pr,
+								`${childIndent}${branchGlyph}`,
+								nextIndent,
+								contentW,
+								th
+							)) {
+								pushRow(line);
+							}
 						}
 					}
 				};
@@ -418,13 +430,18 @@ export class WorkSidebarPanel implements Component {
 				for (let i = 0; i < view.otherPrs.length; i++) {
 					const isLast = i === view.otherPrs.length - 1;
 					const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
-					pushRow(this.renderPrLine(view.otherPrs[i]!, branchGlyph, contentW, th));
+					const contIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
+					for (const line of this.renderPrLines(view.otherPrs[i]!, branchGlyph, contIndent, contentW, th)) {
+						pushRow(line);
+					}
 				}
 			}
 		} else if (view.otherPrs.length > 0) {
 			pushRow(th.fg("muted", th.bold(`Watched PRs (${view.otherPrs.length})`)));
 			for (const pr of view.otherPrs) {
-				pushRow(this.renderPrLine(pr, "", contentW, th));
+				for (const line of this.renderPrLines(pr, "", "", contentW, th)) {
+					pushRow(line);
+				}
 			}
 		}
 

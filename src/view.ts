@@ -23,7 +23,6 @@ export interface PrRowView {
 	checkState: CheckState;
 	inMergeQueue: boolean;
 	conflicting: boolean;
-	unresolvedThreads: number;
 	watched: boolean;
 	onGreen?: OnGreenTrigger;
 	hasNeedsYou: boolean;
@@ -182,7 +181,6 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			checkState: pr.checkState,
 			inMergeQueue: Boolean(pr.inMergeQueue),
 			conflicting: Boolean(pr.conflicting),
-			unresolvedThreads: pr.unresolvedThreadCount ?? 0,
 			watched: Boolean(watched),
 			onGreen: watched?.onGreen,
 			hasNeedsYou: needsYouPrs.has(pr.number),

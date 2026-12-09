@@ -1249,7 +1249,6 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 			...topo.discoveredPrs[prKey("org/repo", 10)]!,
 			checkState: "green",
 			reviewDecision: "APPROVED",
-			unresolvedThreadCount: 2,
 			addedAt: 1000,
 		};
 
@@ -1267,7 +1266,6 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 		assert.equal(pr10View.isStacked, false);
 		assert.equal(pr10View.reviewDecision, "APPROVED");
 		assert.equal(pr10View.checkState, "green");
-		assert.equal(pr10View.unresolvedThreads, 2);
 
 		const pr11View = view.milestoneGroups[0]!.features[0]!.children[0]!.prs[1]!;
 		assert.equal(pr11View.isStacked, true);

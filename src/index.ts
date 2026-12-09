@@ -610,7 +610,6 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const key = prKey(snap.repo, snap.number);
 			const existing = store.watchedPrs[key];
 			const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
-			const unresolvedCount = snap.reviewThreads.filter((t) => !t.isResolved && !t.isOutdated).length;
 			const conflicting = snap.mergeStateStatus === "DIRTY";
 
 			if (!existing) {
@@ -629,7 +628,6 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					inMergeQueue: Boolean(snap.isInMergeQueue),
 					reviewDecision: snap.reviewDecision ?? null,
 					conflicting,
-					unresolvedThreadCount: unresolvedCount,
 					watermark: createInitialWatermark(snap, { backfill: options.backfill, ignoreChecks }),
 				};
 				added.push(snap.number);
@@ -648,7 +646,6 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				existing.inMergeQueue = Boolean(snap.isInMergeQueue);
 				existing.reviewDecision = snap.reviewDecision ?? null;
 				existing.conflicting = conflicting;
-				existing.unresolvedThreadCount = unresolvedCount;
 				updated.push(snap.number);
 			}
 

@@ -451,7 +451,6 @@ export function applyPollSnapshots(
 		watched.lastPolledAt = now;
 		watched.reviewDecision = snap.reviewDecision ?? null;
 		watched.conflicting = snap.mergeStateStatus === "DIRTY";
-		watched.unresolvedThreadCount = snap.reviewThreads.filter((t) => !t.isResolved && !t.isOutdated).length;
 
 		// 1. Handle MERGED / CLOSED PRs: auto-close old open items and unwatch
 		if (snap.state !== "OPEN") {
@@ -1033,7 +1032,6 @@ export function syncWatermarkOnDone(
 	watched.inMergeQueue = Boolean(snapshot.isInMergeQueue);
 	watched.reviewDecision = snapshot.reviewDecision ?? null;
 	watched.conflicting = snapshot.mergeStateStatus === "DIRTY";
-	watched.unresolvedThreadCount = snapshot.reviewThreads.filter((t) => !t.isResolved && !t.isOutdated).length;
 }
 
 function isInsideProjectRoot(wtPath: string, projectRoot: string | undefined): boolean {

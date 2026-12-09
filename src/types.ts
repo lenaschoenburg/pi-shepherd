@@ -135,7 +135,6 @@ export interface PrSummary {
 	checkState: CheckState;
 	inMergeQueue?: boolean;
 	conflicting?: boolean;
-	unresolvedThreadCount?: number;
 	updatedAt?: string;
 }
 

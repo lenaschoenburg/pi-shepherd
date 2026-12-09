@@ -62,10 +62,8 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 
 ## Sidebar cues
 
-- **Issues:** native status (`rev` / `wip` / `todo` / `bklg`) + blue `#issue`
-- **PRs:** `PR` (targets `main`/`master`) or `↳` (stacked child; `↑<num>` when stacked on a PR in another issue)
-- **CI & merge status:** `MQ` (merge queue) · `cf` (merge conflict) · `✓` (green) · `✗` (failing) · `◔` (pending)
-- **Review & activity:** `ok` (approved) · `chg` (changes requested) · `drf` (draft) · `Nt` (unresolved threads) · `!` (parked for your ack) · `▶` (agent working) · `•` (queued) · `→✓` (one-shot `onGreen` armed)
+- **Issues:** `○` backlog/todo · `◐` in progress · `●` in review · `✓` done
+- **PRs:** `PR` (targets `main`/`master`) or `↳` (stacked child), plus `✓` / `✗` / `◔` CI icon. Plain-English status (`approved`, `changes requested`, `draft`, `merge conflict`, `in merge queue`, `CI failing`, `stacked on #…`) appears on a muted second line only when noteworthy.
 
 ## Tests
 
