@@ -1,0 +1,1518 @@
+/**
+ * Shepherd Extension (`shepherd`)
+ *
+ * One self-contained Pi extension combining:
+ *   - Floating right-hand sidebar overlay (`Alt+W` / `/sidebar`) showing your GitHub
+ *     epic as a nested tree (`Epic -> Feature -> Task -> Open PRs`) with milestone
+ *     code-freeze timetable bars, stack-root/child cues, and clickable OSC 8 links.
+ *   - Idle-waking PR backlog (`shepherd` tool + `/shepherd`) polling GitHub via batched
+ *     GraphQL while Pi is idle (no background daemon) and waking the agent one event
+ *     at a time when `auto` is armed.
+ *
+ * Surface area:
+ *   Tool:      shepherd ({ action: "status" | "watch" | "done" | "park", ... })
+ *   Commands:  /shepherd [on | off | epic | refresh | show | hide | #pr ...]
+ *              /sidebar [show | hide | toggle | refresh]
+ *   Shortcut:  Alt+W (toggle sidebar)
+ */
+
+import { StringEnum } from "@earendil-works/pi-ai";
+import {
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	type ExtensionAPI,
+	type ExtensionContext,
+	truncateHead,
+} from "@earendil-works/pi-coding-agent";
+import { type AutocompleteItem, Box, Text, truncateToWidth } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import {
+	applyPollSnapshots,
+	classifyChecks,
+	createInitialWatermark,
+	pickNextDispatchableItem,
+	resolveWorktreeForBranch,
+	summarizeCheckState,
+	syncWatermarkOnDone,
+} from "./diff.ts";
+import { fetchEpicTopology, selectEpicWatchPrNumbers } from "./epic.ts";
+import {
+	buildFooterBadge,
+	buildWidgetLines,
+	formatItemDetail,
+	formatStatusReport,
+	formatWakeMessage,
+} from "./format.ts";
+import {
+	detectGitHubRepo,
+	discoverWorktrees,
+	fetchMyOpenPrNumbers,
+	fetchPrSnapshots,
+	type ExecFn,
+} from "./github.ts";
+import { SidebarController } from "./sidebar.ts";
+import {
+	createEmptyStore,
+	loadProjectIgnoreChecks,
+	loadStore,
+	reloadStoreFromDisk,
+	resolveProjectRoot,
+	saveStore,
+} from "./store.ts";
+import {
+	prKey,
+	type EpicConfig,
+	type EpicTopology,
+	type OnGreenAction,
+	type WatchStore,
+	type WorktreeInfo,
+} from "./types.ts";
+import { buildWorkspaceView } from "./view.ts";
+
+const STATUS_KEY = "shepherd";
+const WIDGET_KEY = "shepherd";
+const MODE_ENTRY_TYPE = "shepherd-mode";
+const LEGACY_MODE_ENTRY_TYPE = "pr-watch-mode";
+const WAKE_MESSAGE_TYPE = "shepherd";
+
+const POLL_FAST_MS = 15_000;
+const POLL_PENDING_MS = 35_000;
+const POLL_QUIET_MS = 120_000;
+const EPIC_CACHE_TTL_MS = 5 * 60 * 1000;
+const EPIC_AUTO_REFRESH_MS = 3 * 60 * 1000;
+
+const IDLE_WAKE_SYMBOL = Symbol.for("pi.idle-wake.v1");
+const WAKE_PENDING_MS = 10_000;
+
+const WATCH_SUBCOMMANDS = ["on", "off", "epic", "refresh", "show", "hide"] as const;
+const SIDEBAR_SUBCOMMANDS = ["show", "hide", "toggle", "refresh"] as const;
+
+interface IdleWakeReservation {
+	sessionId: string;
+	sentAt?: number;
+}
+
+function getIdleWakeMap(): WeakMap<object, IdleWakeReservation> {
+	const g = globalThis as Record<symbol, WeakMap<object, IdleWakeReservation> | undefined>;
+	let map = g[IDLE_WAKE_SYMBOL];
+	if (!map) {
+		map = new WeakMap<object, IdleWakeReservation>();
+		g[IDLE_WAKE_SYMBOL] = map;
+	}
+	return map;
+}
+
+function getReservation(ctx: ExtensionContext): IdleWakeReservation {
+	const map = getIdleWakeMap();
+	const manager = ctx.sessionManager as unknown as object;
+	const sessionId = ctx.sessionManager.getSessionId();
+	const current = map.get(manager);
+	if (current && current.sessionId === sessionId) return current;
+	const next: IdleWakeReservation = { sessionId };
+	map.set(manager, next);
+	return next;
+}
+
+function isReservedByAnotherWake(ctx: ExtensionContext, now = Date.now()): boolean {
+	const res = getReservation(ctx);
+	return res.sentAt !== undefined && now - res.sentAt < WAKE_PENDING_MS;
+}
+
+function parsePrNumbersFromArgs(tokens: string[]): number[] {
+	const nums: number[] = [];
+	for (const tok of tokens) {
+		const cleaned = tok.trim().replace(/^#/, "");
+		if (/^\d{1,7}$/.test(cleaned)) {
+			const n = Number(cleaned);
+			if (n > 0 && !nums.includes(n)) nums.push(n);
+		}
+	}
+	return nums;
+}
+
+function truncateToolText(text: string): string {
+	const t = truncateHead(text, { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES });
+	if (!t.truncated) return t.content;
+	return `${t.content}\n\n[Output truncated: showing ${t.outputLines} of ${t.totalLines} lines]`;
+}
+
+const prBacklogSchema = Type.Object({
+	action: StringEnum(["status", "watch", "done", "park"] as const, {
+		description:
+			"status: inspect watched PRs & backlog; watch: add/remove PRs or toggle auto-wake; done: mark item handled; park: park item in needs_you for user ack",
+	}),
+	prs: Type.Optional(
+		Type.Array(Type.Integer({ minimum: 1 }), {
+			description: "PR numbers to watch (or unwatch when remove=true)",
+		})
+	),
+	repo: Type.Optional(Type.String({ description: "GitHub repo as 'owner/name' (defaults to project repo)" })),
+	epic: Type.Optional(
+		Type.Boolean({
+			description: "With action='watch': subscribe to all open PRs in the current epic (.shepherd.json) or your open PRs",
+		})
+	),
+	remove: Type.Optional(Type.Boolean({ description: "With action='watch': unsubscribe the specified `prs`" })),
+	armed: Type.Optional(Type.Boolean({ description: "With action='watch': enable (true) or pause (false) idle auto-wake" })),
+	copilotOnGreen: Type.Optional(
+		Type.Boolean({
+			description: "With action='watch': one-shot trigger to emit ci_passed (request Copilot Adaptive review) once checks turn green",
+		})
+	),
+	notifyOnGreen: Type.Optional(
+		Type.Boolean({
+			description: "With action='watch': one-shot trigger to emit ci_passed (notify) once checks turn green",
+		})
+	),
+	backfill: Type.Optional(
+		Type.Boolean({
+			description: "With action='watch': also enqueue already-unresolved review threads when first subscribing",
+		})
+	),
+	id: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			description: "Backlog item ID for action='done', 'park', or inspecting full details (incl. draftReply) with action='status'",
+		})
+	),
+	note: Type.Optional(Type.String({ description: "Short resolution note for action='done'" })),
+	summary: Type.Optional(Type.String({ description: "Concise summary of the question/tradeoff for action='park'" })),
+	draftReply: Type.Optional(Type.String({ description: "Proposed GitHub reply or action plan for action='park'" })),
+	poll: Type.Optional(Type.Boolean({ description: "With action='status': poll GitHub live before returning status" })),
+	includeDone: Type.Optional(Type.Boolean({ description: "With action='status': include recently completed items" })),
+});
+
+export default function shepherdExtension(pi: ExtensionAPI) {
+	const exec: ExecFn = (cmd, args, opts) => pi.exec(cmd, args, opts);
+
+	let projectRoot = process.cwd();
+	let epicConfig: EpicConfig | null = null;
+	let epicLoading = false;
+
+	let store: WatchStore = createEmptyStore(projectRoot, null);
+	let cachedWorktrees: WorktreeInfo[] = [];
+
+	let armed = false;
+	let compacting = false;
+	let polling = false;
+	let hasPendingCiBuffer = false;
+	let widgetMode: "auto" | "pinned" | "hidden" = "auto";
+	let generation = 0;
+
+	let activeCtx: ExtensionContext | null = null;
+	let pollTimer: ReturnType<typeof setTimeout> | undefined;
+	let epicRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+	let activePollAbort: AbortController | null = null;
+	let activeEpicAbort: AbortController | null = null;
+	let inFlightPoll: Promise<void> | null = null;
+
+	/** Items already auto-dispatched in this session (prevents loops & double-dispatch). */
+	const dispatchedIds = new Set<number>();
+
+	const sidebar = new SidebarController({
+		getView: () =>
+			buildWorkspaceView({
+				epicCfg: epicConfig,
+				store,
+				armed,
+				polling,
+				epicLoading,
+				dispatchedIds,
+			}),
+		onToggleArmed: () => {
+			armed = !armed;
+			persistArmedMode();
+			renderUI(activeCtx);
+			scheduleNextPoll(generation);
+			if (activeCtx?.hasUI) {
+				activeCtx.ui.notify(
+					armed ? "Shepherd auto-wake ON." : "Shepherd auto-wake OFF (collect only).",
+					"info"
+				);
+			}
+			if (armed && activeCtx?.isIdle()) {
+				const myGen = generation;
+				setTimeout(() => {
+					if (myGen === generation) tryDispatchNext(activeCtx);
+				}, 0);
+			}
+		},
+		onRefresh: () => {
+			if (!activeCtx) return;
+			void pollNow(activeCtx, { silent: true });
+			if (epicConfig) void refreshEpic(activeCtx, false);
+		},
+	});
+
+	function clearPollTimer() {
+		if (pollTimer !== undefined) {
+			clearTimeout(pollTimer);
+			pollTimer = undefined;
+		}
+	}
+
+	function clearEpicRefreshTimer() {
+		if (epicRefreshTimer !== undefined) {
+			clearTimeout(epicRefreshTimer);
+			epicRefreshTimer = undefined;
+		}
+	}
+
+	function abortInFlightRequests() {
+		if (activePollAbort) {
+			activePollAbort.abort();
+			activePollAbort = null;
+		}
+		if (activeEpicAbort) {
+			activeEpicAbort.abort();
+			activeEpicAbort = null;
+		}
+	}
+
+	function persistArmedMode() {
+		try {
+			pi.appendEntry(MODE_ENTRY_TYPE, { armed });
+		} catch {
+			// Ignore if called before session is bound
+		}
+	}
+
+	function restoreArmedModeOnReload(ctx: ExtensionContext): boolean {
+		let lastArmed = false;
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (
+				entry.type === "custom" &&
+				(entry.customType === MODE_ENTRY_TYPE || entry.customType === LEGACY_MODE_ENTRY_TYPE)
+			) {
+				const data = entry.data as { armed?: unknown } | undefined;
+				if (typeof data?.armed === "boolean") {
+					lastArmed = data.armed;
+				}
+			}
+		}
+		return lastArmed;
+	}
+
+	function renderUI(ctx: ExtensionContext | null = activeCtx) {
+		sidebar.sync();
+		if (!ctx || !ctx.hasUI) return;
+
+		const theme = ctx.ui.theme;
+		ctx.ui.setStatus(STATUS_KEY, buildFooterBadge(store, armed, polling, theme));
+
+		// In TUI mode, the right-hand sidebar overlay owns display — avoid drawing a second above-editor widget
+		if (ctx.mode === "tui") {
+			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			return;
+		}
+
+		const openCount = store.items.filter((i) => i.status === "open").length;
+		const needsYouCount = store.items.filter((i) => i.status === "needs_you").length;
+		const shouldShowWidget =
+			widgetMode === "pinned" || (widgetMode === "auto" && (openCount > 0 || needsYouCount > 0));
+
+		if (!shouldShowWidget) {
+			ctx.ui.setWidget(WIDGET_KEY, undefined);
+			return;
+		}
+
+		ctx.ui.setWidget(WIDGET_KEY, buildWidgetLines(store, armed, polling, new Set(dispatchedIds), theme));
+	}
+
+	function nextPollIntervalMs(): number | null {
+		const watched = Object.values(store.watchedPrs);
+		if (watched.length === 0) return null;
+		if (hasPendingCiBuffer) return POLL_FAST_MS;
+		if (watched.some((p) => p.lastRollupPending || p.inMergeQueue)) return POLL_PENDING_MS;
+		return POLL_QUIET_MS;
+	}
+
+	function scheduleNextPoll(myGen: number) {
+		clearPollTimer();
+		if (myGen !== generation) return;
+		const delay = nextPollIntervalMs();
+		if (delay === null) return;
+		pollTimer = setTimeout(() => {
+			pollTimer = undefined;
+			if (myGen !== generation || !activeCtx) return;
+			void pollNow(activeCtx, { silent: true });
+		}, delay);
+	}
+
+	function scheduleEpicAutoRefresh(myGen: number) {
+		clearEpicRefreshTimer();
+		if (myGen !== generation || !epicConfig) return;
+		epicRefreshTimer = setTimeout(() => {
+			epicRefreshTimer = undefined;
+			if (myGen !== generation || !activeCtx || !epicConfig) return;
+			void refreshEpic(activeCtx, false);
+		}, EPIC_AUTO_REFRESH_MS);
+	}
+
+	async function refreshEpic(
+		ctx: ExtensionContext,
+		notifyOnError: boolean,
+		signal?: AbortSignal
+	): Promise<EpicTopology | null> {
+		const cfg = epicConfig;
+		if (!cfg) return null;
+		const myGen = generation;
+
+		if (activeEpicAbort) activeEpicAbort.abort();
+		const controller = new AbortController();
+		activeEpicAbort = controller;
+		const onExternalAbort = () => controller.abort();
+		signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+		epicLoading = true;
+		renderUI(ctx);
+
+		try {
+			const next = await fetchEpicTopology(exec, cfg, controller.signal);
+			if (myGen !== generation) return null;
+			epicLoading = false;
+			if (next) {
+				store = reloadStoreFromDisk(store);
+				store.epic = next;
+				if (next.viewerLogin) store.viewerLogin = next.viewerLogin;
+				saveStore(store);
+			}
+			renderUI(ctx);
+			return next;
+		} catch (err) {
+			if (myGen !== generation) return null;
+			epicLoading = false;
+			if (notifyOnError && ctx.hasUI) {
+				const msg = err instanceof Error ? err.message : String(err);
+				ctx.ui.notify(`Epic refresh failed: ${msg.slice(0, 160)}`, "warning");
+			}
+			renderUI(ctx);
+			return null;
+		} finally {
+			signal?.removeEventListener("abort", onExternalAbort);
+			if (activeEpicAbort === controller) activeEpicAbort = null;
+			if (myGen === generation) {
+				scheduleEpicAutoRefresh(myGen);
+			}
+		}
+	}
+
+	async function ensureDefaultRepo(): Promise<string | null> {
+		if (store.defaultRepo) return store.defaultRepo;
+		if (epicConfig?.repo) {
+			store.defaultRepo = epicConfig.repo;
+			return store.defaultRepo;
+		}
+		const detected = await detectGitHubRepo(exec, projectRoot);
+		if (detected) {
+			store.defaultRepo = detected;
+		}
+		return store.defaultRepo;
+	}
+
+	function tryDispatchNext(ctx: ExtensionContext | null = activeCtx): boolean {
+		if (!armed || !ctx || compacting) return false;
+		if (!ctx.isIdle()) return false;
+		if (isReservedByAnotherWake(ctx)) return false;
+
+		store = reloadStoreFromDisk(store);
+		const next = pickNextDispatchableItem(store, dispatchedIds, cachedWorktrees);
+		if (!next) return false;
+
+		dispatchedIds.add(next.id);
+		const reservation = getReservation(ctx);
+		reservation.sentAt = Date.now();
+
+		const wtRes = resolveWorktreeForBranch(next.headRefName, cachedWorktrees, store.watchedPrs, store.projectRoot);
+		const wakeText = formatWakeMessage(next, wtRes);
+
+		pi.sendMessage(
+			{
+				customType: WAKE_MESSAGE_TYPE,
+				content: wakeText,
+				display: true,
+				details: {
+					itemId: next.id,
+					repo: next.repo,
+					prNumber: next.prNumber,
+					kind: next.kind,
+					actorKind: next.actorKind,
+					summary: next.summary,
+				},
+			},
+			{ triggerTurn: true, deliverAs: "followUp" }
+		);
+
+		renderUI(ctx);
+		return true;
+	}
+
+	async function pollNow(
+		ctx: ExtensionContext,
+		options: { silent?: boolean; signal?: AbortSignal } = {}
+	): Promise<{ newCount: number; autoClosedCount: number; error?: string }> {
+		if (inFlightPoll) {
+			await inFlightPoll;
+			return { newCount: 0, autoClosedCount: 0 };
+		}
+
+		const myGen = generation;
+		store = reloadStoreFromDisk(store);
+		const watchedList = Object.values(store.watchedPrs);
+		if (watchedList.length === 0) {
+			cachedWorktrees = await discoverWorktrees(exec, projectRoot);
+			renderUI(ctx);
+			return { newCount: 0, autoClosedCount: 0 };
+		}
+
+		let outcome: { newCount: number; autoClosedCount: number; error?: string } = {
+			newCount: 0,
+			autoClosedCount: 0,
+		};
+
+		const run = async () => {
+			polling = true;
+			renderUI(ctx);
+
+			const controller = new AbortController();
+			activePollAbort = controller;
+			const onExternalAbort = () => controller.abort();
+			options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+			try {
+				const byRepo = new Map<string, number[]>();
+				for (const pr of watchedList) {
+					const list = byRepo.get(pr.repo) ?? [];
+					list.push(pr.number);
+					byRepo.set(pr.repo, list);
+				}
+
+				const [worktrees, ...repoResults] = await Promise.all([
+					discoverWorktrees(exec, projectRoot),
+					...Array.from(byRepo.entries()).map(([repo, nums]) =>
+						fetchPrSnapshots(exec, repo, nums, controller.signal)
+					),
+				]);
+
+				if (myGen !== generation) return;
+				cachedWorktrees = worktrees;
+
+				// Reload right before mutating+saving so sibling sessions' done/park/watch
+				// writes during our network call are never overwritten by stale memory.
+				store = reloadStoreFromDisk(store);
+
+				const allSnapshots = [];
+				for (const res of repoResults) {
+					if (res.viewerLogin) store.viewerLogin = res.viewerLogin;
+					allSnapshots.push(...res.snapshots);
+				}
+
+				const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
+				const diff = applyPollSnapshots(store, allSnapshots, {
+					now: Date.now(),
+					viewerLogin: store.viewerLogin,
+					dispatchedIds,
+					ignoreChecks,
+				});
+
+				hasPendingCiBuffer = diff.hasPendingCiBuffer;
+				for (const closedId of diff.autoClosedItemIds) {
+					dispatchedIds.delete(closedId);
+				}
+
+				saveStore(store);
+
+				if (diff.unwatchedKeys.length > 0 && epicConfig) {
+					void refreshEpic(ctx, false);
+				}
+
+				outcome = {
+					newCount: diff.newItems.length,
+					autoClosedCount: diff.autoClosedItemIds.length,
+				};
+
+				if (ctx.hasUI) {
+					for (const note of diff.quietNotifications) {
+						ctx.ui.notify(note, "info");
+					}
+					if (diff.newItems.length > 0 && !armed) {
+						const first = diff.newItems[0]!;
+						const msg =
+							diff.newItems.length === 1
+								? `PR #${first.prNumber}: ${first.summary}`
+								: `${diff.newItems.length} new PR events queued (run /shepherd or /shepherd on)`;
+						ctx.ui.notify(msg, "info");
+					}
+				}
+			} catch (err) {
+				if (myGen !== generation) return;
+				const message = err instanceof Error ? err.message : String(err);
+				outcome = { newCount: 0, autoClosedCount: 0, error: message };
+				if (!options.silent && ctx.hasUI) {
+					ctx.ui.notify(`Shepherd poll failed: ${message.slice(0, 160)}`, "warning");
+				}
+			} finally {
+				options.signal?.removeEventListener("abort", onExternalAbort);
+				if (activePollAbort === controller) activePollAbort = null;
+				if (myGen === generation) {
+					polling = false;
+					renderUI(ctx);
+					scheduleNextPoll(myGen);
+					if (armed && ctx.isIdle()) {
+						setTimeout(() => {
+							if (myGen === generation) tryDispatchNext(activeCtx);
+						}, 0);
+					}
+				}
+			}
+		};
+
+		inFlightPoll = run().finally(() => {
+			inFlightPoll = null;
+		});
+		await inFlightPoll;
+		return outcome;
+	}
+
+	async function subscribePrs(
+		ctx: ExtensionContext,
+		repo: string,
+		prNumbers: number[],
+		options: { backfill?: boolean; onGreen?: OnGreenAction; signal?: AbortSignal } = {}
+	): Promise<{
+		added: number[];
+		updated: number[];
+		alreadyGreen: number[];
+		missing: number[];
+		backfilledCount: number;
+	}> {
+		const unique = Array.from(new Set(prNumbers.filter((n) => Number.isInteger(n) && n > 0)));
+		const added: number[] = [];
+		const updated: number[] = [];
+		const alreadyGreen: number[] = [];
+		let backfilledCount = 0;
+
+		if (unique.length === 0) {
+			return { added, updated, alreadyGreen, missing: [], backfilledCount };
+		}
+
+		const [worktrees, fetched] = await Promise.all([
+			discoverWorktrees(exec, projectRoot),
+			fetchPrSnapshots(exec, repo, unique, options.signal),
+		]);
+		cachedWorktrees = worktrees;
+		store = reloadStoreFromDisk(store);
+		if (fetched.viewerLogin) store.viewerLogin = fetched.viewerLogin;
+		if (!store.defaultRepo) store.defaultRepo = repo;
+
+		const now = Date.now();
+		const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
+		const backfillSnapshots = [];
+
+		for (const snap of fetched.snapshots) {
+			if (snap.state !== "OPEN") continue;
+			const key = prKey(snap.repo, snap.number);
+			const existing = store.watchedPrs[key];
+			const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
+			const unresolvedCount = snap.reviewThreads.filter((t) => !t.isResolved && !t.isOutdated).length;
+			const conflicting = snap.mergeStateStatus === "DIRTY";
+
+			if (!existing) {
+				store.watchedPrs[key] = {
+					repo: snap.repo,
+					number: snap.number,
+					title: snap.title,
+					url: snap.url,
+					headRefName: snap.headRefName,
+					baseRefName: snap.baseRefName,
+					isDraft: snap.isDraft,
+					addedAt: now,
+					lastPolledAt: now,
+					lastRollupPending: classified.pendingCount > 0,
+					checkState: summarizeCheckState(classified),
+					inMergeQueue: Boolean(snap.isInMergeQueue),
+					reviewDecision: snap.reviewDecision ?? null,
+					conflicting,
+					unresolvedThreadCount: unresolvedCount,
+					watermark: createInitialWatermark(snap, { backfill: options.backfill, ignoreChecks }),
+				};
+				added.push(snap.number);
+				if (options.backfill) {
+					backfillSnapshots.push(snap);
+				}
+			} else {
+				existing.title = snap.title;
+				existing.url = snap.url;
+				existing.headRefName = snap.headRefName;
+				existing.baseRefName = snap.baseRefName;
+				existing.isDraft = snap.isDraft;
+				existing.lastPolledAt = now;
+				existing.lastRollupPending = classified.pendingCount > 0;
+				existing.checkState = summarizeCheckState(classified);
+				existing.inMergeQueue = Boolean(snap.isInMergeQueue);
+				existing.reviewDecision = snap.reviewDecision ?? null;
+				existing.conflicting = conflicting;
+				existing.unresolvedThreadCount = unresolvedCount;
+				updated.push(snap.number);
+			}
+
+			if (options.onGreen) {
+				if (classified.allGreen) {
+					alreadyGreen.push(snap.number);
+				} else {
+					const entry = store.watchedPrs[key]!;
+					entry.onGreen = options.onGreen;
+					entry.onGreenArmedAt = now;
+				}
+			}
+		}
+
+		if (backfillSnapshots.length > 0) {
+			const diff = applyPollSnapshots(store, backfillSnapshots, {
+				now,
+				viewerLogin: store.viewerLogin,
+				dispatchedIds,
+				ignoreChecks,
+			});
+			backfilledCount = diff.newItems.length;
+		}
+
+		saveStore(store);
+		renderUI(ctx);
+		scheduleNextPoll(generation);
+
+		return { added, updated, alreadyGreen, missing: fetched.missing, backfilledCount };
+	}
+
+	function unsubscribePrs(ctx: ExtensionContext, repo: string, prNumbers: number[]): number[] {
+		store = reloadStoreFromDisk(store);
+		const removed: number[] = [];
+		const now = Date.now();
+		for (const n of prNumbers) {
+			const key = prKey(repo, n);
+			if (!store.watchedPrs[key]) continue;
+			delete store.watchedPrs[key];
+			removed.push(n);
+			for (const item of store.items) {
+				if (item.repo === repo && item.prNumber === n && item.status !== "done") {
+					item.status = "done";
+					item.updatedAt = now;
+					item.resolutionNote = "Unwatched";
+					dispatchedIds.delete(item.id);
+				}
+			}
+		}
+		if (removed.length > 0) {
+			saveStore(store);
+			renderUI(ctx);
+			scheduleNextPoll(generation);
+		}
+		return removed;
+	}
+
+	// --- Lifecycle Events ---
+
+	pi.on("session_start", (event, ctx) => {
+		generation++;
+		const myGen = generation;
+		clearPollTimer();
+		clearEpicRefreshTimer();
+		abortInFlightRequests();
+		sidebar.unmount();
+
+		activeCtx = ctx;
+		compacting = false;
+		polling = false;
+		epicLoading = false;
+		hasPendingCiBuffer = false;
+		dispatchedIds.clear();
+
+		const resolved = resolveProjectRoot(ctx.cwd);
+		projectRoot = resolved.root;
+		epicConfig = resolved.epicConfig;
+		store = loadStore(projectRoot, epicConfig?.repo ?? null);
+
+		// Preserve armed state only on /reload; fresh sessions start calmly in collect mode
+		armed = event.reason === "reload" ? restoreArmedModeOnReload(ctx) : false;
+		widgetMode = "auto";
+
+		if (ctx.mode === "tui") {
+			sidebar.mount(ctx);
+		}
+		renderUI(ctx);
+
+		if (epicConfig && ctx.hasUI) {
+			const cachedEpic = store.epic && store.epic.epicNumber === epicConfig.epic ? store.epic : null;
+			const stale = !cachedEpic || Date.now() - cachedEpic.fetchedAt > EPIC_CACHE_TTL_MS;
+			if (stale) {
+				void refreshEpic(ctx, false);
+			} else {
+				scheduleEpicAutoRefresh(myGen);
+			}
+		}
+
+		// Catch up immediately on startup/new/resume/reload so backlog reflects everything since last session
+		if (Object.keys(store.watchedPrs).length > 0) {
+			void pollNow(ctx, { silent: true });
+		} else {
+			void discoverWorktrees(exec, projectRoot).then((wts) => {
+				if (myGen === generation) cachedWorktrees = wts;
+			});
+		}
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		const res = getReservation(ctx);
+		res.sentAt = undefined;
+	});
+
+	pi.on("session_before_compact", () => {
+		compacting = true;
+	});
+
+	pi.on("session_compact", (_event, ctx) => {
+		compacting = false;
+		if (armed && ctx.isIdle()) {
+			const myGen = generation;
+			setTimeout(() => {
+				if (myGen === generation) tryDispatchNext(activeCtx);
+			}, 0);
+		}
+	});
+
+	pi.on("session_compact_failed", (_event, ctx) => {
+		compacting = false;
+		if (armed && ctx.isIdle()) {
+			const myGen = generation;
+			setTimeout(() => {
+				if (myGen === generation) tryDispatchNext(activeCtx);
+			}, 0);
+		}
+	});
+
+	pi.on("agent_settled", (event, ctx) => {
+		activeCtx = ctx;
+
+		if (event.aborted) {
+			if (armed) {
+				armed = false;
+				persistArmedMode();
+				renderUI(ctx);
+				if (ctx.hasUI) {
+					ctx.ui.notify("Shepherd auto-wake paused (aborted). Run /shepherd on to resume.", "info");
+				}
+			}
+			return;
+		}
+
+		if (armed) {
+			const myGen = generation;
+			setTimeout(() => {
+				if (myGen === generation) tryDispatchNext(activeCtx);
+			}, 0);
+		}
+	});
+
+	pi.on("session_shutdown", (event) => {
+		generation++;
+		clearPollTimer();
+		clearEpicRefreshTimer();
+		abortInFlightRequests();
+		sidebar.unmount();
+		if (event.reason !== "reload" && activeCtx) {
+			try {
+				const res = getReservation(activeCtx);
+				res.sentAt = undefined;
+			} catch {
+				// ctx may already be stale
+			}
+		}
+		dispatchedIds.clear();
+		polling = false;
+		epicLoading = false;
+		compacting = false;
+		activeCtx = null;
+	});
+
+	// --- Custom Message Renderer for Wake Notices ---
+
+	pi.registerMessageRenderer(WAKE_MESSAGE_TYPE, (message, options, theme) => {
+		const details = message.details as
+			| { itemId?: number; repo?: string; prNumber?: number; kind?: string; actorKind?: string; summary?: string }
+			| undefined;
+		const header = details?.itemId
+			? `${theme.fg("accent", theme.bold(`👁 shepherd #${details.itemId}`))} ${theme.fg("muted", `PR #${details.prNumber}`)} ${theme.fg("dim", `(${details.kind})`)} — ${details.summary ?? ""}`
+			: `${theme.fg("accent", theme.bold("👁 shepherd"))} event`;
+
+		if (options.expanded) {
+			const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
+			box.addChild(new Text(header, 0, 0));
+			box.addChild(new Text(theme.fg("dim", String(message.content)), 0, 0));
+			return box;
+		}
+
+		const hint = options.keyHint("app.tools.expand", "to expand");
+		const suffix = hint ? ` ${theme.fg("dim", `(${hint})`)}` : "";
+		return new Text(`${header}${suffix}`, options.outputPad, 0);
+	});
+
+	// --- Tool: `shepherd` ---
+
+	pi.registerTool({
+		name: "shepherd",
+		label: "Shepherd",
+		description:
+			"Subscribe to GitHub PR reviews, CI failures, flaky-test alerts, approvals, merge-queue ejections, and one-shot CI-green triggers with native idle auto-wake (status, watch, done, park). Subscribe with armed:true and return control — never write bash sleep/poll loops.",
+		promptSnippet: "Monitor GitHub epic PRs/reviews/CI/merge-queue events and manage the auto-waking shepherd backlog",
+		promptGuidelines: [
+			"Use shepherd({ action: 'watch', prs: [...], armed: true }) (or epic: true) whenever asked to monitor PRs, wait for CI/reviews/merge queue, or request a review once green (copilotOnGreen: true) — then return control; the extension polls in the background while Pi is idle and wakes this session automatically. Never write bash sleep/for polling loops.",
+			"When woken by a shepherd event: auto-handle bot reviews, clear CI failures, flaky-test alerts, merge-queue ejections, simple human nits, and the PR author's own review comments, then call shepherd({ action: 'done', id, note }); park substantial human design/scope discussions via shepherd({ action: 'park', id, summary, draftReply }) without posting a reply to GitHub.",
+		],
+		executionMode: "sequential",
+		parameters: prBacklogSchema,
+
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			activeCtx = ctx;
+
+			if (params.action === "status") {
+				if (params.poll) {
+					await pollNow(ctx, { silent: true, signal });
+				} else {
+					store = reloadStoreFromDisk(store);
+					cachedWorktrees = await discoverWorktrees(exec, projectRoot);
+				}
+				if (typeof params.id === "number") {
+					const item = store.items.find((i) => i.id === params.id);
+					if (!item) {
+						throw new Error(`Backlog item #${params.id} not found.`);
+					}
+					const wtRes = resolveWorktreeForBranch(
+						item.headRefName,
+						cachedWorktrees,
+						store.watchedPrs,
+						store.projectRoot
+					);
+					return {
+						content: [{ type: "text", text: truncateToolText(formatItemDetail(item, wtRes)) }],
+						details: { action: "status", id: item.id, prNumber: item.prNumber, status: item.status },
+					};
+				}
+				const text = truncateToolText(
+					formatStatusReport(store, cachedWorktrees, armed, dispatchedIds, {
+						includeDone: params.includeDone,
+					})
+				);
+				return {
+					content: [{ type: "text", text }],
+					details: {
+						action: "status",
+						armed,
+						watched: Object.keys(store.watchedPrs).length,
+						open: store.items.filter((i) => i.status === "open").length,
+						needsYou: store.items.filter((i) => i.status === "needs_you").length,
+					},
+				};
+			}
+
+			if (params.action === "watch") {
+				const repo = params.repo?.trim() || (await ensureDefaultRepo());
+				const messages: string[] = [];
+
+				if (params.remove) {
+					if (!repo) throw new Error("Cannot determine GitHub repository; pass `repo: 'owner/name'`.");
+					const toRemove = params.prs ?? [];
+					if (toRemove.length === 0) throw new Error("Pass `prs: [...]` with `remove: true`.");
+					const removed = unsubscribePrs(ctx, repo, toRemove);
+					messages.push(
+						removed.length > 0
+							? `Unwatched ${removed.map((n) => `#${n}`).join(", ")}.`
+							: "None of those PRs were currently watched."
+					);
+				} else {
+					let targetPrs: number[] = Array.isArray(params.prs) ? [...params.prs] : [];
+					let resolvedRepo = repo;
+
+					if (params.epic) {
+						if (epicConfig) {
+							resolvedRepo = epicConfig.repo;
+							const topology = (await refreshEpic(ctx, false, signal)) ?? store.epic;
+							if (topology) {
+								targetPrs.push(...selectEpicWatchPrNumbers(topology, epicConfig, store.viewerLogin));
+							}
+						} else {
+							if (!resolvedRepo) {
+								throw new Error("No .shepherd.json or GitHub remote found; pass `repo: 'owner/name'`.");
+							}
+							const mine = await fetchMyOpenPrNumbers(exec, resolvedRepo, signal);
+							targetPrs.push(...mine);
+						}
+					}
+
+					targetPrs = Array.from(new Set(targetPrs));
+
+					if (targetPrs.length > 0) {
+						if (!resolvedRepo) {
+							throw new Error("Cannot determine GitHub repository; pass `repo: 'owner/name'`.");
+						}
+						const onGreen: OnGreenAction | undefined = params.copilotOnGreen
+							? "copilot"
+							: params.notifyOnGreen
+								? "notify"
+								: undefined;
+						const sub = await subscribePrs(ctx, resolvedRepo, targetPrs, {
+							backfill: params.backfill,
+							onGreen,
+							signal,
+						});
+						if (sub.added.length > 0) {
+							messages.push(`Watching ${sub.added.length} new PR(s): ${sub.added.map((n) => `#${n}`).join(", ")}.`);
+						}
+						if (sub.updated.length > 0) {
+							messages.push(`Already watching: ${sub.updated.map((n) => `#${n}`).join(", ")}.`);
+						}
+						if (onGreen) {
+							const armedFor = [...sub.added, ...sub.updated].filter((n) => !sub.alreadyGreen.includes(n));
+							if (armedFor.length > 0) {
+								messages.push(`Armed one-shot onGreen='${onGreen}' for ${armedFor.map((n) => `#${n}`).join(", ")}.`);
+							}
+							if (sub.alreadyGreen.length > 0) {
+								messages.push(
+									`Already green right now (no need to wait): ${sub.alreadyGreen.map((n) => `#${n}`).join(", ")}.`
+								);
+							}
+						}
+						if (sub.backfilledCount > 0) {
+							messages.push(`Backfilled ${sub.backfilledCount} event(s) from unresolved threads.`);
+						}
+						if (sub.missing.length > 0) {
+							messages.push(`Not found: ${sub.missing.map((n) => `#${n}`).join(", ")}.`);
+						}
+					} else if (params.epic) {
+						messages.push("No open PRs found for this epic.");
+					}
+				}
+
+				if (typeof params.armed === "boolean") {
+					armed = params.armed;
+					persistArmedMode();
+					messages.push(
+						armed
+							? "Auto-wake is now ON (will process open backlog items one by one and sleep until new events arrive)."
+							: "Auto-wake is now OFF (events will collect quietly in the backlog)."
+					);
+				}
+
+				if (messages.length === 0) {
+					messages.push("No changes requested. Pass `prs`, `epic: true`, or `armed: true|false`.");
+				}
+
+				renderUI(ctx);
+				scheduleNextPoll(generation);
+
+				return {
+					content: [{ type: "text", text: messages.join("\n") }],
+					details: {
+						action: "watch",
+						armed,
+						watched: Object.keys(store.watchedPrs).length,
+						open: store.items.filter((i) => i.status === "open").length,
+						needsYou: store.items.filter((i) => i.status === "needs_you").length,
+					},
+				};
+			}
+
+			if (params.action === "done") {
+				if (typeof params.id !== "number") {
+					throw new Error("`id` is required for action='done'.");
+				}
+				store = reloadStoreFromDisk(store);
+				const item = store.items.find((i) => i.id === params.id);
+				if (!item) {
+					throw new Error(`Backlog item #${params.id} not found.`);
+				}
+
+				item.status = "done";
+				item.updatedAt = Date.now();
+				item.resolutionNote = params.note?.trim() || "Handled";
+				dispatchedIds.delete(item.id);
+
+				// Persist done status immediately before async network watermark sync
+				saveStore(store);
+
+				// Sync watermark for this PR so any replies Pi just posted via `gh` never self-echo
+				const watchedBefore = store.watchedPrs[prKey(item.repo, item.prNumber)];
+				let synced = false;
+				if (watchedBefore) {
+					try {
+						const fetched = await fetchPrSnapshots(exec, item.repo, [item.prNumber], signal);
+						store = reloadStoreFromDisk(store);
+						if (fetched.viewerLogin) store.viewerLogin = fetched.viewerLogin;
+						const snap = fetched.snapshots[0];
+						const watchedFresh = store.watchedPrs[prKey(item.repo, item.prNumber)];
+						const itemFresh = store.items.find((i) => i.id === params.id) ?? item;
+						if (snap && watchedFresh) {
+							syncWatermarkOnDone(watchedFresh, itemFresh, snap, store.viewerLogin);
+							synced = true;
+							saveStore(store);
+						}
+					} catch {
+						// Best-effort watermark sync; never fail marking done on transient network error
+					}
+				}
+
+				renderUI(ctx);
+
+				const openLeft = store.items.filter((i) => i.status === "open").length;
+				const needsYouLeft = store.items.filter((i) => i.status === "needs_you").length;
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Marked #${item.id} (PR #${item.prNumber}) done${synced ? " (watermark synced)" : ""}. Remaining: ${openLeft} open, ${needsYouLeft} needs you.`,
+						},
+					],
+					details: {
+						action: "done",
+						id: item.id,
+						prNumber: item.prNumber,
+						openLeft,
+						needsYouLeft,
+					},
+				};
+			}
+
+			if (params.action === "park") {
+				if (typeof params.id !== "number") {
+					throw new Error("`id` is required for action='park'.");
+				}
+				store = reloadStoreFromDisk(store);
+				const item = store.items.find((i) => i.id === params.id);
+				if (!item) {
+					throw new Error(`Backlog item #${params.id} not found.`);
+				}
+
+				item.status = "needs_you";
+				item.updatedAt = Date.now();
+				item.parkedSummary = params.summary?.trim() || item.summary;
+				if (params.draftReply?.trim()) {
+					item.draftReply = params.draftReply.trim();
+				}
+				dispatchedIds.delete(item.id);
+
+				saveStore(store);
+				renderUI(ctx);
+
+				const openLeft = store.items.filter((i) => i.status === "open").length;
+				const needsYouLeft = store.items.filter((i) => i.status === "needs_you").length;
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Parked #${item.id} (PR #${item.prNumber}) in 'needs_you' for user ack. Remaining: ${openLeft} open, ${needsYouLeft} needs you.`,
+						},
+					],
+					details: {
+						action: "park",
+						id: item.id,
+						prNumber: item.prNumber,
+						openLeft,
+						needsYouLeft,
+					},
+				};
+			}
+
+			throw new Error(`Unsupported action: ${String(params.action)}`);
+		},
+
+		renderCall(args, theme, context) {
+			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+			const parts = [theme.fg("toolTitle", theme.bold("shepherd")), theme.fg("muted", args.action)];
+			if (typeof args.id === "number") parts.push(theme.fg("accent", `#${args.id}`));
+			if (Array.isArray(args.prs) && args.prs.length > 0) {
+				parts.push(theme.fg("dim", args.prs.map((n: number) => `#${n}`).join(",")));
+			}
+			if (args.epic) parts.push(theme.fg("dim", "epic"));
+			if (typeof args.armed === "boolean") parts.push(theme.fg("dim", args.armed ? "auto=on" : "auto=off"));
+			text.setText(parts.join(" "));
+			return text;
+		},
+
+		renderResult(result, { expanded, isPartial }, theme, context) {
+			if (isPartial) {
+				return new Text(theme.fg("warning", "Polling GitHub…"), 0, 0);
+			}
+			const raw = result.content[0]?.type === "text" ? result.content[0].text : "";
+			const firstLine = raw.split(/\r?\n/)[0] ?? "OK";
+			if (expanded) {
+				return new Text(raw, 0, 0);
+			}
+			const hasMore = raw.includes("\n");
+			const hint = hasMore ? ` (${context.keyHint("app.tools.expand", "to expand")})` : "";
+			return new Text(`${theme.fg("success", "✓")} ${firstLine}${theme.fg("dim", hint)}`, 0, 0);
+		},
+	});
+
+	// --- Shortcut & Command: Sidebar (`Alt+W` / `/sidebar`) ---
+
+	pi.registerShortcut("alt+w", {
+		description: "Toggle the right-hand Shepherd sidebar",
+		handler: async (ctx) => {
+			if (ctx.mode !== "tui") return;
+			activeCtx = ctx;
+			if (!sidebar.hasContent()) {
+				ctx.ui.notify(
+					"Sidebar has nothing to show here (no .shepherd.json or watched PRs).",
+					"info"
+				);
+				return;
+			}
+			sidebar.toggle(ctx);
+		},
+	});
+
+	pi.registerCommand("sidebar", {
+		description: "Show, hide, toggle, or refresh the right-hand Shepherd sidebar",
+		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+			const trimmed = prefix.trimStart();
+			if (!trimmed.includes(" ")) {
+				const matches = SIDEBAR_SUBCOMMANDS.filter((s) => s.startsWith(trimmed));
+				return matches.length > 0 ? matches.map((s) => ({ value: s, label: s })) : null;
+			}
+			return null;
+		},
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const sub = args.trim().split(/\s+/)[0]?.toLowerCase() || "toggle";
+
+			if (ctx.mode !== "tui") {
+				ctx.ui.notify("Sidebar is only available in interactive TUI mode.", "info");
+				return;
+			}
+
+			if (sub === "refresh") {
+				sidebar.setVisible(true, ctx);
+				void pollNow(ctx, { silent: true });
+				if (epicConfig) void refreshEpic(ctx, true);
+				ctx.ui.notify("Refreshing Shepherd epic tree and watched PRs…", "info");
+				return;
+			}
+
+			if (sub === "show") {
+				sidebar.setVisible(true, ctx);
+				if (!sidebar.hasContent()) {
+					ctx.ui.notify("No .shepherd.json or watched PRs yet. Try /shepherd epic.", "info");
+				}
+				return;
+			}
+
+			if (sub === "hide") {
+				sidebar.setVisible(false, ctx);
+				return;
+			}
+
+			if (sub === "toggle") {
+				if (!sidebar.hasContent()) {
+					ctx.ui.notify("No .shepherd.json or watched PRs yet. Try /shepherd epic.", "info");
+					return;
+				}
+				sidebar.toggle(ctx);
+				return;
+			}
+
+			ctx.ui.notify(`Unknown /sidebar subcommand '${sub}'. Try: ${SIDEBAR_SUBCOMMANDS.join(", ")}`, "warning");
+		},
+	});
+
+	// --- Command: `/shepherd` ---
+
+	pi.registerCommand("shepherd", {
+		description: "Shepherd GitHub epics & PRs (/shepherd [on|off|epic|refresh|show|hide|#pr])",
+		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
+			const trimmed = prefix.trimStart();
+			if (!trimmed.includes(" ")) {
+				const matches = WATCH_SUBCOMMANDS.filter((s) => s.startsWith(trimmed));
+				return matches.length > 0 ? matches.map((s) => ({ value: s, label: s })) : null;
+			}
+			return null;
+		},
+		handler: async (args, ctx) => {
+			activeCtx = ctx;
+			const tokens = args.trim().split(/\s+/).filter(Boolean);
+			const sub = tokens[0]?.toLowerCase() ?? "";
+
+			if (sub === "on") {
+				armed = true;
+				persistArmedMode();
+				renderUI(ctx);
+				scheduleNextPoll(generation);
+				if (ctx.hasUI) {
+					const openCount = store.items.filter((i) => i.status === "open").length;
+					ctx.ui.notify(
+						openCount > 0
+							? `Shepherd auto-wake ON (${openCount} open item(s) — draining now).`
+							: "Shepherd auto-wake ON (will wake when new events arrive).",
+						"info"
+					);
+				}
+				if (ctx.isIdle()) {
+					setTimeout(() => tryDispatchNext(activeCtx), 0);
+				}
+				return;
+			}
+
+			if (sub === "off" || sub === "pause") {
+				armed = false;
+				persistArmedMode();
+				renderUI(ctx);
+				if (ctx.hasUI) ctx.ui.notify("Shepherd auto-wake OFF (collecting quietly in backlog).", "info");
+				return;
+			}
+
+			if (sub === "show") {
+				if (ctx.mode === "tui") {
+					sidebar.setVisible(true, ctx);
+					return;
+				}
+				widgetMode = "pinned";
+				renderUI(ctx);
+				return;
+			}
+
+			if (sub === "hide") {
+				if (ctx.mode === "tui") {
+					sidebar.setVisible(false, ctx);
+					return;
+				}
+				widgetMode = "hidden";
+				renderUI(ctx);
+				return;
+			}
+
+			if (sub === "refresh") {
+				const [res] = await Promise.all([
+					pollNow(ctx, { silent: false }),
+					epicConfig ? refreshEpic(ctx, false) : Promise.resolve(),
+				]);
+				if (!res.error && ctx.hasUI) {
+					const open = store.items.filter((i) => i.status === "open").length;
+					const ack = store.items.filter((i) => i.status === "needs_you").length;
+					ctx.ui.notify(
+						`Shepherd refreshed: ${res.newCount} new, ${open} open, ${ack} needs you.`,
+						"info"
+					);
+				}
+				return;
+			}
+
+			if (sub === "epic") {
+				const backfill = tokens.includes("--backfill");
+				try {
+					let repo: string | null = null;
+					let prs: number[] = [];
+					if (epicConfig) {
+						repo = epicConfig.repo;
+						const topology = (await refreshEpic(ctx, false)) ?? store.epic;
+						prs = topology ? selectEpicWatchPrNumbers(topology, epicConfig, store.viewerLogin) : [];
+					} else {
+						repo = await ensureDefaultRepo();
+						if (!repo) {
+							ctx.ui.notify("No .shepherd.json or GitHub remote found.", "warning");
+							return;
+						}
+						prs = await fetchMyOpenPrNumbers(exec, repo);
+					}
+					if (prs.length === 0) {
+						ctx.ui.notify("No open PRs found to watch.", "info");
+						return;
+					}
+					const res = await subscribePrs(ctx, repo, prs, { backfill });
+					ctx.ui.notify(
+						`Watching ${Object.keys(store.watchedPrs).length} PR(s) (${res.added.length} newly added${res.backfilledCount ? `, ${res.backfilledCount} backfilled` : ""}).`,
+						"info"
+					);
+				} catch (err) {
+					ctx.ui.notify(
+						`Failed to load epic PRs: ${err instanceof Error ? err.message : String(err)}`,
+						"warning"
+					);
+				}
+				return;
+			}
+
+			const prNums = parsePrNumbersFromArgs(tokens);
+			if (prNums.length > 0) {
+				const repo = await ensureDefaultRepo();
+				if (!repo) {
+					ctx.ui.notify("Could not detect GitHub repository for this directory.", "warning");
+					return;
+				}
+				const backfill = tokens.includes("--backfill");
+				try {
+					const res = await subscribePrs(ctx, repo, prNums, { backfill });
+					const parts: string[] = [];
+					if (res.added.length > 0) parts.push(`added ${res.added.map((n) => `#${n}`).join(", ")}`);
+					if (res.updated.length > 0) parts.push(`already watching ${res.updated.map((n) => `#${n}`).join(", ")}`);
+					if (res.backfilledCount > 0) parts.push(`backfilled ${res.backfilledCount} event(s)`);
+					if (res.missing.length > 0) parts.push(`not found: ${res.missing.map((n) => `#${n}`).join(", ")}`);
+					ctx.ui.notify(`Shepherd: ${parts.join(" · ") || "no open PRs matched"}.`, "info");
+				} catch (err) {
+					ctx.ui.notify(
+						`Failed to watch PR(s): ${err instanceof Error ? err.message : String(err)}`,
+						"warning"
+					);
+				}
+				return;
+			}
+
+			if (sub) {
+				ctx.ui.notify(`Unknown /shepherd argument '${sub}'. Try: ${WATCH_SUBCOMMANDS.join(", ")}, or #pr`, "warning");
+				return;
+			}
+
+			if (!ctx.hasUI) return;
+
+			// Interactive menu
+			const needsYou = store.items.filter((i) => i.status === "needs_you");
+			const open = store.items.filter((i) => i.status === "open");
+			const watched = Object.values(store.watchedPrs).sort((a, b) => a.number - b.number);
+
+			const choices: Array<{ label: string; run: () => Promise<void> | void }> = [];
+
+			for (const item of needsYou) {
+				const detail = item.parkedSummary ?? item.summary;
+				choices.push({
+					label: `⚠ [#${item.id}] PR #${item.prNumber} (needs ack) — ${detail.slice(0, 70)}`,
+					run: () => {
+						const draftPart = item.draftReply ? `\n\nProposed reply:\n${item.draftReply}` : "";
+						ctx.ui.setEditorText(
+							`Let's review parked Shepherd item #${item.id} on PR #${item.prNumber}: ${detail}${draftPart}`
+						);
+					},
+				});
+			}
+
+			for (const item of open) {
+				choices.push({
+					label: `• [#${item.id}] PR #${item.prNumber} — ${item.summary.slice(0, 75)}`,
+					run: () => {
+						ctx.ui.setEditorText(
+							`Handle Shepherd item #${item.id} on ${item.repo}#${item.prNumber} (${item.summary}). Use shepherd(status) if you need full details, then mark it done or park it.`
+						);
+					},
+				});
+			}
+
+			choices.push({
+				label: armed ? "Pause auto-wake (switch to collect only)" : "Turn auto-wake ON (drain backlog & sleep)",
+				run: () => {
+					armed = !armed;
+					persistArmedMode();
+					renderUI(ctx);
+					scheduleNextPoll(generation);
+					ctx.ui.notify(
+						armed ? "Shepherd auto-wake ON." : "Shepherd auto-wake OFF (collect only).",
+						"info"
+					);
+					if (armed && ctx.isIdle()) {
+						setTimeout(() => tryDispatchNext(activeCtx), 0);
+					}
+				},
+			});
+
+			choices.push({
+				label: epicConfig
+					? `Watch all open PRs from epic #${epicConfig.epic}`
+					: "Watch all my open PRs in this repo",
+				run: async () => {
+					const repo = epicConfig?.repo ?? (await ensureDefaultRepo());
+					if (!repo) {
+						ctx.ui.notify("Could not detect GitHub repository.", "warning");
+						return;
+					}
+					let prs: number[] = [];
+					if (epicConfig) {
+						const topology = (await refreshEpic(ctx, false)) ?? store.epic;
+						prs = topology ? selectEpicWatchPrNumbers(topology, epicConfig, store.viewerLogin) : [];
+					} else {
+						prs = await fetchMyOpenPrNumbers(exec, repo);
+					}
+					const res = await subscribePrs(ctx, repo, prs);
+					ctx.ui.notify(
+						`Watching ${Object.keys(store.watchedPrs).length} PR(s) (${res.added.length} newly added).`,
+						"info"
+					);
+				},
+			});
+
+			choices.push({
+				label: "Add PR number(s)…",
+				run: async () => {
+					const entered = await ctx.ui.input(
+						"PR number(s) to watch (space-separated, optional --backfill):",
+						"#123"
+					);
+					if (!entered?.trim()) return;
+					const toks = entered.trim().split(/\s+/);
+					const nums = parsePrNumbersFromArgs(toks);
+					const repo = await ensureDefaultRepo();
+					if (!repo || nums.length === 0) {
+						ctx.ui.notify("Could not parse PR number(s) or detect repo.", "warning");
+						return;
+					}
+					const res = await subscribePrs(ctx, repo, nums, { backfill: toks.includes("--backfill") });
+					ctx.ui.notify(
+						`Watching ${res.added.length} new PR(s)${res.backfilledCount ? `, ${res.backfilledCount} backfilled` : ""}.`,
+						"info"
+					);
+				},
+			});
+
+			if (watched.length > 0) {
+				choices.push({
+					label: `Unwatch a PR (${watched.length} watched)…`,
+					run: async () => {
+						const labels = watched.map((p) => `#${p.number} — ${p.title}`);
+						const pickedPr = await ctx.ui.select("Unwatch which PR?", labels);
+						if (!pickedPr) return;
+						const idx = labels.indexOf(pickedPr);
+						const target = watched[idx];
+						if (!target) return;
+						unsubscribePrs(ctx, target.repo, [target.number]);
+						ctx.ui.notify(`Unwatched PR #${target.number}.`, "info");
+					},
+				});
+
+				choices.push({
+					label: "Refresh from GitHub now",
+					run: async () => {
+						const [res] = await Promise.all([
+							pollNow(ctx, { silent: false }),
+							epicConfig ? refreshEpic(ctx, false) : Promise.resolve(),
+						]);
+						if (!res.error) {
+							ctx.ui.notify(`Refreshed: ${res.newCount} new event(s).`, "info");
+						}
+					},
+				});
+			}
+
+			if (ctx.mode === "tui") {
+				choices.push({
+					label: "Toggle right-hand sidebar (Alt+W)",
+					run: () => {
+						sidebar.toggle(ctx);
+					},
+				});
+			}
+
+			const title = `Shepherd (${watched.length} PRs · ${armed ? "auto-wake ON" : "collect only"})`;
+			const picked = await ctx.ui.select(
+				title,
+				choices.map((c) => c.label)
+			);
+			if (!picked) return;
+			const match = choices.find((c) => c.label === picked);
+			if (match) await match.run();
+		},
+	});
+}

@@ -1,0 +1,18 @@
+{
+  "name": "pi-shepherd",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "GitHub epic timetable sidebar and idle-waking PR shepherd for Pi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lenaschoenburg/pi-shepherd.git"
+  },
+  "keywords": ["pi-package"],
+  "scripts": {
+    "test": "node --test diff.test.ts"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
