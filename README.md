@@ -63,7 +63,10 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 ## Sidebar cues (GitHub color coding)
 
 - **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `●` in review (blue) · `✓` done/closed (purple)
-- **PRs:** `PR` (targets `main`/`master`) or `↳` (stacked child), plus `✓` / `✗` / `◔` CI icon. Colors match GitHub: **bold green** = approved, **blue** = in review, **gray** = draft, **red** = changes requested / merge conflict / failing CI, **yellow** = CI running / in merge queue / needs ack. A muted second line appears only for blockers, drafts, merge queue, or cross-issue stacks.
+- **PRs (two orthogonal channels on line 1):**
+  - **Review state (`PR`/`↳` + `#number` color):** **bold green** = approved · **bold red** = changes requested · **blue** = in review · **gray** = draft
+  - **CI state (icon):** `✓` passing (green) · `✗` failing (red) · `◔` running (yellow)
+  - A muted second line appears only for rare states not covered by those two channels (`merge conflict`, `in merge queue`, `needs ack`, `stacked on #…`).
 
 ## Tests
 

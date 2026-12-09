@@ -116,11 +116,6 @@ function formatIssueDot(
 	return theme.fg("dim", "○");
 }
 
-function cleanPrTitle(title: string): string {
-	// Strip Conventional Commit prefixes (`feat:`, `fix(scope):`, etc.) to give titles breathing room
-	return title.replace(/^(?:feat|fix|refactor|test|chore|docs|perf|ci|build|style)(?:\([^)]*\))?!?:\s*/i, "");
-}
-
 function safeLink(text: string, url: string | undefined): string {
 	if (!url || !/^https?:\/\//i.test(url)) return text;
 	return hyperlink(text, url);
@@ -193,27 +188,28 @@ export class WorkSidebarPanel implements Component {
 		contentW: number,
 		th: Theme
 	): string[] {
-		// GitHub color coding:
-		//   green  = approved / passing CI
-		//   red    = changes requested / merge conflict / failing CI
-		//   yellow = CI running / in merge queue / needs ack
-		//   gray   = draft
-		//   blue   = open / in review
+		// Two orthogonal visual channels on line 1 (GitHub color coding):
+		//   1. `PR`/`↳` + `#number` color = review state:
+		//      bold green = approved · bold red = changes requested · blue = in review · gray = draft
+		//   2. `✓` / `✗` / `◔` icon = CI state only (never overloaded with review or conflict)
 		const isApproved = pr.reviewDecision === "APPROVED" && !pr.isDraft;
-		const isBlockedRed = pr.conflicting || pr.reviewDecision === "CHANGES_REQUESTED";
+		const isChangesRequested = pr.reviewDecision === "CHANGES_REQUESTED" && !pr.isDraft;
 
 		const prPill = pr.isStacked
-			? th.fg(isApproved ? "success" : isBlockedRed ? "error" : "dim", isApproved ? th.bold("↳ ") : "↳ ")
+			? th.fg(
+					isApproved ? "success" : isChangesRequested ? "error" : "dim",
+					isApproved || isChangesRequested ? th.bold("↳ ") : "↳ "
+				)
 			: pr.isDraft
 				? th.fg("dim", "PR")
 				: isApproved
 					? th.fg("success", th.bold("PR"))
-					: isBlockedRed
+					: isChangesRequested
 						? th.fg("error", th.bold("PR"))
 						: th.fg("muted", "PR");
 
 		const ciIcon =
-			pr.conflicting || pr.checkState === "failing"
+			pr.checkState === "failing"
 				? th.fg("error", "✗")
 				: pr.checkState === "green"
 					? th.fg("success", "✓")
@@ -224,30 +220,27 @@ export class WorkSidebarPanel implements Component {
 		const lead = `${treePrefix}${prPill} ${ciIcon} `;
 		const linkBudget = Math.max(8, contentW - visibleWidth(lead));
 
-		const numColor = isBlockedRed
+		const numColor = isChangesRequested
 			? "error"
-			: pr.hasNeedsYou
-				? "warning"
-				: isApproved
-					? "success"
-					: pr.isDraft
-						? "dim"
-						: "mdLink";
-		const numPart = isApproved ? th.fg(numColor, th.bold(`#${pr.number}`)) : th.fg(numColor, `#${pr.number}`);
+			: isApproved
+				? "success"
+				: pr.isDraft
+					? "dim"
+					: "mdLink";
+		const numPart =
+			isApproved || isChangesRequested
+				? th.fg(numColor, th.bold(`#${pr.number}`))
+				: th.fg(numColor, `#${pr.number}`);
 		const titleColor = pr.isDraft ? "dim" : isApproved ? "text" : "muted";
-		const prText = `${numPart} ${th.fg(titleColor, cleanPrTitle(pr.title))}`;
+		const prText = `${numPart} ${th.fg(titleColor, pr.title)}`;
 		const linked = safeLink(truncateToWidth(prText, linkBudget, "…", false), pr.url);
 		const lines = [`${lead}${linked}`];
 
-		// Line 2: shown ONLY for exceptions / blockers / drafts / queue / cross-issue stack edges
+		// Line 2: reserved strictly for rare operational states not expressible via the 2 line-1 channels
 		const details: string[] = [];
 		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
 		if (pr.inMergeQueue) details.push(th.fg("warning", "in merge queue"));
 		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
-		if (pr.checkState === "failing") details.push(th.fg("error", "CI failing"));
-		else if (pr.checkState === "pending") details.push(th.fg("warning", "CI running"));
-		if (pr.isDraft) details.push(th.fg("dim", "draft"));
-		else if (pr.reviewDecision === "CHANGES_REQUESTED") details.push(th.fg("error", "changes requested"));
 		if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
 
 		if (details.length > 0) {
