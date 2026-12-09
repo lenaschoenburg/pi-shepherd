@@ -192,11 +192,15 @@ export class WorkSidebarPanel implements Component {
 		contentW: number,
 		th: Theme
 	): string[] {
+		const isApproved = pr.reviewDecision === "APPROVED" && !pr.isDraft;
+
 		const prPill = pr.isStacked
-			? th.fg("dim", "↳ ")
+			? th.fg(isApproved ? "success" : "dim", isApproved ? th.bold("↳ ") : "↳ ")
 			: pr.isDraft
 				? th.fg("dim", "PR")
-				: th.fg("accent", th.bold("PR"));
+				: isApproved
+					? th.fg("success", th.bold("PR"))
+					: th.fg("accent", th.bold("PR"));
 
 		const ciIcon = pr.conflicting || pr.checkState === "failing"
 			? th.fg("error", "✗")
@@ -210,19 +214,20 @@ export class WorkSidebarPanel implements Component {
 		const linkBudget = Math.max(8, contentW - visibleWidth(lead));
 
 		const numColor =
-			pr.hasNeedsYou || pr.conflicting
+			pr.hasNeedsYou || pr.conflicting || pr.reviewDecision === "CHANGES_REQUESTED"
 				? "warning"
-				: pr.reviewDecision === "APPROVED" && !pr.isDraft
+				: isApproved
 					? "success"
 					: pr.isDraft
 						? "dim"
 						: "accent";
-		const titleColor = pr.isDraft ? "dim" : "muted";
-		const prText = `${th.fg(numColor, `#${pr.number}`)} ${th.fg(titleColor, cleanPrTitle(pr.title))}`;
+		const numPart = isApproved ? th.fg(numColor, th.bold(`#${pr.number}`)) : th.fg(numColor, `#${pr.number}`);
+		const titleColor = pr.isDraft ? "dim" : isApproved ? "text" : "muted";
+		const prText = `${numPart} ${th.fg(titleColor, cleanPrTitle(pr.title))}`;
 		const linked = safeLink(truncateToWidth(prText, linkBudget, "…", false), pr.url);
 		const lines = [`${lead}${linked}`];
 
-		// Line 2: shown ONLY when there is noteworthy plain-English state beyond plain ✓
+		// Line 2: shown ONLY for exceptions / blockers / drafts / queue / cross-issue stack edges
 		const details: string[] = [];
 		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
 		if (pr.inMergeQueue) details.push(th.fg("accent", "in merge queue"));
@@ -230,7 +235,6 @@ export class WorkSidebarPanel implements Component {
 		if (pr.checkState === "failing") details.push(th.fg("error", "CI failing"));
 		else if (pr.checkState === "pending") details.push(th.fg("warning", "CI running"));
 		if (pr.isDraft) details.push(th.fg("dim", "draft"));
-		else if (pr.reviewDecision === "APPROVED") details.push(th.fg("success", "approved"));
 		else if (pr.reviewDecision === "CHANGES_REQUESTED") details.push(th.fg("warning", "changes requested"));
 		if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
 

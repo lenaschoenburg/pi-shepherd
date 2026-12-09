@@ -63,7 +63,7 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 ## Sidebar cues
 
 - **Issues:** `○` backlog/todo · `◐` in progress · `●` in review · `✓` done
-- **PRs:** `PR` (targets `main`/`master`) or `↳` (stacked child), plus `✓` / `✗` / `◔` CI icon. Plain-English status (`approved`, `changes requested`, `draft`, `merge conflict`, `in merge queue`, `CI failing`, `stacked on #…`) appears on a muted second line only when noteworthy.
+- **PRs:** `PR` (targets `main`/`master`) or `↳` (stacked child), plus `✓` / `✗` / `◔` CI icon. Color encodes review state (**bold green** = approved, **accent** = in review, **dim** = draft, **amber** = needs attention). A muted second line appears only for blockers/exceptions (`changes requested`, `merge conflict`, `CI failing`, `CI running`, `draft`, `in merge queue`, `needs ack`, `stacked on #…`).
 
 ## Tests
 
