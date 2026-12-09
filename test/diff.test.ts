@@ -10,12 +10,12 @@ import {
 	pickNextDispatchableItem,
 	resolveWorktreeForBranch,
 	syncWatermarkOnDone,
-} from "./diff.ts";
-import { parseWorktreePorcelain } from "./github.ts";
-import { parseEpicTopology, selectEpicWatchPrNumbers, sortPrsInStackOrder } from "./epic.ts";
-import { createEmptyStore, findEpicConfig, loadProjectIgnoreChecks, loadStore, saveStore } from "./store.ts";
-import { buildWorkspaceView } from "./view.ts";
-import { prKey, type PrSnapshot, type WatchedPr, type WatchStore, type WorktreeInfo } from "./types.ts";
+} from "../src/diff.ts";
+import { parseWorktreePorcelain } from "../src/github.ts";
+import { parseEpicTopology, selectEpicWatchPrNumbers, sortPrsInStackOrder } from "../src/epic.ts";
+import { createEmptyStore, findEpicConfig, loadProjectIgnoreChecks, loadStore, saveStore } from "../src/store.ts";
+import { buildWorkspaceView } from "../src/view.ts";
+import { prKey, type PrSnapshot, type WatchedPr, type WatchStore, type WorktreeInfo } from "../src/types.ts";
 
 function baseSnapshot(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
 	return {

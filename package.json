@@ -10,9 +10,9 @@
   },
   "keywords": ["pi-package"],
   "scripts": {
-    "test": "node --test diff.test.ts"
+    "test": "node --test test/*.test.ts"
   },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": ["./src/index.ts"]
   }
 }
