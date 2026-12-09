@@ -106,11 +106,12 @@ function formatIssueDot(
 	state: string | undefined,
 	theme: Theme
 ): string {
-	if (state && state !== "OPEN") return theme.fg("dim", "✓");
+	// GitHub color coding: purple = done, blue = in review, yellow = in progress, gray = backlog/todo
+	if (state && state !== "OPEN") return theme.fg("accent", "✓");
 	const lower = (status?.trim() ?? "").toLowerCase();
-	if (lower === "in review" || lower.includes("review")) return theme.fg("success", "●");
+	if (lower === "in review" || lower.includes("review")) return theme.fg("mdLink", "●");
 	if (lower === "in progress" || lower === "working" || category === "started") {
-		return theme.fg("accent", "◐");
+		return theme.fg("warning", "◐");
 	}
 	return theme.fg("dim", "○");
 }
@@ -192,35 +193,46 @@ export class WorkSidebarPanel implements Component {
 		contentW: number,
 		th: Theme
 	): string[] {
+		// GitHub color coding:
+		//   green  = approved / passing CI
+		//   red    = changes requested / merge conflict / failing CI
+		//   yellow = CI running / in merge queue / needs ack
+		//   gray   = draft
+		//   blue   = open / in review
 		const isApproved = pr.reviewDecision === "APPROVED" && !pr.isDraft;
+		const isBlockedRed = pr.conflicting || pr.reviewDecision === "CHANGES_REQUESTED";
 
 		const prPill = pr.isStacked
-			? th.fg(isApproved ? "success" : "dim", isApproved ? th.bold("↳ ") : "↳ ")
+			? th.fg(isApproved ? "success" : isBlockedRed ? "error" : "dim", isApproved ? th.bold("↳ ") : "↳ ")
 			: pr.isDraft
 				? th.fg("dim", "PR")
 				: isApproved
 					? th.fg("success", th.bold("PR"))
-					: th.fg("accent", th.bold("PR"));
+					: isBlockedRed
+						? th.fg("error", th.bold("PR"))
+						: th.fg("muted", "PR");
 
-		const ciIcon = pr.conflicting || pr.checkState === "failing"
-			? th.fg("error", "✗")
-			: pr.checkState === "green"
-				? th.fg("success", "✓")
-				: pr.checkState === "pending"
-					? th.fg("warning", "◔")
-					: th.fg("dim", "·");
+		const ciIcon =
+			pr.conflicting || pr.checkState === "failing"
+				? th.fg("error", "✗")
+				: pr.checkState === "green"
+					? th.fg("success", "✓")
+					: pr.checkState === "pending"
+						? th.fg("warning", "◔")
+						: th.fg("dim", "·");
 
 		const lead = `${treePrefix}${prPill} ${ciIcon} `;
 		const linkBudget = Math.max(8, contentW - visibleWidth(lead));
 
-		const numColor =
-			pr.hasNeedsYou || pr.conflicting || pr.reviewDecision === "CHANGES_REQUESTED"
+		const numColor = isBlockedRed
+			? "error"
+			: pr.hasNeedsYou
 				? "warning"
 				: isApproved
 					? "success"
 					: pr.isDraft
 						? "dim"
-						: "accent";
+						: "mdLink";
 		const numPart = isApproved ? th.fg(numColor, th.bold(`#${pr.number}`)) : th.fg(numColor, `#${pr.number}`);
 		const titleColor = pr.isDraft ? "dim" : isApproved ? "text" : "muted";
 		const prText = `${numPart} ${th.fg(titleColor, cleanPrTitle(pr.title))}`;
@@ -230,12 +242,12 @@ export class WorkSidebarPanel implements Component {
 		// Line 2: shown ONLY for exceptions / blockers / drafts / queue / cross-issue stack edges
 		const details: string[] = [];
 		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
-		if (pr.inMergeQueue) details.push(th.fg("accent", "in merge queue"));
+		if (pr.inMergeQueue) details.push(th.fg("warning", "in merge queue"));
 		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
 		if (pr.checkState === "failing") details.push(th.fg("error", "CI failing"));
 		else if (pr.checkState === "pending") details.push(th.fg("warning", "CI running"));
 		if (pr.isDraft) details.push(th.fg("dim", "draft"));
-		else if (pr.reviewDecision === "CHANGES_REQUESTED") details.push(th.fg("warning", "changes requested"));
+		else if (pr.reviewDecision === "CHANGES_REQUESTED") details.push(th.fg("error", "changes requested"));
 		if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
 
 		if (details.length > 0) {
@@ -371,7 +383,7 @@ export class WorkSidebarPanel implements Component {
 						node.statusCategory === "backlog";
 					const isFeature = depth === 0;
 					const numPart = isClosed
-						? th.fg("dim", `#${node.number}`)
+						? th.fg("accent", `#${node.number}`)
 						: isFeature
 							? th.fg("mdLink", th.bold(`#${node.number}`))
 							: th.fg("mdLink", `#${node.number}`);
