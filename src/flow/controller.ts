@@ -783,9 +783,18 @@ export class FlowController {
 					widgetLines.push(theme.fg("dim", `  └─ ${live.toolOutputTail}`));
 				}
 			} else {
-				const cleanStatus = f.statusLine.replace(/^(?:Draft )?PR #\d+:\s*/i, "");
+				const cleanStatus = f.statusLine
+					.replace(/^(?:Draft )?PR #\d+:\s*/i, "")
+					.replace(/\s*→\s*next:\s*/i, " → ");
+				const arrowIdx = cleanStatus.indexOf(" → ");
+				const styledStatus =
+					arrowIdx >= 0
+						? cleanStatus.slice(0, arrowIdx) +
+							theme.fg("dim", " → ") +
+							theme.fg("muted", cleanStatus.slice(arrowIdx + 3))
+						: cleanStatus;
 				widgetLines.push(
-					theme.fg("dim", "shepherd ") + theme.fg("accent", tag) + theme.fg("dim", " · ") + cleanStatus + warn,
+					theme.fg("dim", "shepherd ") + theme.fg("accent", tag) + theme.fg("dim", " · ") + styledStatus + warn,
 				);
 			}
 		}

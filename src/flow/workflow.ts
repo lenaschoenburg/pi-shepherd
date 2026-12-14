@@ -1538,14 +1538,14 @@ export function createPRDeliveryTask(params: {
 				const nextMilestone = copilotSatisfied ? "Ready gate" : "Copilot review";
 				const statusMsg =
 					checks.state === "pending"
-						? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → next: ${nextMilestone}`
+						? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → ${nextMilestone}`
 						: checks.state === "failure"
 							? `CI rerun in flight (${checks.pendingCount} pending${ciEtaTag}, ${checks.failedChecks.length} failed)`
 							: !copilotSatisfied
-								? `CI green — waiting on Copilot review → next: Ready gate`
+								? `CI green — waiting on Copilot review → Ready gate`
 								: unresolvedBotThreads.length > 0
-									? `waiting on ${unresolvedBotThreads.length} unresolved bot thread(s) → next: Ready gate`
-									: `CI & bots green — preparing Ready gate`;
+									? `waiting on ${unresolvedBotThreads.length} unresolved bot thread(s) → Ready gate`
+									: `CI & bots green → Ready gate`;
 
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
@@ -1828,7 +1828,7 @@ export function createPRDeliveryTask(params: {
 					runtime.now(),
 				);
 				const statusMsg = snapshot.inMergeQueue
-					? `in merge queue${mqTag} → next: merge`
+					? `in merge queue${mqTag} → merge`
 					: approved && checks.state === "success"
 						? `approved & CI green — ready to merge`
 						: checks.state === "pending"
