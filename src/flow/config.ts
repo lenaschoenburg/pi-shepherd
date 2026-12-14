@@ -16,6 +16,7 @@ export const DEFAULT_MODELS: FlowModelsConfig = {
 	implement: "github-copilot/gpt-6.3-astra:high",
 	simplify: "github-copilot/gpt-6.3-astra:high",
 	review: "github-copilot/claude-opus-5.5:high",
+	describe: "github-copilot/gemini-4-neon:high",
 	fix: "github-copilot/gpt-6.3-astra:high",
 	triage: "github-copilot/claude-opus-5.5:high",
 };
@@ -132,6 +133,7 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		implement: flow?.models?.implement?.trim() || DEFAULT_MODELS.implement,
 		simplify: flow?.models?.simplify?.trim() || DEFAULT_MODELS.simplify,
 		review: flow?.models?.review?.trim() || DEFAULT_MODELS.review,
+		describe: flow?.models?.describe?.trim() || DEFAULT_MODELS.describe,
 		fix: flow?.models?.fix?.trim() || DEFAULT_MODELS.fix,
 		triage: flow?.models?.triage?.trim() || DEFAULT_MODELS.triage,
 	};
@@ -180,6 +182,7 @@ export function applyFlowOverrides(
 		implement: overrides?.models?.implement?.trim() || base.models.implement,
 		simplify: overrides?.models?.simplify?.trim() || base.models.simplify,
 		review: overrides?.models?.review?.trim() || base.models.review,
+		describe: overrides?.models?.describe?.trim() || base.models.describe,
 		fix: overrides?.models?.fix?.trim() || base.models.fix,
 		triage: overrides?.models?.triage?.trim() || base.models.triage,
 	};

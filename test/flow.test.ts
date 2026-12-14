@@ -23,7 +23,13 @@ import {
 	type OpenDraftResult,
 	type PrSnapshot,
 } from "../src/flow/github.ts";
-import { parseReviewVerdict, parseSimplifyVerdict, parseTriageVerdict } from "../src/flow/prompts.ts";
+import {
+	parseRefreshDescriptionVerdict,
+	parseReviewVerdict,
+	parseSimplifyVerdict,
+	parseTriageVerdict,
+	sanitizePrDescription,
+} from "../src/flow/prompts.ts";
 import { parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
 import { PrFlowEngine, deriveLiveActivity } from "../src/flow/workflow.ts";
 import { buildWorkspaceView } from "../src/view.ts";
@@ -87,6 +93,7 @@ function makeInput(worktree: string, overrides: Partial<PRDeliveryInput> = {}): 
 			implement: "faux/writer:high",
 			simplify: "faux/writer:high",
 			review: "faux/reviewer:high",
+			describe: "faux/reviewer:high",
 			fix: "faux/writer:high",
 			triage: "faux/reviewer:high",
 		},
@@ -186,6 +193,14 @@ describe("pure helpers & config", () => {
 		assert.equal(parseReviewVerdict("No marker here").verdict, "NEEDS_CHANGES");
 		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo\nDRAFT_REPLY:\nFixed").classification, "SIMPLE_NIT");
 		assert.equal(parseTriageVerdict("Unclear prose").classification, "SUBSTANTIAL");
+		assert.equal(
+			sanitizePrDescription("## Description\n\nClean summary.\nSIMPLIFY_VERDICT: UPDATED\n\n## Related issues\nRelates to #1"),
+			"Clean summary.",
+		);
+		assert.equal(parseRefreshDescriptionVerdict("PR_DESCRIPTION_STATUS: UNCHANGED").status, "UNCHANGED");
+		const updated = parseRefreshDescriptionVerdict("PR_DESCRIPTION_STATUS: UPDATED\n\nRefreshed summary for reviewers.");
+		assert.equal(updated.status, "UPDATED");
+		assert.equal(updated.description, "Refreshed summary for reviewers.");
 	});
 
 	it("derives live tool, output tail, generating snippet, and cost from LiveDoc state", () => {
@@ -271,6 +286,8 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 
 		const calls = {
 			openedDraft: 0,
+			openedDraftSummary: "",
+			updatedPrBodies: [] as string[],
 			requestedCopilot: [] as string[],
 			markedReady: 0,
 			markedReadyReviewers: [] as string[],
@@ -278,6 +295,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			issueStatusUpdates: [] as Array<{ issue: number; status: string }>,
 		};
 
+		let currentHeadSha = "sha-1111111";
 		let currentSnapshot = baseSnapshot({
 			checks: [{ name: "CI", workflow: "CI", status: "IN_PROGRESS", conclusion: "" }],
 		});
@@ -286,13 +304,17 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 		const gateway: GitHubGateway = {
 			async pushBranch() {},
 			async getHeadSha() {
-				return "abc1234";
+				return currentHeadSha;
 			},
 			async getDiffStat() {
 				return " 2 files changed, 80 insertions(+), 30 deletions(-)";
 			},
-			async openDraftPr(): Promise<OpenDraftResult> {
+			async getCommitLog() {
+				return "- abc1234 feat: use LogId cleanly";
+			},
+			async openDraftPr(params): Promise<OpenDraftResult> {
 				calls.openedDraft++;
+				calls.openedDraftSummary = params.summary;
 				return {
 					number: 42,
 					url: "https://github.com/org/repo/pull/42",
@@ -300,6 +322,9 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 					reused: false,
 					notes: [],
 				};
+			},
+			async updatePrBody(_repo, _pr, body) {
+				calls.updatedPrBodies.push(body);
 			},
 			async pollPrSnapshot() {
 				pollCount++;
@@ -380,14 +405,22 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			fauxAssistantMessage("Added bounds check and regression test.\nSIMPLIFY_VERDICT: UPDATED"),
 			// 6. review round 2 -> HAPPY!
 			fauxAssistantMessage("Delta looks clean and invariant holds.\nREVIEW_VERDICT: HAPPY"),
-			// 7. bot_fix -> fixes Copilot thread & marks thread resolved in fake snapshot
+			// 6b. describe_draft (dedicated PR description agent)
+			fauxAssistantMessage("Switches backup tracking to LogId so multi-cluster restores don't collide."),
+			// 7. bot_fix -> fixes Copilot thread, advances HEAD SHA & marks thread resolved in fake snapshot
 			async () => {
+				currentHeadSha = "sha-2222222";
 				currentSnapshot = baseSnapshot({
+					headRefOid: "sha-2222222",
 					reviews: currentSnapshot.reviews,
 					threads: [{ ...currentSnapshot.threads[0]!, isResolved: true }],
 				});
 				return fauxAssistantMessage("Fixed Copilot null check in abc1234 and resolved thread.");
 			},
+			// 7b. describe_ready (triggered because bot_fix pushed new SHA sha-2222222!)
+			fauxAssistantMessage(
+				"PR_DESCRIPTION_STATUS: UPDATED\n\nSwitches backup tracking to LogId and guards against null metadata during replay.",
+			),
 			// 8. human_triage (item 1: SIMPLE_NIT)
 			fauxAssistantMessage("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo in Javadoc.\nDRAFT_REPLY:\nFixed typo in def5678."),
 			// 9. human_fix (fixes nit)
@@ -475,6 +508,13 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			});
 
 			assert.equal(calls.openedDraft, 1);
+			assert.equal(
+				calls.openedDraftSummary,
+				"Switches backup tracking to LogId so multi-cluster restores don't collide.",
+			);
+			assert.ok(!calls.openedDraftSummary.includes("SIMPLIFY_VERDICT"), "must never leak verdict markers into PR body");
+			assert.equal(calls.updatedPrBodies.length, 1, "must refresh PR body when bot_fix pushed new commits");
+			assert.ok(calls.updatedPrBodies[0]!.includes("guards against null metadata during replay"));
 			assert.deepEqual(calls.requestedCopilot, ["PR_node_42:ADAPTIVE"]);
 			assert.equal(calls.markedReady, 0, "MUST NOT mark ready before explicit human gate approval");
 
@@ -566,9 +606,13 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			async getDiffStat() {
 				return "1 file changed";
 			},
+			async getCommitLog() {
+				return "- abc1234 feat: test";
+			},
 			async openDraftPr() {
 				return { number: 77, url: "https://github.com/org/repo/pull/77", nodeId: "PR_77", reused: false, notes: [] };
 			},
+			async updatePrBody() {},
 			async pollPrSnapshot() {
 				return baseSnapshot({
 					number: 77,
@@ -635,10 +679,14 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			async getDiffStat() {
 				return "1 file changed";
 			},
+			async getCommitLog() {
+				return "- abc1234 feat: test";
+			},
 			async openDraftPr() {
 				openedDraft++;
 				return { number: 88, url: "https://github.com/org/repo/pull/88", nodeId: "PR_88", reused: false, notes: [] };
 			},
+			async updatePrBody() {},
 			async pollPrSnapshot() {
 				return baseSnapshot({ number: 88, checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] });
 			},
@@ -656,6 +704,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 		faux.setResponses([
 			fauxAssistantMessage("Simplified.\nSIMPLIFY_VERDICT: UPDATED"),
 			fauxAssistantMessage("Still risky concurrency issue.\nREVIEW_VERDICT: NEEDS_CHANGES"),
+			fauxAssistantMessage("Clean human-facing description after override."),
 		]);
 
 		try {
@@ -693,9 +742,13 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			async getDiffStat() {
 				return "1 file changed";
 			},
+			async getCommitLog() {
+				return "- abc1234 fix: ci";
+			},
 			async openDraftPr() {
 				return { number: 91, url: "https://github.com/org/repo/pull/91", nodeId: "PR_91", reused: false, notes: [] };
 			},
+			async updatePrBody() {},
 			async pollPrSnapshot() {
 				return snapshot;
 			},

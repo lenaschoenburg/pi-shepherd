@@ -103,6 +103,9 @@ function humanPhaseLabel(phase: string): string {
 			return "simplifying";
 		case "review":
 			return "reviewing";
+		case "describe_draft":
+		case "describe_ready":
+			return "writing PR description";
 		case "open_draft":
 			return "opening draft";
 		case "bot_fix":

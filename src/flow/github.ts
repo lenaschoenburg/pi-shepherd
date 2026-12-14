@@ -142,7 +142,9 @@ export interface GitHubGateway {
 	pushBranch(worktree: string, branch: string): Promise<void>;
 	getHeadSha(worktree: string): Promise<string>;
 	getDiffStat(worktree: string, baseBranch: string): Promise<string>;
+	getCommitLog(worktree: string, baseRef: string): Promise<string>;
 	openDraftPr(params: OpenDraftParams): Promise<OpenDraftResult>;
+	updatePrBody(repo: string, prNumber: number, body: string): Promise<void>;
 	pollPrSnapshot(repo: string, prNumber: number): Promise<PrSnapshot>;
 	requestCopilotReview(prNodeId: string, effort: Exclude<CopilotEffort, false>): Promise<void>;
 	markPrReady(params: {
@@ -280,6 +282,19 @@ export function classifyPrChecks(
 		return { state: "pending", failedChecks: [], pendingCount, totalChecks: relevant.length };
 	}
 	return { state: "success", failedChecks: [], pendingCount: 0, totalChecks: relevant.length };
+}
+
+/** Compose a clean GitHub PR body with `## Description` and (if linked) `## Related issues`. */
+export function composePrBody(description: string, fallbackTitle: string, issueNumber?: number): string {
+	const cleaned = description
+		.replace(/^##\s*Description\s*\r?\n+/i, "")
+		.replace(/\r?\n+##\s*Related issues[\s\S]*$/i, "")
+		.trim();
+	const lines = ["## Description", "", cleaned || fallbackTitle];
+	if (issueNumber) {
+		lines.push("", "## Related issues", "", `Relates to #${issueNumber}`);
+	}
+	return lines.join("\n");
 }
 
 /** Cap a `git diff --stat` output to `maxLines` while preserving the final totals summary line. */
@@ -548,8 +563,29 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 		},
 
 		async getHeadSha(worktree: string): Promise<string> {
-			const out = await runOrThrow(exec, "git", ["rev-parse", "--short", "HEAD"], { cwd: worktree });
+			const out = await runOrThrow(exec, "git", ["rev-parse", "HEAD"], { cwd: worktree });
 			return out.trim();
+		},
+
+		async getCommitLog(worktree: string, baseRef: string): Promise<string> {
+			const isSha = /^[0-9a-f]{7,40}$/i.test(baseRef);
+			const candidates = isSha
+				? [baseRef]
+				: [baseRef.startsWith("origin/") ? baseRef : `origin/${baseRef}`, baseRef.replace(/^origin\//, "")];
+			for (const ref of candidates) {
+				const res = await exec("git", ["log", "--format=- %h %s%n%w(0,2,2)%b", `${ref}..HEAD`], { cwd: worktree });
+				if (res.exitCode === 0) {
+					const trimmed = res.stdout.trim();
+					return trimmed.length > 4_000 ? `${trimmed.slice(0, 4_000)}\n... [truncated]` : trimmed || "(no commits)";
+				}
+			}
+			return "(commit log unavailable)";
+		},
+
+		async updatePrBody(repo: string, prNumber: number, body: string): Promise<void> {
+			await runOrThrow(exec, "gh", ["pr", "edit", String(prNumber), "--repo", repo, "--body-file", "-"], {
+				stdin: body,
+			});
 		},
 
 		async getDiffStat(worktree: string, baseBranch: string): Promise<string> {
@@ -600,14 +636,7 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				reused = true;
 				notes.push(`Reused existing open PR #${number}`);
 			} else {
-				const bodyLines = [
-					"## Description",
-					"",
-					params.summary.trim() || params.title,
-				];
-				if (params.issueNumber) {
-					bodyLines.push("", "## Related issues", "", `Relates to #${params.issueNumber}`);
-				}
+				const body = composePrBody(params.summary, params.title, params.issueNumber);
 				const createArgs = [
 					"pr",
 					"create",
@@ -621,7 +650,7 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 					"--title",
 					params.title,
 					"--body",
-					bodyLines.join("\n"),
+					body,
 				];
 				for (const label of params.prConfig.labels) {
 					createArgs.push("--label", label);

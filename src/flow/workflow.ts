@@ -34,6 +34,7 @@ import {
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import {
 	classifyPrChecks,
+	composePrBody,
 	createGitHubGateway,
 	isCopilotLogin,
 	type GitHubGateway,
@@ -42,14 +43,18 @@ import {
 } from "./github.ts";
 import {
 	buildBotFixPrompt,
+	buildDescribePrPrompt,
 	buildHumanFixPrompt,
 	buildHumanTriagePrompt,
 	buildImplementPrompt,
+	buildRefreshPrDescriptionPrompt,
 	buildReviewPrompt,
 	buildSimplifyPrompt,
+	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
 	parseSimplifyVerdict,
 	parseTriageVerdict,
+	sanitizePrDescription,
 } from "./prompts.ts";
 import {
 	ControlSignal,
@@ -774,16 +779,40 @@ export function createPRDeliveryTask(params: {
 				});
 			},
 
+			describe_draft: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const [diffStat, commitLog] = await Promise.all([
+					gateway.getDiffStat(task.input.worktree, task.input.baseBranch),
+					gateway.getCommitLog(task.input.worktree, task.input.baseBranch),
+				]);
+				await startAgentStep(
+					task.id,
+					task.input,
+					{ ...cp, lastDiffStat: diffStat },
+					runtime,
+					context,
+					{
+						step: "describe_draft",
+						modelSpec: task.input.models.describe || "github-copilot/gemini-4-neon:high",
+						readOnly: true,
+						prompt: buildDescribePrPrompt({ input: task.input, commitLog, diffStat }),
+						statusLine: "writing PR description",
+					},
+				);
+			},
+
 			wait_agent: async (task, runtime, context) => {
 				const cp = task.state.checkpoint;
 				const step = cp.waitStep ?? "implement";
 				const ctlKey = `ctl-${cp.seq}`;
 				const fallbackPhase: JumpablePhase =
-					step === "bot_fix" || step === "revise"
+					step === "bot_fix" || step === "revise" || step === "describe_ready"
 						? (cp.waitReturnPhase ?? "bot_review_loop")
 						: step === "human_triage" || step === "human_fix"
 							? "human_review_loop"
-							: step;
+							: step === "describe_draft"
+								? "open_draft"
+								: step;
 
 				if (
 					await handleControlIfPresent(
@@ -874,7 +903,7 @@ export function createPRDeliveryTask(params: {
 				});
 
 				if (step === "implement") {
-					const nextPhase = task.input.simplify ? "simplify" : "open_draft";
+					const nextPhase = task.input.simplify ? "simplify" : "describe_draft";
 					await runtime.commit(
 						() => ({
 							status: "running",
@@ -888,7 +917,7 @@ export function createPRDeliveryTask(params: {
 				if (step === "simplify") {
 					const parsed = parseSimplifyVerdict(answerText);
 					// Always run reviewer on round 1 or whenever simplifier made changes
-					const nextPhase = cp.reviewRound <= 1 || parsed.verdict === "UPDATED" ? "review" : "open_draft";
+					const nextPhase = cp.reviewRound <= 1 || parsed.verdict === "UPDATED" ? "review" : "describe_draft";
 					await runtime.commit(
 						() => ({
 							status: "running",
@@ -910,7 +939,7 @@ export function createPRDeliveryTask(params: {
 						await runtime.commit(
 							() => ({
 								status: "running",
-								checkpoint: { ...baseNext, phase: "open_draft", lastReviewFeedback: undefined },
+								checkpoint: { ...baseNext, phase: "describe_draft", lastReviewFeedback: undefined },
 							}),
 							context,
 						);
@@ -941,6 +970,66 @@ export function createPRDeliveryTask(params: {
 							`Options: \`decision: "approve"\` (proceed to open Draft PR as-is) or \`decision: "revise"\` (with guidance to fix).`,
 						].join("\n"),
 					});
+					return;
+				}
+
+				if (step === "describe_draft") {
+					const cleanDesc = sanitizePrDescription(answerText);
+					const headSha = await gateway.getHeadSha(task.input.worktree).catch(() => "");
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								...baseNext,
+								phase: "open_draft",
+								prDescription: cleanDesc || task.input.title,
+								...(headSha ? { describedSha: headSha } : {}),
+							},
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (step === "describe_ready") {
+					const refreshed = parseRefreshDescriptionVerdict(answerText);
+					const headSha = await gateway.getHeadSha(task.input.worktree).catch(() => cp.watermark.lastSha ?? "");
+					let updatedDesc = cp.prDescription;
+					let descNote = "";
+					if (refreshed.status === "UPDATED" && cp.prNumber !== undefined) {
+						const fullBody = composePrBody(refreshed.description, task.input.title, task.input.issueNumber);
+						await gateway.updatePrBody(task.input.repo, cp.prNumber, fullBody);
+						updatedDesc = refreshed.description;
+						descNote = " (PR description refreshed)";
+					}
+					const diffStat = cp.lastDiffStat ?? (await gateway.getDiffStat(task.input.worktree, task.input.baseBranch));
+					await parkForAttention(
+						task.id,
+						task.input,
+						{
+							...baseNext,
+							prDescription: updatedDesc,
+							...(headSha ? { describedSha: headSha } : {}),
+							lastDiffStat: diffStat,
+						},
+						runtime,
+						context,
+						{
+							targetPhase: "awaiting_ready_ack",
+							kind: "ready_for_human_gate",
+							statusLine: `Draft PR #${cp.prNumber ?? "?"} clean${descNote} — awaiting your Ready-for-Review gate`,
+							summary: `Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is green${descNote}.`,
+							notificationText: [
+								`[pr-flow:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} is ready for your Ready-for-Human-Review gate${descNote}!`,
+								`URL: ${cp.prUrl ?? ""}`,
+								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
+								`Diff stat:\n${diffStat}`,
+								"",
+								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
+								`Or request tweaks first: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "revise", message: "..." })`,
+							].join("\n"),
+						},
+					);
 					return;
 				}
 
@@ -1019,7 +1108,16 @@ export function createPRDeliveryTask(params: {
 
 			open_draft: async (task, runtime, context) => {
 				const cp = task.state.checkpoint;
+				// If entered directly (e.g. jump/startPhase='open_draft' or review-cap override) without a clean PR description, generate one first
+				if (!cp.prDescription) {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: "describe_draft" } }),
+						context,
+					);
+					return;
+				}
 				const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
+				const headSha = await gateway.getHeadSha(task.input.worktree).catch(() => cp.describedSha ?? "");
 				const opened = await gateway.openDraftPr({
 					repo: task.input.repo,
 					worktree: task.input.worktree,
@@ -1027,7 +1125,7 @@ export function createPRDeliveryTask(params: {
 					baseBranch: task.input.baseBranch,
 					defaultBranch: task.input.defaultBranch,
 					title: task.input.title,
-					summary: cp.lastSummary ?? task.input.task,
+					summary: sanitizePrDescription(cp.prDescription),
 					issueNumber: task.input.issueNumber,
 					prConfig: task.input.prConfig,
 				});
@@ -1048,6 +1146,7 @@ export function createPRDeliveryTask(params: {
 					prUrl: opened.url,
 					prNodeId: opened.nodeId,
 					lastDiffStat: diffStat,
+					...(headSha ? { describedSha: cp.describedSha ?? headSha } : {}),
 				};
 
 				await runtime.commit(async (tx) => {
@@ -1173,6 +1272,41 @@ export function createPRDeliveryTask(params: {
 
 				if (checks.state === "success" && copilotSatisfied && unresolvedBotThreads.length === 0) {
 					const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
+					const localSha = await gateway.getHeadSha(task.input.worktree).catch(() => snapshot.headRefOid);
+					const currentSha = localSha || snapshot.headRefOid;
+					const shaChanged =
+						Boolean(cp.describedSha) &&
+						Boolean(currentSha) &&
+						!currentSha.startsWith(cp.describedSha!) &&
+						!cp.describedSha!.startsWith(currentSha);
+
+					// If bot_review_loop pushed new commits since the PR description was written, let describe refresh it first
+					if (shaChanged && cp.describedSha) {
+						const newCommitLog = await gateway.getCommitLog(task.input.worktree, cp.describedSha);
+						await startAgentStep(
+							task.id,
+							task.input,
+							{ ...cp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
+							runtime,
+							context,
+							{
+								step: "describe_ready",
+								modelSpec: task.input.models.describe || "github-copilot/gemini-4-neon:high",
+								readOnly: true,
+								prompt: buildRefreshPrDescriptionPrompt({
+									input: task.input,
+									prNumber: snapshot.number,
+									existingDescription: cp.prDescription ?? "",
+									newCommitLog,
+									diffStat,
+								}),
+								statusLine: `refreshing PR #${snapshot.number} description`,
+								returnPhase: "bot_review_loop",
+							},
+						);
+						return;
+					}
+
 					await parkForAttention(
 						task.id,
 						task.input,
@@ -1190,7 +1324,7 @@ export function createPRDeliveryTask(params: {
 								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
 								`Diff stat:\n${diffStat}`,
 								"",
-								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", message: "go" })`,
+								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
 								`Or request tweaks first: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "revise", message: "..." })`,
 							].join("\n"),
 						},

@@ -65,6 +65,7 @@ export interface FlowModelsConfig {
 	implement: string;
 	simplify: string;
 	review: string;
+	describe: string;
 	fix: string;
 	triage: string;
 }
@@ -278,6 +279,7 @@ export type PRDeliveryCheckpoint = {
 		| "wait_agent"
 		| "simplify"
 		| "review"
+		| "describe_draft"
 		| "open_draft"
 		| "bot_review_loop"
 		| "awaiting_ready_ack"
@@ -296,9 +298,22 @@ export type PRDeliveryCheckpoint = {
 	lastSummary?: string;
 	lastReviewFeedback?: string;
 	lastDiffStat?: string;
+	/** Clean human-facing PR description written by the dedicated describe agent. */
+	prDescription?: string;
+	/** Git HEAD SHA when `prDescription` was last written/refreshed. */
+	describedSha?: string;
 	watermark: BotWatermark;
 	/** Active wait_agent fields */
-	waitStep?: "implement" | "simplify" | "review" | "bot_fix" | "revise" | "human_triage" | "human_fix";
+	waitStep?:
+		| "implement"
+		| "simplify"
+		| "review"
+		| "describe_draft"
+		| "describe_ready"
+		| "bot_fix"
+		| "revise"
+		| "human_triage"
+		| "human_fix";
 	waitConversationId?: ConversationId;
 	waitSignalKey?: string;
 	waitReturnPhase?: "bot_review_loop" | "human_review_loop";

@@ -240,6 +240,102 @@ export function buildHumanFixPrompt(params: {
 	return sections.join("\n");
 }
 
+export interface DescribeRefreshVerdict {
+	status: "UPDATED" | "UNCHANGED";
+	description: string;
+}
+
+export function buildDescribePrPrompt(params: {
+	input: PRDeliveryInput;
+	commitLog: string;
+	diffStat: string;
+}): string {
+	return [
+		`Write a GitHub PR description as a senior engineer writing to a teammate reviewing the PR.`,
+		`Worktree: ${params.input.worktree} (READ-ONLY: do NOT edit files or run git mutations).`,
+		`PR title: ${params.input.title}`,
+		`Branch: ${params.input.branch} -> ${params.input.baseBranch}`,
+		params.input.issueNumber ? `Linked issue: #${params.input.issueNumber}` : "",
+		"",
+		"## Task / Goal",
+		params.input.task,
+		"",
+		"## Branch Commit Log",
+		params.commitLog,
+		"",
+		"## Diff Stat",
+		params.diffStat,
+		"",
+		"## Writing Style ('written by humans, for humans')",
+		"- Lead with the concrete problem or motivation in 1-2 plain sentences — no throat-clearing ('This PR introduces...').",
+		"- Do NOT narrate the diff file-by-file; the reviewer already has the diff. Focus on the shape of the change, non-obvious invariants or trade-offs ('why this way instead of X'), and any tricky spot worth looking closely at.",
+		"- Keep length proportional to the change: a small fix is a short paragraph (plus 2-3 tight bullets if helpful), NOT a 5-section template (`## Overview`, `## Key Changes`, `## Testing`, `## Impact`).",
+		"- Avoid AI filler and formatting tics: no bold-prefix bullet spam (`- **Improved X:** ...`), no emoji headers, no buzzwords ('comprehensive', 'robust', 'streamlined', 'cleanly', 'ensures', 'leverages'), and no tables/checklists unless genuinely clarifying.",
+		"- Mention verification briefly only when concrete (e.g. specific edge case, property/IT/mutation test, or a known caveat) — skip generic 'all unit tests pass' filler.",
+		"- Inspect the actual diff (`git diff origin/" +
+			params.input.baseBranch.replace(/^origin\//, "") +
+			"...HEAD`) if commit messages leave anything unclear.",
+		"- Output ONLY the PR description body markdown (no outer `## Description` header and NO `## Related issues` section — the workflow adds both automatically).",
+		"- NEVER include internal workflow chatter (no `*_VERDICT:` markers, no 'Nothing pushed', no internal agent rounds/squashing notes, no commit SHAs wrapped in backticks).",
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
+export function buildRefreshPrDescriptionPrompt(params: {
+	input: PRDeliveryInput;
+	prNumber: number;
+	existingDescription: string;
+	newCommitLog: string;
+	diffStat: string;
+}): string {
+	return [
+		`Check whether the description of PR #${params.prNumber} is still accurate after automated CI/bot fixes before moving to human review.`,
+		`Worktree: ${params.input.worktree} (READ-ONLY: do NOT edit files or post to GitHub).`,
+		"",
+		"## Current PR Description",
+		params.existingDescription || "(empty)",
+		"",
+		"## Commits Added Since Description Was Written",
+		params.newCommitLog,
+		"",
+		"## Current Diff Stat",
+		params.diffStat,
+		"",
+		"## Output Contract",
+		"- If the added commits were minor polish/nits/test tweaks that do NOT change the PR's summary, behavior, or scope, respond with ONLY:",
+		"  `PR_DESCRIPTION_STATUS: UNCHANGED`",
+		"- Otherwise, respond with:",
+		"  `PR_DESCRIPTION_STATUS: UPDATED`",
+		"  followed by the refreshed PR description body in the same direct, human-to-human tone (no AI filler, no file-by-file narration, no outer `## Description` or `## Related issues` headers, no internal chatter, plain-text SHAs if any).",
+	].join("\n");
+}
+
+/** Deterministically strip internal workflow verdict markers or outer headers from a PR description. */
+export function sanitizePrDescription(raw: string): string {
+	return raw
+		.split(/\r?\n/)
+		.filter(
+			(line) =>
+				!/^\s*(?:SIMPLIFY_VERDICT|REVIEW_VERDICT|TRIAGE_CLASSIFICATION|PR_DESCRIPTION_STATUS)\s*:/i.test(line),
+		)
+		.join("\n")
+		.replace(/^##\s*Description\s*\r?\n+/i, "")
+		.replace(/\r?\n+##\s*Related issues[\s\S]*$/i, "")
+		.trim();
+}
+
+export function parseRefreshDescriptionVerdict(raw: string): DescribeRefreshVerdict {
+	const match = raw.match(/PR_DESCRIPTION_STATUS:\s*(UPDATED|UNCHANGED)/i);
+	if (!match || match[1]!.toUpperCase() === "UNCHANGED") {
+		return { status: "UNCHANGED", description: "" };
+	}
+	const after = raw.slice(match.index! + match[0].length);
+	const description = sanitizePrDescription(after);
+	if (!description) return { status: "UNCHANGED", description: "" };
+	return { status: "UPDATED", description };
+}
+
 export function parseSimplifyVerdict(text: string): SimplifyVerdict {
 	const match = text.match(/SIMPLIFY_VERDICT:\s*(UPDATED|NO_CUTS)/i);
 	const verdict = match && match[1]!.toUpperCase() === "NO_CUTS" ? "NO_CUTS" : "UPDATED";
