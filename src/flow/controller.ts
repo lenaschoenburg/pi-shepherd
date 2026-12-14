@@ -24,6 +24,7 @@ import {
 	type Component,
 	type TUI,
 	Text,
+	hyperlink,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -764,6 +765,12 @@ export class FlowController {
 		const widgetLines: string[] = [];
 		for (const f of active.slice(0, 4)) {
 			const tag = f.prNumber ? `#${f.prNumber}` : f.flowId;
+			const tagUrl = f.prNumber
+				? f.prUrl || (f.repo ? `https://github.com/${f.repo}/pull/${f.prNumber}` : undefined)
+				: f.issueNumber && f.repo
+					? `https://github.com/${f.repo}/issues/${f.issueNumber}`
+					: undefined;
+			const styledTag = tagUrl ? hyperlink(theme.fg("accent", tag), tagUrl) : theme.fg("accent", tag);
 			const live = this.#live.get(f.flowId);
 			const warn = f.pendingAttention ? theme.fg("warning", ` ⚠ ${f.pendingAttention.kind}`) : "";
 
@@ -773,7 +780,7 @@ export class FlowController {
 				const costTag = cost > 0 ? ` · $${cost.toFixed(2)}` : "";
 				widgetLines.push(
 					theme.fg("dim", "shepherd ") +
-						theme.fg("accent", tag) +
+						styledTag +
 						` [${f.phase}] ` +
 						theme.fg("dim", `t${live.turns} · ${elapsed}${costTag} · `) +
 						live.summary +
@@ -794,7 +801,7 @@ export class FlowController {
 							theme.fg("muted", cleanStatus.slice(arrowIdx + 3))
 						: cleanStatus;
 				widgetLines.push(
-					theme.fg("dim", "shepherd ") + theme.fg("accent", tag) + theme.fg("dim", " · ") + styledStatus + warn,
+					theme.fg("dim", "shepherd ") + styledTag + theme.fg("dim", " · ") + styledStatus + warn,
 				);
 			}
 		}
