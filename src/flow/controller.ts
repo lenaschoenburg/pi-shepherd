@@ -19,7 +19,6 @@ import {
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
-	type AutocompleteItem,
 	Box,
 	type Component,
 	type TUI,
@@ -46,23 +45,10 @@ import {
 } from "./types.ts";
 import { PrFlowEngine, type LiveFlowActivity } from "./workflow.ts";
 
-const STATUS_KEY = "pr-flow";
-const WIDGET_KEY = "pr-flow";
+const WIDGET_KEY = "shepherd-flows";
 const ARMED_ENTRY_TYPE = "pr-flow-armed";
 const WAKE_MESSAGE_TYPE = "pr-flow-event";
 const LIVE_REFRESH_MS = 1_500;
-const FLOW_SUBCOMMANDS = [
-	"watch",
-	"status",
-	"on",
-	"off",
-	"inspect",
-	"approve",
-	"pause",
-	"resume",
-	"abort",
-	"jump",
-] as const;
 
 export interface ActiveFlowView {
 	flowId: string;
@@ -228,14 +214,14 @@ function formatStatusReport(
 	const finished = flows.filter((f) => f.phase === "done" || f.phase === "aborted").slice(0, 5);
 
 	const lines = [
-		`pr-flow runner: ${armed ? "ON (in-process)" : "OFF"} | active flows: ${active.length} | store: ${dbPath}`,
+		`shepherd flows: ${armed ? "ON (in-process)" : "OFF"} | active: ${active.length} | store: ${dbPath}`,
 		"",
 	];
 
 	if (active.length === 0) {
 		lines.push("No active PR flows.");
 	} else {
-		lines.push(`Active flows (${active.length}) — tip: run /flows watch [id] for live streaming view:`);
+		lines.push(`Active flows (${active.length}) — tip: run /shepherd watch [id] for live streaming view:`);
 		for (const f of active) {
 			const live = liveMap.get(f.flowId);
 			lines.push(formatFlowLine(f, live));
@@ -391,7 +377,7 @@ class FlowWatchOverlay implements Component {
 		const live = this.#live;
 
 		const lines: string[] = [];
-		const headerTitle = f ? ` pr-flow: ${f.flowId} [${f.phase}] ` : ` pr-flow: ${this.#flowId} `;
+		const headerTitle = f ? ` shepherd: ${f.flowId} [${f.phase}] ` : ` shepherd: ${this.#flowId} `;
 		const topRuleLen = Math.max(0, w - 2 - visibleWidth(headerTitle));
 		lines.push(
 			border("╭") +
@@ -556,7 +542,10 @@ export class FlowController {
 	register(): void {
 		this.#registerMessageRenderer();
 		this.#registerTool();
-		this.#registerCommands();
+	}
+
+	getFlowIds(): string[] {
+		return Object.keys(this.#ledger.flows);
 	}
 
 	getActiveFlowViews(): ActiveFlowView[] {
@@ -571,6 +560,75 @@ export class FlowController {
 			}
 		}
 		return owned;
+	}
+
+	async setRunnerArmed(ctx: ExtensionContext, next: boolean): Promise<void> {
+		this.#ctx = ctx;
+		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		this.#persistArmed(next);
+		if (next) {
+			await this.#ensureOpen(ctx, true);
+		} else {
+			await this.#closeEngine();
+		}
+	}
+
+	async openWatchOverlay(ctx: ExtensionCommandContext, requestedId?: string): Promise<void> {
+		this.#ctx = ctx;
+		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		const hadEngine = Boolean(this.#engine);
+		const eng = await this.#ensureOpen(ctx, this.#armed);
+		const ledger = await eng.snapshotLedger();
+		this.#ledger = ledger;
+		const flowId = this.#pickDefaultFlowId(ledger, requestedId);
+		if (!flowId || !ledger.flows[flowId]) {
+			ctx.ui.notify(requestedId ? `Unknown flow "${requestedId}"` : "No active or recent flows to watch.", "warning");
+			if (!hadEngine && !this.#armed) await this.#closeEngine();
+			return;
+		}
+		if (ctx.hasUI) {
+			await ctx.ui.custom<void>(
+				(tui, theme, _kb, done) =>
+					new FlowWatchOverlay(
+						tui,
+						theme,
+						flowId,
+						async () => {
+							const cur = await eng.snapshotLedger();
+							const [live, transcript] = await Promise.all([
+								eng.getLiveFlowActivity(flowId),
+								eng.inspectRecentConversation(flowId, 30),
+							]);
+							return { flow: cur.flows[flowId], live, transcript };
+						},
+						done,
+					),
+				{
+					overlay: true,
+					overlayOptions: { anchor: "center", width: "88%", maxHeight: "82%" },
+				},
+			);
+		} else {
+			const [live, transcript] = await Promise.all([
+				eng.getLiveFlowActivity(flowId),
+				eng.inspectRecentConversation(flowId, 20),
+			]);
+			ctx.ui.notify(formatSingleFlowDetail(ledger.flows[flowId]!, transcript, live), "info");
+		}
+		if (!hadEngine && !this.#armed) await this.#closeEngine();
+	}
+
+	/** Handle human-facing flow subcommands on `/shepherd`. Returns true if handled. */
+	async handleSubcommand(
+		sub: string,
+		tokens: readonly string[],
+		ctx: ExtensionCommandContext,
+	): Promise<boolean> {
+		if (sub === "watch" || sub === "inspect") {
+			await this.openWatchOverlay(ctx, tokens[1]);
+			return true;
+		}
+		return false;
 	}
 
 	async onSessionStart(ctx: ExtensionContext): Promise<void> {
@@ -684,27 +742,13 @@ export class FlowController {
 
 		const flows = Object.values(this.#ledger.flows);
 		const active = flows.filter((f) => f.phase !== "done" && f.phase !== "aborted");
-		const parked = active.filter((f) => Boolean(f.pendingAttention));
-
-		if (!this.#armed && active.length === 0) {
-			ctx.ui.setStatus(STATUS_KEY, undefined);
-			ctx.ui.setWidget(WIDGET_KEY, undefined);
-			return;
-		}
-
-		const theme = ctx.ui.theme;
-		const badge = this.#armed
-			? parked.length > 0
-				? theme.fg("warning", `flows:${active.length} (⚠${parked.length})`)
-				: theme.fg("success", `flows:${active.length}`)
-			: theme.fg("dim", `flows:off (${active.length})`);
-		ctx.ui.setStatus(STATUS_KEY, badge);
 
 		if (active.length === 0) {
 			ctx.ui.setWidget(WIDGET_KEY, undefined);
 			return;
 		}
 
+		const theme = ctx.ui.theme;
 		const widgetLines: string[] = [];
 		for (const f of active.slice(0, 4)) {
 			const tag = f.prNumber ? `#${f.prNumber}` : f.flowId;
@@ -716,7 +760,7 @@ export class FlowController {
 				const cost = f.totalCostUsd + live.liveCostUsd;
 				const costTag = cost > 0 ? ` · $${cost.toFixed(2)}` : "";
 				widgetLines.push(
-					theme.fg("dim", "pr-flow ") +
+					theme.fg("dim", "shepherd ") +
 						theme.fg("accent", tag) +
 						` [${f.phase}] ` +
 						theme.fg("dim", `t${live.turns} · ${elapsed}${costTag} · `) +
@@ -728,7 +772,7 @@ export class FlowController {
 				}
 			} else {
 				widgetLines.push(
-					theme.fg("dim", "pr-flow ") + theme.fg("accent", tag) + ` [${f.phase}] ${f.statusLine}` + warn,
+					theme.fg("dim", "shepherd ") + theme.fg("accent", tag) + ` [${f.phase}] ${f.statusLine}` + warn,
 				);
 			}
 		}
@@ -917,7 +961,7 @@ export class FlowController {
 					? ` ${theme.fg("dim", `[${details.phase}]`)}`
 					: "";
 			const summaryText = details?.summary ? ` — ${details.summary}` : "";
-			const baseHeader = `${theme.fg(color, theme.bold(`${icon} pr-flow${flowTag}`))}${prTag}${phaseTag}${summaryText}`;
+			const baseHeader = `${theme.fg(color, theme.bold(`${icon} shepherd${flowTag}`))}${prTag}${phaseTag}${summaryText}`;
 			const expandHint = theme.fg("dim", " (click to expand)");
 
 			const eventKey = details?.eventId;
@@ -958,7 +1002,11 @@ export class FlowController {
 			),
 			prNumber: Type.Optional(Type.Number({ description: "Existing PR number when starting/jumping into a post-PR phase." })),
 			simplify: Type.Optional(Type.Boolean({ description: "Run local simplify+review loop before opening Draft PR (default true)." })),
-			reviewers: Type.Optional(Type.Array(Type.String(), { description: "Override GitHub reviewers for this PR." })),
+			reviewers: Type.Optional(
+				Type.Array(Type.String(), {
+					description: "Override GitHub reviewers for this PR (for action='start' or action='reply' when approving awaiting_ready_ack).",
+				}),
+			),
 			labels: Type.Optional(Type.Array(Type.String(), { description: "Override GitHub labels for this PR." })),
 			message: Type.Optional(Type.String({ description: "Reply text, revision instructions, or custom GitHub reply (for action='reply')." })),
 			decision: Type.Optional(
@@ -1120,7 +1168,7 @@ export class FlowController {
 								text: [
 									`Started durable PR flow "${record.flowId}" (task #${record.taskId}) at phase \`${record.phase}\`.`,
 									`Worktree: ${record.worktree} | Branch: ${record.branch} -> ${record.baseBranch}`,
-									`Live progress shows in the shepherd sidebar & above-editor widget (or /flows watch ${record.flowId}). Return control — you'll wake on escalations, the Ready-for-Review gate, substantial human feedback, or merge.`,
+									`Live progress shows in the shepherd sidebar & above-editor widget (or /shepherd watch ${record.flowId}). Return control — you'll wake on escalations, the Ready-for-Review gate, substantial human feedback, or merge.`,
 								].join("\n"),
 							},
 						],
@@ -1136,8 +1184,9 @@ export class FlowController {
 						flowId: params.id,
 						message: params.message,
 						decision: params.decision,
+						reviewers: params.reviewers,
 					});
-					return { content: [{ type: "text", text: `[pr-flow:${params.id}] ${msg}` }], details: { ok: true } };
+					return { content: [{ type: "text", text: `[shepherd:${params.id}] ${msg}` }], details: { ok: true } };
 				}
 
 				if (params.action === "control") {
@@ -1158,157 +1207,11 @@ export class FlowController {
 						prNumber: params.prNumber,
 						note: params.note,
 					});
-					return { content: [{ type: "text", text: `[pr-flow:${params.id}] ${msg}` }], details: { ok: true } };
+					return { content: [{ type: "text", text: `[shepherd:${params.id}] ${msg}` }], details: { ok: true } };
 				}
 
 				throw new Error(`Unsupported pr_flow action: ${String(params.action)}`);
 			},
 		});
-	}
-
-	#registerCommands(): void {
-		const getCompletions = (prefix: string): AutocompleteItem[] | null => {
-			const trimmed = prefix.trimStart();
-			const parts = trimmed.split(/\s+/);
-			if (parts.length <= 1) {
-				const items = FLOW_SUBCOMMANDS.filter((s) => s.startsWith(parts[0] ?? "")).map((s) => ({
-					value: s,
-					label: s,
-				}));
-				return items.length > 0 ? items : null;
-			}
-			const ids = Object.keys(this.#ledger.flows).filter((id) => id.startsWith(parts[1] ?? ""));
-			return ids.length > 0 ? ids.map((id) => ({ value: `${parts[0]} ${id}`, label: id })) : null;
-		};
-
-		const handler = async (args: string, ctx: ExtensionCommandContext): Promise<void> => {
-			this.#ctx = ctx;
-			this.#projectRoot = resolveProjectRoot(ctx.cwd);
-			const paths = resolveStoragePaths(this.#projectRoot);
-			const tokens = args.trim().split(/\s+/).filter(Boolean);
-			const sub = (tokens[0] ?? "status").toLowerCase();
-			const targetId = tokens[1];
-
-			try {
-				if (sub === "on") {
-					this.#persistArmed(true);
-					await this.#ensureOpen(ctx, true);
-					ctx.ui.notify("pr-flow runner ON (in-process SQLite resumed)", "info");
-					return;
-				}
-
-				if (sub === "off") {
-					this.#persistArmed(false);
-					await this.#closeEngine();
-					ctx.ui.notify("pr-flow runner OFF (all workflows durably checkpointed in SQLite)", "info");
-					return;
-				}
-
-				if (sub === "watch" || sub === "inspect") {
-					const hadEngine = Boolean(this.#engine);
-					const eng = await this.#ensureOpen(ctx, this.#armed);
-					const ledger = await eng.snapshotLedger();
-					this.#ledger = ledger;
-					const flowId = this.#pickDefaultFlowId(ledger, targetId);
-					if (!flowId || !ledger.flows[flowId]) {
-						ctx.ui.notify(targetId ? `Unknown flow "${targetId}"` : "No active or recent flows to watch.", "warning");
-						if (!hadEngine && !this.#armed) await this.#closeEngine();
-						return;
-					}
-					if (ctx.hasUI) {
-						await ctx.ui.custom<void>(
-							(tui, theme, _kb, done) =>
-								new FlowWatchOverlay(
-									tui,
-									theme,
-									flowId,
-									async () => {
-										const cur = await eng.snapshotLedger();
-										const [live, transcript] = await Promise.all([
-											eng.getLiveFlowActivity(flowId),
-											eng.inspectRecentConversation(flowId, 30),
-										]);
-										return { flow: cur.flows[flowId], live, transcript };
-									},
-									done,
-								),
-							{
-								overlay: true,
-								overlayOptions: { anchor: "center", width: "88%", maxHeight: "82%" },
-							},
-						);
-					} else {
-						const [live, transcript] = await Promise.all([
-							eng.getLiveFlowActivity(flowId),
-							eng.inspectRecentConversation(flowId, 20),
-						]);
-						ctx.ui.notify(formatSingleFlowDetail(ledger.flows[flowId]!, transcript, live), "info");
-					}
-					if (!hadEngine && !this.#armed) await this.#closeEngine();
-					return;
-				}
-
-				if (sub === "status") {
-					if (this.#engine) {
-						this.#ledger = await this.#engine.snapshotLedger();
-						await this.#refreshLive();
-					} else if (fs.existsSync(paths.dbPath)) {
-						const tempEng = await this.#ensureOpen(ctx, false);
-						try {
-							this.#ledger = await tempEng.snapshotLedger();
-						} finally {
-							if (!this.#armed) await this.#closeEngine();
-						}
-					}
-					ctx.ui.notify(formatStatusReport(this.#ledger, this.#armed, paths.dbPath, this.#live), "info");
-					return;
-				}
-
-				if (sub === "approve") {
-					this.#persistArmed(true);
-					const eng = await this.#ensureOpen(ctx, true);
-					const flowId = this.#pickDefaultFlowId(await eng.snapshotLedger(), targetId);
-					if (!flowId) {
-						ctx.ui.notify("No flow found to approve.", "warning");
-						return;
-					}
-					const msg = await eng.replyFlow({ flowId, decision: "approve" });
-					ctx.ui.notify(`[pr-flow:${flowId}] ${msg}`, "info");
-					return;
-				}
-
-				if ((sub === "pause" || sub === "resume" || sub === "abort") && targetId) {
-					const eng = await this.#ensureOpen(ctx, sub === "resume" ? true : this.#armed);
-					if (sub === "resume") this.#persistArmed(true);
-					const msg = await eng.controlFlow({ flowId: targetId, command: sub });
-					ctx.ui.notify(`[pr-flow:${targetId}] ${msg}`, "info");
-					return;
-				}
-
-				if (sub === "jump" && targetId && tokens[2] && isValidJumpPhase(tokens[2])) {
-					this.#persistArmed(true);
-					const eng = await this.#ensureOpen(ctx, true);
-					const msg = await eng.controlFlow({ flowId: targetId, command: "jump", phase: tokens[2] });
-					ctx.ui.notify(`[pr-flow:${targetId}] ${msg}`, "info");
-					return;
-				}
-
-				ctx.ui.notify(
-					"Usage: /flows [watch [id] | status | on | off | approve [id] | pause <id> | resume <id> | abort <id> | jump <id> <phase>]",
-					"info",
-				);
-			} catch (err) {
-				ctx.ui.notify(`pr-flow error: ${err instanceof Error ? err.message : String(err)}`, "error");
-			}
-		};
-
-		const def = {
-			description:
-				"Watch & control durable PR delivery flows: /flows [watch [id] | status | on | off | approve [id] | pause <id> | resume <id> | abort <id> | jump <id> <phase>]",
-			getArgumentCompletions: getCompletions,
-			handler,
-		};
-		this.#pi.registerCommand("flow", def);
-		this.#pi.registerCommand("flows", def);
 	}
 }

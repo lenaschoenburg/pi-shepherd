@@ -86,7 +86,7 @@ const EPIC_AUTO_REFRESH_MS = 3 * 60 * 1000;
 const IDLE_WAKE_SYMBOL = Symbol.for("pi.idle-wake.v1");
 const WAKE_PENDING_MS = 10_000;
 
-const WATCH_SUBCOMMANDS = ["on", "off", "epic", "refresh", "show", "hide"] as const;
+const WATCH_SUBCOMMANDS = ["on", "off", "watch", "epic", "refresh", "show", "hide"] as const;
 const SIDEBAR_SUBCOMMANDS = ["stacks", "epic", "show", "hide", "toggle", "refresh"] as const;
 
 interface IdleWakeReservation {
@@ -341,7 +341,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (!ctx || !ctx.hasUI) return;
 
 		const theme = ctx.ui.theme;
-		ctx.ui.setStatus(STATUS_KEY, buildFooterBadge(store, armed, polling, theme));
+		const flowViews = flowController.getActiveFlowViews();
+		const parkedFlowCount = flowViews.filter((f) => f.state === "attention").length;
+		ctx.ui.setStatus(
+			STATUS_KEY,
+			buildFooterBadge(store, armed, polling, theme, flowViews.length, parkedFlowCount)
+		);
 
 		// In TUI mode, the right-hand sidebar overlay owns display — avoid drawing a second above-editor widget
 		if (ctx.mode === "tui") {
@@ -1290,12 +1295,18 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	// --- Command: `/shepherd` ---
 
 	pi.registerCommand("shepherd", {
-		description: "Shepherd GitHub epics & PRs (/shepherd [on|off|epic|refresh|show|hide|#pr])",
+		description: "Shepherd GitHub epics, PRs & active agent flows (/shepherd [on|off|watch|epic|refresh|show|hide|#pr])",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
-			if (!trimmed.includes(" ")) {
-				const matches = WATCH_SUBCOMMANDS.filter((s) => s.startsWith(trimmed));
+			const parts = trimmed.split(/\s+/);
+			if (parts.length <= 1) {
+				const matches = WATCH_SUBCOMMANDS.filter((s) => s.startsWith(parts[0] ?? ""));
 				return matches.length > 0 ? matches.map((s) => ({ value: s, label: s })) : null;
+			}
+			const sub = parts[0]?.toLowerCase() ?? "";
+			if (sub === "watch" || sub === "inspect") {
+				const ids = flowController.getFlowIds().filter((id) => id.startsWith(parts[1] ?? ""));
+				return ids.length > 0 ? ids.map((id) => ({ value: `${sub} ${id}`, label: id })) : null;
 			}
 			return null;
 		},
@@ -1307,14 +1318,26 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			if (sub === "on") {
 				armed = true;
 				persistArmedMode();
+				try {
+					await flowController.setRunnerArmed(ctx, true);
+				} catch (err) {
+					if (ctx.hasUI) {
+						ctx.ui.notify(
+							`Shepherd flow runner warning: ${err instanceof Error ? err.message : String(err)}`,
+							"warning"
+						);
+					}
+				}
 				renderUI(ctx);
 				scheduleNextPoll(generation);
 				if (ctx.hasUI) {
 					const openCount = store.items.filter((i) => i.status === "open").length;
+					const flowCount = flowController.getActiveFlowViews().length;
+					const flowNote = flowCount > 0 ? `, ${flowCount} active agent flow(s)` : "";
 					ctx.ui.notify(
 						openCount > 0
-							? `Shepherd auto-wake ON (${openCount} open item(s) — draining now).`
-							: "Shepherd auto-wake ON (will wake when new events arrive).",
+							? `Shepherd ON (${openCount} open item(s)${flowNote} — draining now).`
+							: `Shepherd ON${flowNote ? ` (${flowCount} active agent flow(s))` : " (will wake when new events arrive)"}.`,
 						"info"
 					);
 				}
@@ -1324,11 +1347,24 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				return;
 			}
 
-			if (sub === "off" || sub === "pause") {
+			if (sub === "off" || (sub === "pause" && tokens.length === 1)) {
 				armed = false;
 				persistArmedMode();
+				await flowController.setRunnerArmed(ctx, false);
 				renderUI(ctx);
-				if (ctx.hasUI) ctx.ui.notify("Shepherd auto-wake OFF (collecting quietly in backlog).", "info");
+				if (ctx.hasUI) {
+					ctx.ui.notify("Shepherd OFF (backlog collect-only; agent flows checkpointed in SQLite).", "info");
+				}
+				return;
+			}
+
+			try {
+				if (await flowController.handleSubcommand(sub, tokens, ctx)) {
+					renderUI(ctx);
+					return;
+				}
+			} catch (err) {
+				ctx.ui.notify(`Shepherd flow error: ${err instanceof Error ? err.message : String(err)}`, "error");
 				return;
 			}
 
@@ -1439,8 +1475,18 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const needsYou = store.items.filter((i) => i.status === "needs_you");
 			const open = store.items.filter((i) => i.status === "open");
 			const watched = Object.values(store.watchedPrs).sort((a, b) => a.number - b.number);
+			const activeFlows = flowController.getActiveFlowViews();
 
 			const choices: Array<{ label: string; run: () => Promise<void> | void }> = [];
+
+			for (const flow of activeFlows) {
+				const icon = flow.state === "attention" ? "⚠" : flow.state === "paused" ? "⏸" : "✦";
+				const prPart = flow.prNumber ? `PR #${flow.prNumber}` : flow.branch;
+				choices.push({
+					label: `${icon} Watch agent: ${flow.flowId} (${prPart}) — ${flow.badgeText}`,
+					run: () => flowController.openWatchOverlay(ctx, flow.flowId),
+				});
+			}
 
 			for (const item of needsYou) {
 				const detail = item.parkedSummary ?? item.summary;

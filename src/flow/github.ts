@@ -47,6 +47,7 @@ export interface PrCheckItem {
 	status: string;
 	conclusion: string;
 	url?: string;
+	timestamp?: string;
 }
 
 export interface PrReviewItem {
@@ -100,6 +101,10 @@ export interface PrSnapshot {
 	inMergeQueue: boolean;
 	author: string;
 	requestedReviewers: string[];
+	/** GitHub's aggregate rollup state across ALL check contexts (even beyond pagination). */
+	rollupState?: string;
+	/** True if check pagination hit its safety page cap before exhausting all contexts. */
+	checksTruncated?: boolean;
 	checks: PrCheckItem[];
 	reviews: PrReviewItem[];
 	threads: PrReviewThread[];
@@ -214,8 +219,30 @@ export function classifyPrChecks(
 	checks: readonly PrCheckItem[],
 	isStacked: boolean,
 	ignoreChecks: readonly IgnoreCheckRule[],
+	options?: { rollupState?: string; checksTruncated?: boolean },
 ): CheckSummary {
-	const relevant = checks.filter((c) => !ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r)));
+	const filtered = checks.filter((c) => !ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r)));
+
+	// Deduplicate re-runs by (workflow, name), keeping the latest timestamp (preferring active runs on ties)
+	const latestByKey = new Map<string, PrCheckItem>();
+	for (const check of filtered) {
+		const key = `${(check.workflow ?? "").toLowerCase()}\0${check.name.toLowerCase()}`;
+		const prev = latestByKey.get(key);
+		if (!prev) {
+			latestByKey.set(key, check);
+			continue;
+		}
+		const prevTs = prev.timestamp ?? "";
+		const curTs = check.timestamp ?? "";
+		if (curTs > prevTs) {
+			latestByKey.set(key, check);
+		} else if (curTs === prevTs) {
+			const curPending = PENDING_STATUSES.has(check.status.toUpperCase()) || (!check.conclusion && check.status.toUpperCase() !== "COMPLETED");
+			if (curPending) latestByKey.set(key, check);
+		}
+	}
+
+	const relevant = [...latestByKey.values()];
 	if (relevant.length === 0) {
 		return { state: "pending", failedChecks: [], pendingCount: 0, totalChecks: 0 };
 	}
@@ -236,6 +263,16 @@ export function classifyPrChecks(
 		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
 	}
 
+	// Guard: if pagination hit its cap while GitHub's aggregate rollup is still PENDING/EXPECTED, stay pending
+	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
+	if (
+		options?.checksTruncated &&
+		(rollupUpper === "PENDING" || rollupUpper === "EXPECTED") &&
+		pendingCount === 0
+	) {
+		pendingCount = 1;
+	}
+
 	if (failedChecks.length > 0) {
 		return { state: "failure", failedChecks, pendingCount, totalChecks: relevant.length };
 	}
@@ -243,6 +280,20 @@ export function classifyPrChecks(
 		return { state: "pending", failedChecks: [], pendingCount, totalChecks: relevant.length };
 	}
 	return { state: "success", failedChecks: [], pendingCount: 0, totalChecks: relevant.length };
+}
+
+/** Cap a `git diff --stat` output to `maxLines` while preserving the final totals summary line. */
+export function truncateDiffStat(raw: string, maxLines = 30): string {
+	const lines = raw
+		.trim()
+		.split(/\r?\n/)
+		.filter((l) => l.length > 0);
+	if (lines.length === 0) return "(diff stat unavailable)";
+	if (lines.length <= maxLines) return lines.join("\n");
+	const summary = lines.at(-1)!;
+	const shown = lines.slice(0, maxLines - 2);
+	const omitted = lines.length - 1 - shown.length;
+	return [...shown, ` ... (${omitted} more file(s) omitted)`, summary].join("\n");
 }
 
 function splitRepo(repo: string): { owner: string; name: string } {
@@ -293,19 +344,24 @@ query($owner: String!, $name: String!, $number: Int!) {
         nodes {
           commit {
             statusCheckRollup {
+              state
               contexts(first: 100) {
+                pageInfo { hasNextPage endCursor }
                 nodes {
                   ... on CheckRun {
                     name
                     status
                     conclusion
                     detailsUrl
+                    startedAt
+                    completedAt
                     checkSuite { workflowRun { workflow { name } } }
                   }
                   ... on StatusContext {
                     context
                     state
                     targetUrl
+                    createdAt
                   }
                 }
               }
@@ -354,6 +410,73 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 `;
+
+const POLL_CHECKS_PAGE_QUERY = `
+query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100, after: $cursor) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    startedAt
+                    completedAt
+                    checkSuite { workflowRun { workflow { name } } }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                    createdAt
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+const MAX_CHECK_PAGES = 8;
+
+// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw context nodes
+function parseCheckContextNodes(nodes: readonly any[] | undefined): PrCheckItem[] {
+	const out: PrCheckItem[] = [];
+	for (const c of nodes ?? []) {
+		if (!c) continue;
+		if (typeof c.name === "string") {
+			out.push({
+				name: c.name,
+				workflow: c.checkSuite?.workflowRun?.workflow?.name,
+				status: String(c.status ?? ""),
+				conclusion: String(c.conclusion ?? ""),
+				url: c.detailsUrl,
+				timestamp: String(c.completedAt ?? c.startedAt ?? ""),
+			});
+		} else if (typeof c.context === "string") {
+			const st = String(c.state ?? "").toUpperCase();
+			out.push({
+				name: c.context,
+				status: st === "PENDING" || st === "EXPECTED" ? "PENDING" : "COMPLETED",
+				conclusion: st === "PENDING" || st === "EXPECTED" ? "" : st,
+				url: c.targetUrl,
+				timestamp: String(c.createdAt ?? ""),
+			});
+		}
+	}
+	return out;
+}
 
 export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 	async function graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
@@ -430,10 +553,21 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 		},
 
 		async getDiffStat(worktree: string, baseBranch: string): Promise<string> {
-			const res = await exec("git", ["diff", "--stat", `${baseBranch}...HEAD`], { cwd: worktree });
-			if (res.exitCode === 0 && res.stdout.trim()) return res.stdout.trim();
-			const fallback = await exec("git", ["diff", "--stat", `origin/${baseBranch}...HEAD`], { cwd: worktree });
-			return fallback.stdout.trim() || "(diff stat unavailable)";
+			// Best-effort single-ref fetch so origin/<base> stays fresh without fetching every repo branch
+			const bareBase = baseBranch.replace(/^origin\//, "");
+			await exec("git", ["fetch", "--quiet", "origin", bareBase], { cwd: worktree, timeoutMs: 15_000 }).catch(
+				() => undefined,
+			);
+			const remoteRef = `origin/${bareBase}`;
+			const remoteRes = await exec("git", ["diff", "--stat=100,80", `${remoteRef}...HEAD`], { cwd: worktree });
+			if (remoteRes.exitCode === 0 && remoteRes.stdout.trim()) {
+				return truncateDiffStat(remoteRes.stdout);
+			}
+			const localRes = await exec("git", ["diff", "--stat=100,80", `${bareBase}...HEAD`], { cwd: worktree });
+			if (localRes.exitCode === 0 && localRes.stdout.trim()) {
+				return truncateDiffStat(localRes.stdout);
+			}
+			return "(diff stat unavailable)";
 		},
 
 		async openDraftPr(params: OpenDraftParams): Promise<OpenDraftResult> {
@@ -575,28 +709,30 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				if (typeof login === "string" && login) requestedReviewers.push(login);
 			}
 
-			const checks: PrCheckItem[] = [];
-			const contexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
-			for (const c of contexts) {
-				if (!c) continue;
-				if (typeof c.name === "string") {
-					checks.push({
-						name: c.name,
-						workflow: c.checkSuite?.workflowRun?.workflow?.name,
-						status: String(c.status ?? ""),
-						conclusion: String(c.conclusion ?? ""),
-						url: c.detailsUrl,
-					});
-				} else if (typeof c.context === "string") {
-					const st = String(c.state ?? "").toUpperCase();
-					checks.push({
-						name: c.context,
-						status: st === "PENDING" ? "PENDING" : "COMPLETED",
-						conclusion: st === "PENDING" ? "" : st,
-						url: c.targetUrl,
-					});
-				}
+			const rollup = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+			const rollupState: string | undefined = typeof rollup?.state === "string" ? rollup.state : undefined;
+			const checks: PrCheckItem[] = parseCheckContextNodes(rollup?.contexts?.nodes);
+			let cursor: string | null =
+				rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor
+					? String(rollup.contexts.pageInfo.endCursor)
+					: null;
+			let checksTruncated = false;
+			for (let page = 0; page < MAX_CHECK_PAGES && cursor; page++) {
+				// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw response
+				const nextData = await graphql<any>(POLL_CHECKS_PAGE_QUERY, {
+					owner,
+					name,
+					number: prNumber,
+					cursor,
+				});
+				const nextContexts = nextData?.repository?.pullRequest?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts;
+				checks.push(...parseCheckContextNodes(nextContexts?.nodes));
+				cursor =
+					nextContexts?.pageInfo?.hasNextPage && nextContexts.pageInfo.endCursor
+						? String(nextContexts.pageInfo.endCursor)
+						: null;
 			}
+			if (cursor) checksTruncated = true;
 
 			const reviews: PrReviewItem[] = (pr.reviews?.nodes ?? []).map((r: any) => ({
 				id: String(r.id),
@@ -647,6 +783,8 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				inMergeQueue: Boolean(pr.mergeQueueEntry?.id),
 				author: prAuthor,
 				requestedReviewers,
+				rollupState,
+				checksTruncated,
 				checks,
 				reviews,
 				threads,

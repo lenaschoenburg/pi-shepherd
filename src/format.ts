@@ -262,13 +262,15 @@ export function buildFooterBadge(
 	store: WatchStore,
 	armed: boolean,
 	polling: boolean,
-	theme: Theme
+	theme: Theme,
+	activeFlowCount = 0,
+	parkedFlowCount = 0
 ): string | undefined {
 	const watchedCount = Object.keys(store.watchedPrs).length;
 	const openCount = store.items.filter((i) => i.status === "open").length;
 	const needsYouCount = store.items.filter((i) => i.status === "needs_you").length;
 
-	if (watchedCount === 0 && openCount === 0 && needsYouCount === 0) {
+	if (watchedCount === 0 && openCount === 0 && needsYouCount === 0 && activeFlowCount === 0) {
 		if (store.epic) {
 			const prCount = Object.keys(store.epic.discoveredPrs).length;
 			const prText = `${prCount} PR${prCount === 1 ? "" : "s"}`;
@@ -281,6 +283,15 @@ export function buildFooterBadge(
 	const parts: string[] = [];
 	const prLabel = `${watchedCount} PR${watchedCount === 1 ? "" : "s"}`;
 	parts.push(armed ? theme.fg("accent", `👁 ${prLabel}·auto`) : theme.fg("dim", `👁 ${prLabel}`));
+
+	if (activeFlowCount > 0) {
+		const agentLabel = `${activeFlowCount} ${activeFlowCount === 1 ? "agent" : "agents"}`;
+		parts.push(
+			parkedFlowCount > 0
+				? theme.fg("warning", `✦ ${agentLabel} (⚠${parkedFlowCount})`)
+				: theme.fg("accent", `✦ ${agentLabel}`)
+		);
+	}
 
 	if (openCount > 0) {
 		parts.push(theme.fg("accent", `${openCount} open`));

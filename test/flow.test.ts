@@ -17,6 +17,7 @@ import {
 	classifyPrChecks,
 	createGitHubGateway,
 	formatGitHubReply,
+	truncateDiffStat,
 	type ExecFn,
 	type GitHubGateway,
 	type OpenDraftResult,
@@ -128,15 +129,43 @@ describe("pure helpers & config", () => {
 		assert.throws(() => parseModelSpec("bare-model"));
 	});
 
-	it("classifies checks ignoring CANCELLED and whenStacked rules", () => {
+	it("classifies checks ignoring CANCELLED/whenStacked, deduplicating reruns, and honoring truncated PENDING rollup", () => {
 		const rules = [{ workflow: "Check Licenses", whenStacked: true }];
 		const checks = [
-			{ name: "Check Licenses", workflow: "Check Licenses", status: "COMPLETED", conclusion: "FAILURE" },
-			{ name: "Unit Tests", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
-			{ name: "Flaky Cancelled", workflow: "CI", status: "COMPLETED", conclusion: "CANCELLED" },
+			{ name: "Check Licenses", workflow: "Check Licenses", status: "COMPLETED", conclusion: "FAILURE", timestamp: "2026-12-14T10:00:00Z" },
+			{ name: "Unit Tests", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS", timestamp: "2026-12-14T10:00:00Z" },
+			{ name: "Flaky Cancelled", workflow: "CI", status: "COMPLETED", conclusion: "CANCELLED", timestamp: "2026-12-14T10:00:00Z" },
 		];
 		assert.equal(classifyPrChecks(checks, true, rules).state, "success");
 		assert.equal(classifyPrChecks(checks, false, rules).state, "failure");
+
+		// Newer IN_PROGRESS rerun must keep checks pending even if older run passed
+		const rerun = [
+			{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS", timestamp: "2026-12-14T10:00:00Z" },
+			{ name: "Java Checks", workflow: "CI", status: "IN_PROGRESS", conclusion: "", timestamp: "2026-12-14T10:05:00Z" },
+		];
+		assert.equal(classifyPrChecks(rerun, false, []).state, "pending");
+
+		// Truncated pagination with PENDING rollup must stay pending
+		assert.equal(
+			classifyPrChecks(
+				[{ name: "Fast Check", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" }],
+				false,
+				[],
+				{ rollupState: "PENDING", checksTruncated: true },
+			).state,
+			"pending",
+		);
+	});
+
+	it("truncates huge diff stats to <=30 lines while preserving the summary line", () => {
+		const manyFiles = Array.from({ length: 80 }, (_, i) => ` file-${i}.java | 10 +++++-----`);
+		manyFiles.push(" 80 files changed, 400 insertions(+), 400 deletions(-)");
+		const capped = truncateDiffStat(manyFiles.join("\n"), 30);
+		const lines = capped.split("\n");
+		assert.equal(lines.length, 30);
+		assert.ok(lines[28]!.includes("52 more file(s) omitted"));
+		assert.equal(lines[29], " 80 files changed, 400 insertions(+), 400 deletions(-)");
 	});
 
 	it("strips backticks around bare commit SHAs for GitHub auto-linking", () => {
@@ -244,6 +273,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			openedDraft: 0,
 			requestedCopilot: [] as string[],
 			markedReady: 0,
+			markedReadyReviewers: [] as string[],
 			reviewReplies: [] as Array<{ commentId: number; body: string }>,
 			issueStatusUpdates: [] as Array<{ issue: number; status: string }>,
 		};
@@ -310,8 +340,9 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 					],
 				});
 			},
-			async markPrReady() {
+			async markPrReady(params) {
 				calls.markedReady++;
+				calls.markedReadyReviewers = [...params.prConfig.reviewers];
 				currentSnapshot = baseSnapshot({ isDraft: false });
 				return { notes: ["Marked PR #42 ready"] };
 			},
@@ -460,9 +491,10 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				startScheduling: true,
 			});
 
-			await eng3.replyFlow({ flowId: "flow-42", decision: "approve" });
+			await eng3.replyFlow({ flowId: "flow-42", decision: "approve", reviewers: ["override-reviewer"] });
 
 			await waitForCondition(async () => calls.markedReady === 1);
+			assert.deepEqual(calls.markedReadyReviewers, ["override-reviewer"]);
 
 			// Inject a simple human nit first
 			currentSnapshot = baseSnapshot({
@@ -839,6 +871,127 @@ describe("GitHubGateway CLI & REST argument verification", () => {
 		const replyReq = recorded.find((r) => r.args.some((a) => a.includes("pulls/101/comments/555/replies")));
 		assert.ok(replyReq, "must reply via REST endpoint");
 		assert.deepEqual(JSON.parse(replyReq.stdin ?? "{}"), { body: "Fixed in deadbeef" });
+	});
+
+	it("fetches origin/<base> before diffing, prefers origin/<base>...HEAD over stale local base, and paginates multi-page CI checks", async () => {
+		const recorded: Array<{ cmd: string; args: readonly string[] }> = [];
+		const fakeExec: ExecFn = async (cmd, args, opts) => {
+			recorded.push({ cmd, args });
+			if (cmd === "git" && args[0] === "fetch") return { stdout: "", stderr: "", exitCode: 0 };
+			if (cmd === "git" && args[0] === "diff") {
+				assert.ok(args.includes("origin/main...HEAD"), `expected origin/main...HEAD, got ${args.join(" ")}`);
+				return { stdout: " src/Foo.java | 5 ++---\n 1 file changed, 2 insertions(+), 3 deletions(-)\n", stderr: "", exitCode: 0 };
+			}
+			if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+				const body = JSON.parse(opts?.stdin ?? "{}");
+				if (body.variables?.cursor === "cursor-p2") {
+					return {
+						stdout: JSON.stringify({
+							data: {
+								repository: {
+									pullRequest: {
+										commits: {
+											nodes: [
+												{
+													commit: {
+														statusCheckRollup: {
+															contexts: {
+																pageInfo: { hasNextPage: false, endCursor: null },
+																nodes: [
+																	{
+																		name: "Java Checks",
+																		status: "IN_PROGRESS",
+																		conclusion: "",
+																		startedAt: "2026-12-14T20:10:00Z",
+																		checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+																	},
+																],
+															},
+														},
+													},
+												},
+											],
+										},
+									},
+								},
+							},
+						}),
+						stderr: "",
+						exitCode: 0,
+					};
+				}
+				return {
+					stdout: JSON.stringify({
+						data: {
+							repository: {
+								pullRequest: {
+									id: "PR_73480",
+									number: 73480,
+									url: "https://github.com/org/repo/pull/73480",
+									title: "fix: test",
+									state: "OPEN",
+									isDraft: true,
+									headRefName: "ls/fix",
+									baseRefName: "main",
+									headRefOid: "sha-1",
+									mergeable: "MERGEABLE",
+									mergeQueueEntry: null,
+									author: { login: "lena" },
+									reviewRequests: { nodes: [] },
+									commits: {
+										nodes: [
+											{
+												commit: {
+													statusCheckRollup: {
+														state: "PENDING",
+														contexts: {
+															pageInfo: { hasNextPage: true, endCursor: "cursor-p2" },
+															nodes: [
+																{
+																	name: "Fast Check",
+																	status: "COMPLETED",
+																	conclusion: "SUCCESS",
+																	completedAt: "2026-12-14T20:05:00Z",
+																	checkSuite: { workflowRun: { workflow: { name: "CI" } } },
+																},
+															],
+														},
+													},
+												},
+											},
+										],
+									},
+									reviews: { nodes: [] },
+									reviewThreads: { nodes: [] },
+									comments: { nodes: [] },
+								},
+							},
+						},
+					}),
+					stderr: "",
+					exitCode: 0,
+				};
+			}
+			return { stdout: "{}", stderr: "", exitCode: 0 };
+		};
+
+		const gw = createGitHubGateway(fakeExec);
+		const stat = await gw.getDiffStat("/tmp", "main");
+		assert.ok(stat.includes("1 file changed"));
+		assert.ok(
+			recorded.some((r) => r.cmd === "git" && r.args[0] === "fetch" && r.args.includes("main")),
+			"must fetch origin/<base> before computing diff stat",
+		);
+
+		const snap = await gw.pollPrSnapshot("org/repo", 73480);
+		assert.equal(snap.checks.length, 2, "must paginate past first 100 check runs");
+		assert.equal(snap.rollupState, "PENDING");
+		const classified = classifyPrChecks(snap.checks, false, [], {
+			rollupState: snap.rollupState,
+			checksTruncated: snap.checksTruncated,
+		});
+		assert.equal(classified.state, "pending", "page-2 IN_PROGRESS check must keep CI pending");
+		assert.equal(classified.pendingCount, 1);
 	});
 });
 

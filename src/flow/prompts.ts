@@ -43,12 +43,13 @@ export function buildSimplifyPrompt(
 	round: number,
 	reviewerFeedback?: string,
 ): string {
+	const diffBase = input.baseBranch.startsWith("origin/") ? input.baseBranch : `origin/${input.baseBranch}`;
 	const lines = [
 		`You are the SIMPLIFIER in round ${round}/${input.maxReviewRounds} of a local pre-PR simplification & review pass.`,
 		`Worktree: ${input.worktree} | Branch: ${input.branch} | Base: ${input.baseBranch}`,
 		"",
 		"## Goal",
-		"Apply `ponytail` discipline to the branch diff (`git diff " + `${input.baseBranch}...HEAD` + "`):",
+		"Apply `ponytail` discipline to the branch diff (`git diff " + `${diffBase}...HEAD` + "` — fall back to `" + `${input.baseBranch}...HEAD` + "` only if remote ref is absent):",
 		"- Cut unnecessary abstractions, wrappers, speculative flexibility, duplicated code, and dead branches.",
 		"- Never weaken trust-boundary validation, concurrency/durability invariants, error handling, or high-value tests.",
 		"- Keep changes verified with tests/checks.",
@@ -80,10 +81,11 @@ export function buildReviewPrompt(
 	round: number,
 	simplifierSummary?: string,
 ): string {
+	const diffBase = input.baseBranch.startsWith("origin/") ? input.baseBranch : `origin/${input.baseBranch}`;
 	return [
 		`You are the READ-ONLY REVIEWER in round ${round}/${input.maxReviewRounds} of a pre-PR review pass.`,
 		`Worktree: ${input.worktree} | Branch: ${input.branch} | Base: ${input.baseBranch}`,
-		"You do NOT edit files. Inspect the branch diff (`git diff " + `${input.baseBranch}...HEAD` + "`) and the actual source/test files.",
+		"You do NOT edit files. Inspect the branch diff (`git diff " + `${diffBase}...HEAD` + "` — fall back to `" + `${input.baseBranch}...HEAD` + "` only if remote ref is absent) and the actual source/test files.",
 		"",
 		"## Task Context",
 		input.task,

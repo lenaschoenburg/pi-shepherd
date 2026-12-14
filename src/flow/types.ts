@@ -1,7 +1,7 @@
 import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineSignal, type ConversationId, type ModelRef, type TaskId } from "@earendil-works/pi-durable";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 
 export const FLOW_PHASES = [
 	"implement",
@@ -214,6 +214,7 @@ export const GateDecisionSignal = defineSignal({
 	schema: obj({
 		decision: oneOf(["approve", "revise", "reply", "ignore", "retry"]),
 		message: opt(str()),
+		reviewers: opt(arr(str())),
 	}),
 });
 
@@ -234,6 +235,7 @@ export const ControlSignal = defineSignal({
 export type GateDecisionValue = {
 	decision: "approve" | "revise" | "reply" | "ignore" | "retry";
 	message?: string;
+	reviewers?: string[];
 };
 
 export type ControlSignalValue = {
@@ -310,6 +312,8 @@ export type PRDeliveryCheckpoint = {
 	resumePhase?: JumpablePhase;
 	/** Optional one-shot instruction note carried across a jump/revise */
 	revisionNote?: string;
+	/** Optional reviewers override supplied when approving `awaiting_ready_ack` */
+	reviewersOverride?: string[];
 };
 
 export type PRDeliveryResult = {

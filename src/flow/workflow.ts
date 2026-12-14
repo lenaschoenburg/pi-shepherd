@@ -1089,7 +1089,10 @@ export function createPRDeliveryTask(params: {
 
 				let wm = markAllSnapshotNoiseSeen(snapshot, cp.watermark);
 				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
-				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks);
+				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks, {
+					rollupState: snapshot.rollupState,
+					checksTruncated: snapshot.checksTruncated,
+				});
 				const botFeedback = collectNewBotFeedback(snapshot, wm);
 
 				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
@@ -1263,10 +1266,12 @@ export function createPRDeliveryTask(params: {
 
 				const decision: GateDecisionValue = sig.value;
 				if (decision.decision === "approve") {
-					await runtime.commit(
-						() => ({ status: "running", checkpoint: { ...cp, phase: "ready_for_human" } }),
-						context,
-					);
+					const nextCp = stripUndefined<PRDeliveryCheckpoint>({
+						...cp,
+						phase: "ready_for_human",
+						...(decision.reviewers ? { reviewersOverride: decision.reviewers } : {}),
+					});
+					await runtime.commit(() => ({ status: "running", checkpoint: nextCp }), context);
 					return;
 				}
 
@@ -1318,11 +1323,14 @@ export function createPRDeliveryTask(params: {
 					});
 				}
 
+				const effectivePrConfig = cp.reviewersOverride
+					? { ...task.input.prConfig, reviewers: cp.reviewersOverride }
+					: task.input.prConfig;
 				const readyRes = await gateway.markPrReady({
 					repo: task.input.repo,
 					prNumber: cp.prNumber,
 					issueNumber: task.input.issueNumber,
-					prConfig: task.input.prConfig,
+					prConfig: effectivePrConfig,
 				});
 
 				await runtime.commit(async (tx) => {
@@ -1385,7 +1393,10 @@ export function createPRDeliveryTask(params: {
 				}
 
 				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
-				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks);
+				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks, {
+					rollupState: snapshot.rollupState,
+					checksTruncated: snapshot.checksTruncated,
+				});
 				const mqEjected = Boolean(cp.watermark.wasInMergeQueue && !snapshot.inMergeQueue);
 				let wm: BotWatermark = {
 					...cp.watermark,
@@ -2161,6 +2172,7 @@ export class PrFlowEngine {
 		flowId: string;
 		message?: string;
 		decision?: GateDecisionValue["decision"];
+		reviewers?: string[];
 	}): Promise<string> {
 		const ledger = await this.snapshotLedger();
 		const flow = ledger.flows[params.flowId];
@@ -2189,7 +2201,11 @@ export class PrFlowEngine {
 				flow.taskId as TaskId,
 				GateDecisionSignal,
 				flow.gateKey,
-				{ decision, ...(params.message ? { message: params.message } : {}) },
+				{
+					decision,
+					...(params.message ? { message: params.message } : {}),
+					...(params.reviewers ? { reviewers: params.reviewers } : {}),
+				},
 				BACKGROUND_CONTEXT,
 			);
 			return `Delivered gate decision "${decision}" (${res})`;
