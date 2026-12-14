@@ -28,11 +28,12 @@ export function buildImplementPrompt(input: PRDeliveryInput, extraNote?: string)
 		extraNote ? `\n## Additional Guidance from Coordinator\n${extraNote}` : "",
 		"",
 		"## Instructions",
-		"- Implement the smallest complete, clean change that satisfies the task.",
+		"- Treat `Task` above as a **problem statement and initial direction**, not an infallible spec. Once you read the actual code, if any requested detail turns out to be over-defensive, awkward, or contradicted by the codebase or threat model, challenge it via `ask_coordinator` instead of blindly implementing it.",
+		"- Implement the smallest complete, clean change that satisfies the problem.",
 		"- Run the relevant build, test, and style/static checks yourself before finishing.",
 		"- Commit your changes on this branch in clean, logical Conventional Commits (`<type>: <description>` <= 72 chars with body explaining what/why). Do NOT push or open a PR — the workflow handles that next.",
 		"- If you hit a genuine design ambiguity, missing requirement, or blocking trade-off that you cannot resolve safely from the repo/docs, call `ask_coordinator` with a crisp question and wait for the answer.",
-		"- End with a concise PR description summary (what changed, key tests verified).",
+		"- End with a concise summary (what changed, key tests verified).",
 	]
 		.filter(Boolean)
 		.join("\n");
@@ -51,7 +52,8 @@ export function buildSimplifyPrompt(
 		"## Goal",
 		"Apply `ponytail` discipline to the branch diff (`git diff " + `${diffBase}...HEAD` + "` — fall back to `" + `${input.baseBranch}...HEAD` + "` only if remote ref is absent):",
 		"- Cut unnecessary abstractions, wrappers, speculative flexibility, duplicated code, and dead branches.",
-		"- Never weaken trust-boundary validation, concurrency/durability invariants, error handling, or high-value tests.",
+		"- **Threat-Model & Asymmetry Check:** Every extra validation pass, defensive guard, or behavioral asymmetry between sibling paths (e.g. path A accepting trailing bytes while path B double-parses to reject them) must be justified by a **concrete, realistic production failure scenario** under the project's threat model — never just 'defensive' or 'mentioned in task'. Cut unjustified double-work or challenge questionable task assumptions via `ask_coordinator`.",
+		"- Never weaken genuine trust-boundary validation, concurrency/durability invariants, error handling, or high-value tests.",
 		"- Keep changes verified with tests/checks.",
 	];
 
@@ -94,8 +96,9 @@ export function buildReviewPrompt(
 		"## What to Check",
 		"1. Correctness, concurrency, durability, silent failure modes, and downstream caller compatibility.",
 		"2. Did simplification accidentally remove a subtle guard or weaken a test?",
-		"3. Are there still major structural simplifications worth taking (ponytail)?",
-		"4. Cap findings at **at most 5 concrete, high-signal items** — do NOT request cosmetic nits or style churn.",
+		"3. **Threat-Model & Asymmetry Check:** Treat `Task Context` as a problem statement, not a rigid spec. Flag any extra validation pass, double-work, defensive guard, or unexplained behavioral asymmetry between sibling paths that lacks a concrete, realistic production failure scenario (even if it looked requested in the task).",
+		"4. Are there still major structural simplifications worth taking (ponytail)?",
+		"5. Cap findings at **at most 5 concrete, high-signal items** — do NOT request cosmetic nits or style churn.",
 		"",
 		"## Verdict Contract",
 		"End your final message with an explicit verdict line on its own line:",
@@ -268,10 +271,13 @@ export function buildDescribePrPrompt(params: {
 		"",
 		"## Writing Style ('written by humans, for humans')",
 		"- Lead with the concrete problem or motivation in 1-2 plain sentences — no throat-clearing ('This PR introduces...').",
-		"- Do NOT narrate the diff file-by-file; the reviewer already has the diff. Focus on the shape of the change, non-obvious invariants or trade-offs ('why this way instead of X'), and any tricky spot worth looking closely at.",
-		"- Keep length proportional to the change: a small fix is a short paragraph (plus 2-3 tight bullets if helpful), NOT a 5-section template (`## Overview`, `## Key Changes`, `## Testing`, `## Impact`).",
-		"- Avoid AI filler and formatting tics: no bold-prefix bullet spam (`- **Improved X:** ...`), no emoji headers, no buzzwords ('comprehensive', 'robust', 'streamlined', 'cleanly', 'ensures', 'leverages'), and no tables/checklists unless genuinely clarifying.",
-		"- Mention verification briefly only when concrete (e.g. specific edge case, property/IT/mutation test, or a known caveat) — skip generic 'all unit tests pass' filler.",
+		"- Do NOT narrate the diff file-by-file; the reviewer already has the diff. Focus on the shape of the change, non-obvious trade-offs ('why this way instead of X'), and any tricky spot worth looking closely at.",
+		"- **Plain technical facts over opaque helper names:** When referencing an existing internal helper, say plainly what library or mechanism it uses (e.g. 'reuses Zeebe's existing Jackson-based `MsgPackConverter` internally so Jackson stays out of the public API', NOT 'backed internally by `MsgPackConverter.convertToMap`, keeping the public API free of Jackson').",
+		"- **Active, conversational 'before -> after' (no abstract headings):** Ban abstract `'X vs. Y:'` noun-phrase headings and passive policy prose. Write each 'Worth checking' bullet as 1-2 short active sentences ('Previously X; now Y, because Z').",
+		"- **Plain verbs over nominalized AI-ese:** Say 'reading `rawValue` after the reader closes', NOT 'cursor-closed isolation of `rawValue`'. Avoid bold-prefix bullet spam (`- **Improved X:** ...`), emoji headers, and buzzwords ('comprehensive', 'robust', 'streamlined', 'cleanly', 'ensures', 'leverages').",
+		"- **No test laundry lists:** Omit generic `'Tests cover A, B, C, D...'` comma-soup summaries — the test diff is right below. Mention testing ONLY if there is a notable gap, manual check, or non-obvious harness.",
+		"- Keep length proportional to the change: a small fix is a short paragraph (plus 2-3 tight bullets if helpful), NOT a 5-section template.",
+		"- **Smell Check before finalizing:** As you explain each 'Worth checking' choice in plain English, check whether you are having to justify an awkward asymmetry, double-work, or extra defensive pass with no concrete production failure scenario. If explaining it exposes a real design smell, call `ask_coordinator` to flag it BEFORE returning the PR description.",
 		"- Inspect the actual diff (`git diff origin/" +
 			params.input.baseBranch.replace(/^origin\//, "") +
 			"...HEAD`) if commit messages leave anything unclear.",
@@ -307,7 +313,7 @@ export function buildRefreshPrDescriptionPrompt(params: {
 		"  `PR_DESCRIPTION_STATUS: UNCHANGED`",
 		"- Otherwise, respond with:",
 		"  `PR_DESCRIPTION_STATUS: UPDATED`",
-		"  followed by the refreshed PR description body in the same direct, human-to-human tone (no AI filler, no file-by-file narration, no outer `## Description` or `## Related issues` headers, no internal chatter, plain-text SHAs if any).",
+		"  followed by the refreshed PR description body in the same direct, human-to-human tone (plain active sentences, plain verbs over stacked nouns, state the library/mechanism behind internal helpers, no `'X vs. Y:'` headings, no test laundry lists, no AI filler, no outer `## Description` or `## Related issues` headers, plain-text SHAs if any).",
 	].join("\n");
 }
 

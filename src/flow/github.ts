@@ -127,6 +127,7 @@ export interface OpenDraftParams {
 	title: string;
 	summary: string;
 	issueNumber?: number;
+	closesIssue?: boolean;
 	prConfig: PrMetadataConfig;
 }
 
@@ -285,14 +286,20 @@ export function classifyPrChecks(
 }
 
 /** Compose a clean GitHub PR body with `## Description` and (if linked) `## Related issues`. */
-export function composePrBody(description: string, fallbackTitle: string, issueNumber?: number): string {
+export function composePrBody(
+	description: string,
+	fallbackTitle: string,
+	issueNumber?: number,
+	closesIssue = false,
+): string {
 	const cleaned = description
 		.replace(/^##\s*Description\s*\r?\n+/i, "")
 		.replace(/\r?\n+##\s*Related issues[\s\S]*$/i, "")
 		.trim();
 	const lines = ["## Description", "", cleaned || fallbackTitle];
 	if (issueNumber) {
-		lines.push("", "## Related issues", "", `Relates to #${issueNumber}`);
+		const keyword = closesIssue ? "Closes" : "Relates to";
+		lines.push("", "## Related issues", "", `${keyword} #${issueNumber}`);
 	}
 	return lines.join("\n");
 }
@@ -635,13 +642,17 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				nodeId = existing[0]!.id;
 				reused = true;
 				if (params.summary.trim()) {
-					await this.updatePrBody(params.repo, number, composePrBody(params.summary, params.title, params.issueNumber));
+					await this.updatePrBody(
+						params.repo,
+						number,
+						composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue),
+					);
 					notes.push(`Reused existing open PR #${number} and updated description`);
 				} else {
 					notes.push(`Reused existing open PR #${number}`);
 				}
 			} else {
-				const body = composePrBody(params.summary, params.title, params.issueNumber);
+				const body = composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue);
 				const createArgs = [
 					"pr",
 					"create",

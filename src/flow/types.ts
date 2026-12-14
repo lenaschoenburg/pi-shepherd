@@ -110,6 +110,7 @@ export type PRDeliveryInput = {
 	repo: string;
 	projectRoot: string;
 	issueNumber?: number;
+	closesIssue?: boolean;
 	startPhase: JumpablePhase;
 	prNumber?: number;
 	prUrl?: string;

@@ -15,6 +15,7 @@ import { applyFlowOverrides, loadProjectFlowConfig } from "../src/flow/config.ts
 import {
 	classifyActorKind,
 	classifyPrChecks,
+	composePrBody,
 	createGitHubGateway,
 	formatGitHubReply,
 	truncateDiffStat,
@@ -201,6 +202,8 @@ describe("pure helpers & config", () => {
 		const updated = parseRefreshDescriptionVerdict("PR_DESCRIPTION_STATUS: UPDATED\n\nRefreshed summary for reviewers.");
 		assert.equal(updated.status, "UPDATED");
 		assert.equal(updated.description, "Refreshed summary for reviewers.");
+		assert.ok(composePrBody("Fix bug", "title", 73303, true).includes("Closes #73303"));
+		assert.ok(composePrBody("Part 1", "title", 73303, false).includes("Relates to #73303"));
 	});
 
 	it("derives live tool, output tail, generating snippet, and cost from LiveDoc state", () => {

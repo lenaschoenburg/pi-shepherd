@@ -1003,6 +1003,11 @@ export class FlowController {
 			baseBranch: Type.Optional(Type.String({ description: "Base branch for PR/stack (defaults to config defaultBranch, e.g. 'main')." })),
 			repo: Type.Optional(Type.String({ description: "GitHub repo 'owner/name' (defaults to .shepherd.json / .pr-flow.json)." })),
 			issue: Type.Optional(Type.Number({ description: "Linked GitHub issue number (optional)." })),
+			closesIssue: Type.Optional(
+				Type.Boolean({
+					description: "Use 'Closes #<issue>' instead of 'Relates to #<issue>' in PR body (default false; set true for single-PR fixes).",
+				}),
+			),
 			startPhase: Type.Optional(
 				StringEnum(JUMPABLE_PHASES, {
 					description: "Phase to enter at (defaults to 'implement'; e.g. 'simplify' or 'bot_review_loop' for existing branches/PRs).",
@@ -1150,6 +1155,7 @@ export class FlowController {
 						repo,
 						projectRoot: this.#projectRoot,
 						...(params.issue !== undefined ? { issueNumber: params.issue } : {}),
+						...(params.closesIssue !== undefined ? { closesIssue: params.closesIssue } : {}),
 						startPhase,
 						...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
 						simplify: merged.simplify,

@@ -998,7 +998,12 @@ export function createPRDeliveryTask(params: {
 					let updatedDesc = cp.prDescription;
 					let descNote = "";
 					if (refreshed.status === "UPDATED" && cp.prNumber !== undefined) {
-						const fullBody = composePrBody(refreshed.description, task.input.title, task.input.issueNumber);
+						const fullBody = composePrBody(
+							refreshed.description,
+							task.input.title,
+							task.input.issueNumber,
+							task.input.closesIssue,
+						);
 						await gateway.updatePrBody(task.input.repo, cp.prNumber, fullBody);
 						updatedDesc = refreshed.description;
 						descNote = " (PR description refreshed)";
@@ -1128,6 +1133,7 @@ export function createPRDeliveryTask(params: {
 					title: task.input.title,
 					summary: sanitizePrDescription(cp.prDescription),
 					issueNumber: task.input.issueNumber,
+					closesIssue: task.input.closesIssue,
 					prConfig: task.input.prConfig,
 				});
 
