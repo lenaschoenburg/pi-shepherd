@@ -164,6 +164,7 @@ export interface GitHubGateway {
 	resolveReviewThread(threadId: string): Promise<void>;
 	setIssueStatus(repo: string, issueNumber: number, statusId: string): Promise<void>;
 	runHook(command: string, cwd: string, env: Record<string, string>): Promise<void>;
+	rerunFailedJobs?(repo: string, runId: string): Promise<boolean>;
 }
 
 const KNOWN_BOT_LOGINS = new Set([
@@ -205,6 +206,13 @@ export function formatGitHubReply(body: string): string {
 	return body.replace(/`([0-9a-f]{7,40})`/g, "$1");
 }
 
+/** Extract the GitHub Actions workflow run ID from a CheckRun `detailsUrl`. */
+export function extractWorkflowRunId(url: string | undefined): string | undefined {
+	if (!url) return undefined;
+	const match = url.match(/\/actions\/runs\/(\d+)(?:\/|$)/);
+	return match?.[1];
+}
+
 function matchesIgnoreRule(check: PrCheckItem, isStacked: boolean, rule: IgnoreCheckRule): boolean {
 	if (rule.whenStacked && !isStacked) return false;
 	const checkName = check.name.toLowerCase();
@@ -217,7 +225,11 @@ function matchesIgnoreRule(check: PrCheckItem, isStacked: boolean, rule: IgnoreC
 		const target = rule.name.toLowerCase();
 		if (checkName !== target && !checkName.includes(target)) return false;
 	}
-	return Boolean(rule.workflow || rule.name);
+	if (rule.namePrefix) {
+		const target = rule.namePrefix.toLowerCase();
+		if (!checkName.startsWith(target)) return false;
+	}
+	return Boolean(rule.workflow || rule.name || rule.namePrefix);
 }
 
 const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"]);
@@ -1033,6 +1045,11 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 			if (res.exitCode !== 0) {
 				throw new Error(`Hook "${command}" failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
 			}
+		},
+
+		async rerunFailedJobs(repo: string, runId: string): Promise<boolean> {
+			const res = await exec("gh", ["run", "rerun", runId, "--failed", "--repo", repo]);
+			return res.exitCode === 0;
 		},
 	};
 }

@@ -17,6 +17,7 @@ import {
 	classifyPrChecks,
 	composePrBody,
 	createGitHubGateway,
+	extractWorkflowRunId,
 	formatGitHubReply,
 	truncateDiffStat,
 	type ExecFn,
@@ -25,9 +26,11 @@ import {
 	type PrSnapshot,
 } from "../src/flow/github.ts";
 import {
+	buildBotFixPrompt,
 	buildHumanFixPrompt,
 	buildImplementPrompt,
 	buildReviewPrompt,
+	parseBotFixVerdict,
 	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
 	parseSimplifyVerdict,
@@ -1304,6 +1307,274 @@ describe("prompt & config papercut guards", () => {
 			const f = (await eng.snapshotLedger()).flows["stalefail"]!;
 			assert.match(f.statusLine, /CI still failing/i);
 			assert.match(f.statusLine, /Root Acceptance Tests ITs/i);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("resets botFixRound on revise and supports namePrefix ignoreChecks, Draft commit hygiene, and flake verdicts", () => {
+		const input = makeInput("/tmp/wt");
+		const botPrompt = buildBotFixPrompt({
+			input,
+			prNumber: 77,
+			failedChecks: [{ name: "CI / Root Acceptance Tests", status: "COMPLETED", conclusion: "FAILURE" }],
+			botFeedback: [],
+			round: 1,
+		});
+		assert.match(botPrompt, /--force-with-lease/);
+		assert.match(botPrompt, /BOT_FIX_VERDICT:.*RERAN_FLAKE.*UNRELATED_FLAKE/);
+
+		assert.equal(parseBotFixVerdict("Fixed bug.\nBOT_FIX_VERDICT: FIXED"), "FIXED");
+		assert.equal(parseBotFixVerdict("Flake!\nBOT_FIX_VERDICT: RERAN_FLAKE"), "RERAN_FLAKE");
+		assert.equal(parseBotFixVerdict("Main broken.\nBOT_FIX_VERDICT: UNRELATED_FLAKE"), "UNRELATED_FLAKE");
+		assert.equal(parseBotFixVerdict("No marker"), "FIXED");
+
+		assert.equal(
+			extractWorkflowRunId("https://github.com/camunda/camunda/actions/runs/49397013777/job/12345"),
+			"49397013777",
+		);
+
+		const classified = classifyPrChecks(
+			[
+				{ name: "QA / Integration / Root Acceptance Tests ITs (1)", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" },
+				{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+			],
+			false,
+			[{ namePrefix: "QA / Integration / Root Acceptance Tests" }],
+		);
+		assert.equal(classified.state, "success");
+	});
+
+	it("auto-reruns TIMED_OUT CI checks without LLM and handles RERAN_FLAKE refund + UNRELATED_FLAKE escalation", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-flake-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		const rerunIds: string[] = [];
+		let pollCount = 0;
+		let snapshot = baseSnapshot({
+			number: 101,
+			headRefOid: "sha-timeout-1",
+			checks: [
+				{
+					name: "Slow IT",
+					workflow: "CI",
+					status: "COMPLETED",
+					conclusion: "TIMED_OUT",
+					url: "https://github.com/org/repo/actions/runs/5551234/job/99",
+				},
+			],
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return snapshot.headRefOid;
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async getCommitLog() {
+				return "- sha1 feat: x";
+			},
+			async openDraftPr() {
+				return { number: 101, url: "https://github.com/org/repo/pull/101", nodeId: "PR_101", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollCount++;
+				if (pollCount === 2) {
+					// After zero-LLM auto-rerun, simulate a normal FAILURE flake that bot_fix diagnoses as UNRELATED_FLAKE
+					snapshot = baseSnapshot({
+						number: 101,
+						headRefOid: "sha-timeout-1",
+						checks: [{ name: "Main Broken IT", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+					});
+				}
+				return snapshot;
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+			async rerunFailedJobs(_repo, runId) {
+				rerunIds.push(runId);
+				return true;
+			},
+		};
+
+		faux.setResponses([
+			async () => fauxAssistantMessage("Confirmed upstream main failure.\nBOT_FIX_VERDICT: UNRELATED_FLAKE"),
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "flake1",
+					startPhase: "bot_review_loop",
+					prNumber: 101,
+					pollActiveMs: 30,
+					pollQuietMs: 30,
+					maxBotFixRounds: 4,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			await waitForCondition(async () => {
+				const f = (await eng!.snapshotLedger()).flows["flake1"];
+				return f?.phase === "awaiting_human_decision" && f.pendingAttention?.kind === "stuck_or_failed";
+			});
+			assert.deepEqual(rerunIds, ["5551234"]);
+			const f = (await eng.snapshotLedger()).flows["flake1"]!;
+			assert.match(f.statusLine, /unrelated CI flake/i);
+			// Escalated after just 1 bot_fix round (NOT burning all 4 rounds)
+			assert.equal(f.botFixRound, 1);
+
+			// Verify revise from awaiting_human_decision resets botFixRound back to 0!
+			snapshot = baseSnapshot({ number: 101, headRefOid: "sha-clean-2" });
+			faux.setResponses([async () => fauxAssistantMessage("Applied revision")]);
+			await eng.replyFlow({ flowId: "flake1", decision: "revise", message: "Rebase onto main" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["flake1"]?.phase === "awaiting_ready_ack");
+			assert.equal((await eng.snapshotLedger()).flows["flake1"]!.botFixRound, 0);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("serializes heavy local build steps with maxConcurrentLocalSteps=1 across concurrent flows", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-slots-"));
+		const wt1 = path.join(tmpDir, "wt1");
+		const wt2 = path.join(tmpDir, "wt2");
+		fs.mkdirSync(wt1, { recursive: true });
+		fs.mkdirSync(wt2, { recursive: true });
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+
+		let activeImplement = 0;
+		let peakConcurrent = 0;
+		let releaseFirst: (() => void) | undefined;
+		const firstStarted = new Promise<void>((resolve) => {
+			// set inside response 1
+			void resolve;
+		});
+		let notifyFirstStarted: (() => void) | undefined;
+		const firstBegan = new Promise<void>((r) => {
+			notifyFirstStarted = r;
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-slot";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async getCommitLog() {
+				return "- sha feat: slot";
+			},
+			async openDraftPr(p) {
+				const num = p.branch === "b1" ? 201 : 202;
+				return { number: num, url: `https://github.com/org/repo/pull/${num}`, nodeId: `PR_${num}`, reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot(_repo, prNumber) {
+				return baseSnapshot({ number: prNumber, headRefOid: "sha-slot" });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		// Response order: flow1 implement (held open), flow1 describe_draft, flow2 implement, flow2 describe_draft
+		let implCount = 0;
+		faux.setResponses([
+			async () => {
+				implCount++;
+				activeImplement++;
+				peakConcurrent = Math.max(peakConcurrent, activeImplement);
+				notifyFirstStarted?.();
+				await new Promise<void>((r) => {
+					releaseFirst = r;
+				});
+				activeImplement--;
+				return fauxAssistantMessage("Implemented flow 1");
+			},
+			async () => fauxAssistantMessage("PR 1 description"),
+			async () => {
+				implCount++;
+				activeImplement++;
+				peakConcurrent = Math.max(peakConcurrent, activeImplement);
+				await new Promise((r) => setTimeout(r, 25));
+				activeImplement--;
+				return fauxAssistantMessage("Implemented flow 2");
+			},
+			async () => fauxAssistantMessage("PR 2 description"),
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				maxConcurrentLocalSteps: 1,
+				localSlotPollMs: 35,
+				startScheduling: true,
+			});
+
+			await eng.startFlow(
+				makeInput(wt1, {
+					flowId: "slot1",
+					branch: "b1",
+					simplify: false,
+					prConfig: { ...makeInput(wt1).prConfig, copilotReview: false },
+				}),
+			);
+			await firstBegan;
+
+			// Start second flow while flow 1 holds the sole local build slot
+			await eng.startFlow(
+				makeInput(wt2, {
+					flowId: "slot2",
+					branch: "b2",
+					simplify: false,
+					prConfig: { ...makeInput(wt2).prConfig, copilotReview: false },
+				}),
+			);
+
+			// Flow 2 must park in wait_local_slot while flow 1 is implementing!
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["slot2"]?.phase === "wait_local_slot");
+			const queued = (await eng.snapshotLedger()).flows["slot2"]!;
+			assert.match(queued.statusLine, /queued for local build slot/i);
+			assert.equal(peakConcurrent, 1);
+
+			// Release flow 1 -> both reach awaiting_ready_ack with peakConcurrent === 1!
+			releaseFirst?.();
+			await waitForCondition(async () => {
+				const l = await eng!.snapshotLedger();
+				return l.flows["slot1"]?.phase === "awaiting_ready_ack" && l.flows["slot2"]?.phase === "awaiting_ready_ack";
+			});
+			assert.equal(peakConcurrent, 1);
+			assert.equal(implCount, 2);
+			void firstStarted;
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -17,6 +17,8 @@ export interface TriageVerdict {
 	draftReply: string;
 }
 
+export type BotFixOutcome = "FIXED" | "RERAN_FLAKE" | "UNRELATED_FLAKE";
+
 const BUILD_WARNINGS_RULE =
 	"- Ignore pre-existing upstream build, annotation-processor, JVM, or dependency warnings outside your changed files — only fix warnings introduced by your diff, and do NOT call `ask_coordinator` to ask permission over unchanged upstream warnings.";
 
@@ -163,19 +165,24 @@ export function buildBotFixPrompt(params: {
 		"",
 		"## Instructions",
 		"- Inspect CI logs (`gh run view --job <id> --log-failed` if needed) and evaluate each bot finding critically (apply `ponytail`: fix real bugs/valid points; politely explain & decline false positives or over-engineering).",
-		"- If a failing check is clearly an unrelated infrastructure or test flake with no code change needed, re-run the failed workflow jobs (`gh run rerun <run-id> --failed --repo " +
+		"- If a failing check is clearly an unrelated infrastructure/timeout/main-branch flake with no code change needed:",
+		"  - Re-run the failed workflow jobs once (`gh run rerun <run-id> --failed --repo " +
 			params.input.repo +
-			"`) so CI actually turns green instead of leaving the PR red.",
+			"`) so CI can turn green, and end with `BOT_FIX_VERDICT: RERAN_FLAKE`.",
+		"  - If it is a persistent upstream flake that cannot be resolved from this branch (e.g. already failed on rerun or broken on `main`), do NOT push workaround commits — summarize the evidence and end with `BOT_FIX_VERDICT: UNRELATED_FLAKE` so the workflow escalates cleanly.",
 		"- Verify your fixes locally with relevant tests/checks.",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
-		"- Commit in clean Conventional Commit(s) and push (`git push origin " + params.input.branch + "`).",
+		"- **Draft PR commit hygiene:** Because this PR is still a **Draft** with no human reviews yet, prefer folding small bot/CI/Spotless/review fixes into the relevant logical feature commit(s) (amend or rebase + `git push --force-with-lease origin " +
+			params.input.branch +
+			"`) rather than piling up trailing `style:`/`fix:`/`refactor:` fixup commits — only add a new commit when the fix is a genuinely distinct logical change.",
 		"- For each inline bot review thread (`commentId`), reply via REST (`gh api -X POST repos/" +
 			params.input.repo +
 			"/pulls/" +
 			params.prNumber +
 			"/comments/<commentId>/replies -f body='...'`) using plain-text commit SHAs WITHOUT backticks (e.g. `Fixed in abc1234`), and resolve the bot thread (`gh api graphql` `resolveReviewThread`).",
 		"- If you are genuinely stuck or a failure needs architectural guidance, call `ask_coordinator`.",
+		"- End your final message with an explicit verdict line on its own line: `BOT_FIX_VERDICT: FIXED` | `BOT_FIX_VERDICT: RERAN_FLAKE` | `BOT_FIX_VERDICT: UNRELATED_FLAKE`.",
 	);
 
 	return sections.join("\n");
@@ -391,6 +398,14 @@ export function parseReviewVerdict(text: string): ReviewVerdict {
 	// Default conservatively to NEEDS_CHANGES if marker is missing so silent failures can't slip through
 	const verdict = match && match[1]!.toUpperCase() === "HAPPY" ? "HAPPY" : "NEEDS_CHANGES";
 	return { verdict, summary: text.trim().slice(0, 2400) };
+}
+
+export function parseBotFixVerdict(text: string): BotFixOutcome {
+	const match = text.match(/BOT_FIX_VERDICT:\s*(FIXED|RERAN_FLAKE|UNRELATED_FLAKE)/i);
+	if (!match) return "FIXED";
+	const raw = match[1]!.toUpperCase();
+	if (raw === "RERAN_FLAKE" || raw === "UNRELATED_FLAKE") return raw;
+	return "FIXED";
 }
 
 export function parseTriageVerdict(text: string): TriageVerdict {

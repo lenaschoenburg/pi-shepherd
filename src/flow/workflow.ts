@@ -43,6 +43,7 @@ import {
 	classifyPrChecks,
 	composePrBody,
 	createGitHubGateway,
+	extractWorkflowRunId,
 	isCopilotLogin,
 	type GitHubGateway,
 	type PrCheckItem,
@@ -57,6 +58,7 @@ import {
 	buildRefreshPrDescriptionPrompt,
 	buildReviewPrompt,
 	buildSimplifyPrompt,
+	parseBotFixVerdict,
 	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
 	parseSimplifyVerdict,
@@ -101,9 +103,25 @@ export interface PrFlowEngineOptions {
 	callbacks?: EngineCallbacks;
 	/** Optional shell environment merged for sub-agent bash tools (e.g. JAVA_HOME from .pr-flow.json). */
 	shellEnv?: NodeJS.ProcessEnv;
+	/** Max concurrent heavy local build steps across flows in this engine (0 = unlimited). */
+	maxConcurrentLocalSteps?: number;
+	/** Poll interval while waiting for a local build slot (defaults to 5000ms; overridable in tests). */
+	localSlotPollMs?: number;
 	/** Optional clock override for deterministic tests. */
 	now?: () => number;
 }
+
+const LOCAL_BUILD_STEPS = new Set<string>([
+	"implement",
+	"simplify",
+	"review",
+	"bot_fix",
+	"revise",
+	"human_fix",
+]);
+
+const INFRA_FLAKE_CONCLUSIONS = new Set<string>(["TIMED_OUT", "STARTUP_FAILURE"]);
+const MAX_FLAKE_RERUNS_PER_SHA = 2;
 
 const READ_TOOL = createReadTool();
 const WRITE_TOOL = createWriteTool();
@@ -529,8 +547,12 @@ export function createPRDeliveryTask(params: {
 	notify: () => void;
 	getCiStats?: () => CiTimingStats;
 	onCiStatsUpdated?: () => void;
+	maxConcurrentLocalSteps?: number;
+	localSlotPollMs?: number;
 }) {
 	const { gateway, contextExt, coordExt, notify, getCiStats, onCiStatsUpdated } = params;
+	const maxConcurrentLocalSteps = Math.max(0, params.maxConcurrentLocalSteps ?? 0);
+	const localSlotPollMs = Math.max(20, params.localSlotPollMs ?? 5_000);
 
 	function toCheckSnapshots(items: readonly PrCheckItem[]): CheckItemSnapshot[] {
 		return items.map((c) => ({
@@ -614,11 +636,59 @@ export function createPRDeliveryTask(params: {
 			? [toolsExt, contextExt, coordExt]
 			: [toolsExt, contextExt, coordExt];
 
+		const needsLocalSlot = maxConcurrentLocalSteps > 0 && LOCAL_BUILD_STEPS.has(opts.step);
+
 		// Memoize child conversation ID so crash-replay reuses the exact conversation & requestId
 		let convId = await runtime.memo<number>(`conv.${seq}`, context);
 		if (convId === undefined) {
 			let createdId: number | undefined;
+			let slotBlocked = false;
 			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				if (needsLocalSlot) {
+					const holders = Object.values(ledger.flows).filter(
+						(f) =>
+							f.flowId !== input.flowId &&
+							f.activeConversationId !== undefined &&
+							LOCAL_BUILD_STEPS.has(f.phase) &&
+							!f.pendingAttention,
+					);
+					if (holders.length >= maxConcurrentLocalSteps) {
+						slotBlocked = true;
+						const holderTags = holders
+							.map((h) => (h.prNumber ? `#${h.prNumber}` : h.flowId))
+							.slice(0, 2)
+							.join(", ");
+						const waitCp = stripUndefined<PRDeliveryCheckpoint>({
+							...cp,
+							phase: "wait_local_slot",
+							seq,
+							queuedStep: opts,
+							waitStep: undefined,
+							waitConversationId: undefined,
+							waitSignalKey: undefined,
+						});
+						upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+							phase: "wait_local_slot",
+							statusLine: `queued for local build slot (busy: ${holderTags}) → ${opts.step}`,
+							reviewRound: waitCp.reviewRound,
+							botFixRound: waitCp.botFixRound,
+							prNumber: waitCp.prNumber,
+							prUrl: waitCp.prUrl,
+							activeConversationId: undefined,
+							controlKey,
+							gateKey: undefined,
+							pendingAttention: undefined,
+						});
+						return {
+							status: "sleeping",
+							until: runtime.now() + localSlotPollMs,
+							signals: [ControlSignal.key(controlKey)],
+							checkpoint: waitCp,
+						};
+					}
+				}
+
 				const created = await tx.createConversation({
 					ownership: { kind: "task", taskId },
 				});
@@ -631,8 +701,29 @@ export function createPRDeliveryTask(params: {
 					instructions: makeFlowTag(input.flowId, opts.step),
 				});
 				createdId = Number(created.id);
+				// Atomically reserve the local build slot in the same SQLite transaction to eliminate TOCTOU races
+				if (needsLocalSlot) {
+					upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+						phase: opts.step,
+						statusLine: opts.statusLine,
+						reviewRound: cp.reviewRound,
+						botFixRound: cp.botFixRound,
+						prNumber: cp.prNumber,
+						prUrl: cp.prUrl,
+						activeConversationId: createdId,
+						lastConversationId: createdId,
+						stepStartedAt: runtime.now(),
+						controlKey,
+						gateKey: undefined,
+						pendingAttention: undefined,
+					});
+				}
 				return undefined;
 			}, context);
+			if (slotBlocked) {
+				notify();
+				return;
+			}
 			convId = await runtime.memo(`conv.${seq}`, createdId!, context);
 		}
 
@@ -744,15 +835,22 @@ export function createPRDeliveryTask(params: {
 		if (cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)) {
 			const target = cmd.phase;
 			const resetReviewLoop = target === "implement" || target === "simplify";
+			const resetBotFixLoop =
+				target === "implement" ||
+				target === "simplify" ||
+				target === "open_draft" ||
+				target === "bot_review_loop";
 			const jumpedCp = stripUndefined<PRDeliveryCheckpoint>({
 				...cp,
 				phase: target,
 				seq: nextSeq,
 				...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
+				...(resetBotFixLoop ? { botFixRound: 0 } : {}),
 				...(target === "open_draft" ? { prDescription: undefined } : {}),
 				...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 				...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
 				...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),
+				queuedStep: undefined,
 				waitStep: undefined,
 				waitConversationId: undefined,
 				waitSignalKey: undefined,
@@ -762,6 +860,8 @@ export function createPRDeliveryTask(params: {
 				upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
 					phase: target,
 					statusLine: `jumped to ${target}`,
+					...(resetReviewLoop ? { reviewRound: 0 } : {}),
+					...(resetBotFixLoop ? { botFixRound: 0 } : {}),
 					prNumber: jumpedCp.prNumber,
 					prUrl: jumpedCp.prUrl,
 					activeConversationId: undefined,
@@ -881,6 +981,36 @@ export function createPRDeliveryTask(params: {
 					prompt: buildImplementPrompt(task.input, cp.revisionNote),
 					statusLine: "implementing task",
 				});
+			},
+
+			wait_local_slot: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const ctlKey = `ctl-${cp.seq}`;
+				const queued = cp.queuedStep;
+				const fallbackPhase: JumpablePhase = queued
+					? queued.step === "bot_fix" || queued.step === "revise" || queued.step === "describe_ready"
+						? (queued.returnPhase ?? "bot_review_loop")
+						: queued.step === "human_triage" || queued.step === "human_fix"
+							? "human_review_loop"
+							: queued.step === "describe_draft"
+								? "open_draft"
+								: queued.step
+					: "implement";
+
+				if (
+					await handleControlIfPresent(task.id, task.input, cp, ctlKey, fallbackPhase, runtime, context)
+				) {
+					return;
+				}
+				if (!queued) {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: fallbackPhase } }),
+						context,
+					);
+					return;
+				}
+				const cleanCp = stripUndefined<PRDeliveryCheckpoint>({ ...cp, queuedStep: undefined });
+				await startAgentStep(task.id, task.input, cleanCp, runtime, context, queued);
 			},
 
 			simplify: async (task, runtime, context) => {
@@ -1193,7 +1323,82 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				if (step === "bot_fix" || step === "revise") {
+				if (step === "bot_fix") {
+					const target = cp.waitReturnPhase ?? "bot_review_loop";
+					const outcome = parseBotFixVerdict(answerText);
+					const sha = cp.watermark.lastSha ?? "";
+
+					if (outcome === "RERAN_FLAKE") {
+						const prevCount = cp.watermark.flakeRerunSha === sha ? (cp.watermark.flakeRerunCount ?? 0) : 0;
+						const nextCount = prevCount + 1;
+						if (nextCount <= MAX_FLAKE_RERUNS_PER_SHA) {
+							const refundedRound = Math.max(0, cp.botFixRound - 1);
+							const nextWm = stripUndefined<BotWatermark>({
+								...cp.watermark,
+								seenFailedSha: undefined,
+								flakeRerunSha: sha || undefined,
+								flakeRerunCount: nextCount,
+							});
+							await runtime.commit(async (tx) => {
+								const ledger = await tx.doc(FlowLedgerDoc);
+								upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+									phase: target,
+									botFixRound: refundedRound,
+									statusLine: `re-ran flaky CI job (${nextCount}/${MAX_FLAKE_RERUNS_PER_SHA}) → CI`,
+								});
+								return {
+									status: "running",
+									checkpoint: {
+										...baseNext,
+										phase: target,
+										botFixRound: refundedRound,
+										watermark: nextWm,
+										lastSummary: answerText.slice(0, 2000),
+									},
+								};
+							}, context);
+							notify();
+							return;
+						}
+						// Exceeded per-SHA flake rerun cap -> escalate immediately instead of burning code-fix rounds
+					}
+
+					if (outcome === "UNRELATED_FLAKE" || outcome === "RERAN_FLAKE") {
+						await parkForAttention(
+							task.id,
+							task.input,
+							{ ...baseNext, lastSummary: answerText.slice(0, 2000) },
+							runtime,
+							context,
+							{
+								targetPhase: "awaiting_human_decision",
+								kind: "stuck_or_failed",
+								statusLine: `unrelated CI flake on #${cp.prNumber ?? "?"} — needs decision`,
+								summary: `bot_fix diagnosed an unrelated upstream CI flake on Draft PR #${cp.prNumber ?? "?"} (${sha.slice(0, 7) || "?"}): ${answerText.slice(0, 500)}`,
+								retryPhase: "bot_review_loop",
+								notificationText: [
+									`[pr-flow:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) hit an unrelated CI flake:`,
+									"",
+									answerText.slice(0, 1200),
+									"",
+									`Reply with \`decision: "retry"\` (after rerun/main fix), \`decision: "approve"\` (proceed to Ready gate anyway), or \`decision: "revise"\` (custom guidance).`,
+								].join("\n"),
+							},
+						);
+						return;
+					}
+
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 2000) },
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (step === "revise") {
 					const target = cp.waitReturnPhase ?? "bot_review_loop";
 					await runtime.commit(
 						() => ({
@@ -1362,6 +1567,53 @@ export function createPRDeliveryTask(params: {
 				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
 				const hasNewCiFailure =
 					checks.state === "failure" && wm.seenFailedSha !== snapshot.headRefOid;
+
+				// Cheap zero-LLM auto-rerun once per SHA when ALL failed checks are explicit GitHub infra/timeout failures
+				if (
+					hasNewCiFailure &&
+					botFeedback.length === 0 &&
+					checks.failedChecks.length > 0 &&
+					checks.failedChecks.every((c) => INFRA_FLAKE_CONCLUSIONS.has(c.conclusion.toUpperCase())) &&
+					gateway.rerunFailedJobs
+				) {
+					const prevInfraCount = wm.flakeRerunSha === snapshot.headRefOid ? (wm.flakeRerunCount ?? 0) : 0;
+					const runIds = Array.from(
+						new Set(checks.failedChecks.map((c) => extractWorkflowRunId(c.url)).filter((id): id is string => Boolean(id))),
+					);
+					if (prevInfraCount < 1 && runIds.length > 0) {
+						let triggered = 0;
+						for (const runId of runIds.slice(0, 2)) {
+							if (await gateway.rerunFailedJobs(task.input.repo, runId)) triggered++;
+						}
+						if (triggered > 0) {
+							const nextSeq = cp.seq + 1;
+							const nextCtl = `ctl-${nextSeq}`;
+							const nextWm = stripUndefined<BotWatermark>({
+								...wm,
+								flakeRerunSha: snapshot.headRefOid,
+								flakeRerunCount: prevInfraCount + 1,
+							});
+							await runtime.commit(async (tx) => {
+								const ledger = await tx.doc(FlowLedgerDoc);
+								upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+									phase: "bot_review_loop",
+									prNumber: snapshot.number,
+									prUrl: snapshot.url,
+									statusLine: `auto-restarted timed-out CI run (${triggered}) → CI`,
+									controlKey: nextCtl,
+								});
+								return {
+									status: "sleeping",
+									until: runtime.now() + task.input.pollActiveMs,
+									signals: [ControlSignal.key(nextCtl)],
+									checkpoint: { ...cp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: nextWm },
+								};
+							}, context);
+							notify();
+							return;
+						}
+					}
+				}
 
 				if (hasNewCiFailure || botFeedback.length > 0) {
 					const nextFixRound = cp.botFixRound + 1;
@@ -1616,23 +1868,33 @@ export function createPRDeliveryTask(params: {
 				if (decision.decision === "revise" && cp.prNumber !== undefined) {
 					const resetWm: BotWatermark = {
 						...cp.watermark,
+						seenFailedSha: undefined,
+						flakeRerunSha: undefined,
+						flakeRerunCount: undefined,
 						copilotRequestedForSha: undefined,
 						copilotCompleted: false,
 					};
-					await startAgentStep(task.id, task.input, { ...cp, watermark: resetWm }, runtime, context, {
-						step: "revise",
-						modelSpec: task.input.models.fix,
-						readOnly: false,
-						prompt: buildHumanFixPrompt({
-							input: task.input,
-							prNumber: cp.prNumber,
-							reason: "Author requested changes before marking PR ready for human review",
-							extraGuidance: decision.message ?? "Address the requested tweaks.",
-							isDraft: true,
-						}),
-						statusLine: `applying your tweaks on Draft PR #${cp.prNumber}`,
-						returnPhase: "bot_review_loop",
-					});
+					await startAgentStep(
+						task.id,
+						task.input,
+						{ ...cp, botFixRound: 0, watermark: resetWm },
+						runtime,
+						context,
+						{
+							step: "revise",
+							modelSpec: task.input.models.fix,
+							readOnly: false,
+							prompt: buildHumanFixPrompt({
+								input: task.input,
+								prNumber: cp.prNumber,
+								reason: "Author requested changes before marking PR ready for human review",
+								extraGuidance: decision.message ?? "Address the requested tweaks.",
+								isDraft: true,
+							}),
+							statusLine: `applying your tweaks on Draft PR #${cp.prNumber}`,
+							returnPhase: "bot_review_loop",
+						},
+					);
 					return;
 				}
 
@@ -1938,10 +2200,24 @@ export function createPRDeliveryTask(params: {
 				if (decision.decision === "revise") {
 					if (cp.prNumber !== undefined) {
 						const isDraft = retryPhase !== "human_review_loop";
+						const nextWm = isDraft
+							? stripUndefined<BotWatermark>({
+									...markedWm,
+									seenFailedSha: undefined,
+									flakeRerunSha: undefined,
+									flakeRerunCount: undefined,
+								})
+							: markedWm;
 						await startAgentStep(
 							task.id,
 							task.input,
-							{ ...cp, watermark: markedWm, pendingFeedback: undefined, pendingDraftReply: undefined },
+							{
+								...cp,
+								...(isDraft ? { botFixRound: 0 } : {}),
+								watermark: nextWm,
+								pendingFeedback: undefined,
+								pendingDraftReply: undefined,
+							},
 							runtime,
 							context,
 							{
@@ -2075,14 +2351,21 @@ export function createPRDeliveryTask(params: {
 					cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)
 						? cmd.phase
 						: (cp.resumePhase ?? "implement");
-				const resetReviewLoop = cmd.command === "jump" && (target === "implement" || target === "simplify");
-
+				const resetReviewLoop =
+					cmd.command === "jump" && (target === "implement" || target === "simplify");
+				const resetBotFixLoop =
+					cmd.command === "jump" &&
+					(target === "implement" ||
+						target === "simplify" ||
+						target === "open_draft" ||
+						target === "bot_review_loop");
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
 					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
 						phase: target,
 						statusLine: `resumed -> ${target}`,
 						...(resetReviewLoop ? { reviewRound: 0 } : {}),
+						...(resetBotFixLoop ? { botFixRound: 0 } : {}),
 						prNumber: cmd.prNumber ?? cp.prNumber,
 						prUrl: cmd.prUrl ?? cp.prUrl,
 						controlKey: undefined,
@@ -2093,10 +2376,12 @@ export function createPRDeliveryTask(params: {
 							...cp,
 							phase: target,
 							...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
+							...(resetBotFixLoop ? { botFixRound: 0 } : {}),
 							...(cmd.command === "jump" && target === "open_draft" ? { prDescription: undefined } : {}),
 							...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 							...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
 							...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),
+							queuedStep: undefined,
 						}),
 					};
 				}, context);
@@ -2408,6 +2693,8 @@ export class PrFlowEngine {
 			notify,
 			getCiStats: callbacks.getCiStats,
 			onCiStatsUpdated: callbacks.onCiStatsUpdated,
+			maxConcurrentLocalSteps: options.maxConcurrentLocalSteps,
+			localSlotPollMs: options.localSlotPollMs,
 		});
 		const workflowExt = defineExtension({
 			name: "pr-flow-workflow",
@@ -2476,6 +2763,8 @@ export class PrFlowEngine {
 		gateway?: GitHubGateway;
 		callbacks?: EngineCallbacks;
 		shellEnv?: NodeJS.ProcessEnv;
+		maxConcurrentLocalSteps?: number;
+		localSlotPollMs?: number;
 		startScheduling?: boolean;
 	}): Promise<PrFlowEngine> {
 		fs.mkdirSync(path.dirname(params.dbPath), { recursive: true });
@@ -2490,6 +2779,10 @@ export class PrFlowEngine {
 				gateway: params.gateway,
 				callbacks: params.callbacks,
 				...(params.shellEnv ? { shellEnv: params.shellEnv } : {}),
+				...(params.maxConcurrentLocalSteps !== undefined
+					? { maxConcurrentLocalSteps: params.maxConcurrentLocalSteps }
+					: {}),
+				...(params.localSlotPollMs !== undefined ? { localSlotPollMs: params.localSlotPollMs } : {}),
 				startScheduling: params.startScheduling,
 			});
 		} catch (err) {

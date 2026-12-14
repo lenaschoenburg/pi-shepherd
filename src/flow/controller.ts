@@ -103,6 +103,8 @@ function humanPhaseLabel(phase: string): string {
 	switch (phase) {
 		case "implement":
 			return "implementing";
+		case "wait_local_slot":
+			return "queued for build";
 		case "simplify":
 			return "simplifying";
 		case "review":
@@ -904,6 +906,7 @@ export class FlowController {
 			projectRoot: this.#projectRoot,
 			models,
 			...(shellEnv ? { shellEnv } : {}),
+			maxConcurrentLocalSteps: cfg.maxConcurrentLocalSteps,
 			startScheduling,
 			callbacks: {
 				onLedgerUpdated: (ledger) => {

@@ -37,6 +37,7 @@ export const DEFAULT_CONFIG: ProjectFlowConfig = {
 	maxReviewRounds: 4,
 	maxBotFixRounds: 4,
 	maxTurnsPerStep: 160,
+	maxConcurrentLocalSteps: 0,
 	pollActiveMs: 35_000,
 	pollQuietMs: 75_000,
 	models: { ...DEFAULT_MODELS },
@@ -52,6 +53,7 @@ interface RawPrFlowFile {
 	maxReviewRounds?: number;
 	maxBotFixRounds?: number;
 	maxTurnsPerStep?: number;
+	maxConcurrentLocalSteps?: number;
 	pollActiveMs?: number;
 	pollQuietMs?: number;
 	models?: Partial<FlowModelsConfig>;
@@ -164,6 +166,10 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		maxReviewRounds: positiveInt(flow?.maxReviewRounds, DEFAULT_CONFIG.maxReviewRounds),
 		maxBotFixRounds: positiveInt(flow?.maxBotFixRounds, DEFAULT_CONFIG.maxBotFixRounds),
 		maxTurnsPerStep: positiveInt(flow?.maxTurnsPerStep, DEFAULT_CONFIG.maxTurnsPerStep),
+		maxConcurrentLocalSteps: nonNegativeInt(
+			flow?.maxConcurrentLocalSteps,
+			DEFAULT_CONFIG.maxConcurrentLocalSteps,
+		),
 		pollActiveMs: positiveInt(flow?.pollActiveMs, DEFAULT_CONFIG.pollActiveMs),
 		pollQuietMs: positiveInt(flow?.pollQuietMs, DEFAULT_CONFIG.pollQuietMs),
 		models,
@@ -176,6 +182,10 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 
 function positiveInt(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
+}
+
+function nonNegativeInt(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
 /** Merge per-flow overrides from `pr_flow({ action: "start", ... })` onto project defaults. */

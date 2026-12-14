@@ -38,6 +38,7 @@ export type CopilotEffort = "ADAPTIVE" | "STANDARD" | false;
 export interface IgnoreCheckRule {
 	workflow?: string;
 	name?: string;
+	namePrefix?: string;
 	whenStacked?: boolean;
 }
 
@@ -81,6 +82,8 @@ export interface ProjectFlowConfig {
 	maxReviewRounds: number;
 	maxBotFixRounds: number;
 	maxTurnsPerStep: number;
+	/** Max heavy local build steps allowed across concurrent flows (0 = unlimited). */
+	maxConcurrentLocalSteps: number;
 	pollActiveMs: number;
 	pollQuietMs: number;
 	models: FlowModelsConfig;
@@ -270,6 +273,8 @@ export type BotWatermark = {
 	seenCommentIds: string[];
 	seenIssueCommentIds: string[];
 	seenFailedSha?: string;
+	flakeRerunSha?: string;
+	flakeRerunCount?: number;
 	copilotRequestedForSha?: string;
 	copilotReviewedForSha?: string;
 	copilotCompleted?: boolean;
@@ -289,9 +294,19 @@ export type HumanFeedbackItem = {
 	reviewId?: string;
 };
 
+export type QueuedAgentStep = {
+	step: NonNullable<PRDeliveryCheckpoint["waitStep"]>;
+	modelSpec: string;
+	readOnly: boolean;
+	prompt: string;
+	statusLine: string;
+	returnPhase?: "bot_review_loop" | "human_review_loop";
+};
+
 export type PRDeliveryCheckpoint = {
 	phase:
 		| "implement"
+		| "wait_local_slot"
 		| "wait_agent"
 		| "simplify"
 		| "review"
@@ -319,6 +334,8 @@ export type PRDeliveryCheckpoint = {
 	/** Git HEAD SHA when `prDescription` was last written/refreshed. */
 	describedSha?: string;
 	watermark: BotWatermark;
+	/** Queued heavy local step waiting for a build slot when `phase === "wait_local_slot"`. */
+	queuedStep?: QueuedAgentStep;
 	/** Active wait_agent fields */
 	waitStep?:
 		| "implement"
