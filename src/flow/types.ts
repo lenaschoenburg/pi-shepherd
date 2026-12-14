@@ -149,6 +149,19 @@ export type PendingAttention = {
 	notifiedAt?: number;
 };
 
+export type FlowStepCost = {
+	seq: number;
+	step: string;
+	model: string;
+	costUsd: number;
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+	durationMs: number;
+	completedAt: number;
+};
+
 export type FlowSummaryRecord = {
 	flowId: string;
 	taskId: number;
@@ -176,6 +189,7 @@ export type FlowSummaryRecord = {
 	updatedAt: number;
 	completedAt?: number;
 	totalCostUsd: number;
+	stepCosts?: FlowStepCost[];
 };
 
 export type FlowLedgerState = {
@@ -315,6 +329,8 @@ export type PRDeliveryCheckpoint = {
 		| "revise"
 		| "human_triage"
 		| "human_fix";
+	waitModel?: string;
+	waitStartedAt?: number;
 	waitConversationId?: ConversationId;
 	waitSignalKey?: string;
 	waitReturnPhase?: "bot_review_loop" | "human_review_loop";

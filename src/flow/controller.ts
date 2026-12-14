@@ -43,7 +43,7 @@ import {
 	type JumpablePhase,
 	type PRDeliveryInput,
 } from "./types.ts";
-import { PrFlowEngine, type LiveFlowActivity } from "./workflow.ts";
+import { PrFlowEngine, formatStepCostBreakdown, type LiveFlowActivity } from "./workflow.ts";
 
 const WIDGET_KEY = "shepherd-flows";
 const ARMED_ENTRY_TYPE = "pr-flow-armed";
@@ -249,6 +249,7 @@ function formatSingleFlowDetail(
 	live?: LiveFlowActivity,
 ): string {
 	const costVal = f.totalCostUsd + (live?.liveCostUsd ?? 0);
+	const breakdown = formatStepCostBreakdown(f.stepCosts);
 	const elapsed = f.stepStartedAt ? ` (${formatDuration(Date.now() - f.stepStartedAt)} in step)` : "";
 	const lines = [
 		`Flow: ${f.flowId} (task #${f.taskId})`,
@@ -258,7 +259,7 @@ function formatSingleFlowDetail(
 		`Worktree: ${f.worktree}`,
 		f.issueNumber ? `Issue: #${f.issueNumber}` : "",
 		f.prNumber ? `PR: #${f.prNumber} (${f.prUrl ?? ""})` : "",
-		`Rounds: simplify/review=${f.reviewRound}, bot-fix=${f.botFixRound} | Cost: $${costVal.toFixed(2)}`,
+		`Rounds: simplify/review=${f.reviewRound}, bot-fix=${f.botFixRound} | Cost: $${costVal.toFixed(2)}${breakdown ? ` (${breakdown})` : ""}`,
 	].filter(Boolean);
 
 	if (live) {

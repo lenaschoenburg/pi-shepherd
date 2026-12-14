@@ -69,6 +69,7 @@ import {
 	type BotWatermark,
 	type ControlSignalValue,
 	type FlowLedgerState,
+	type FlowStepCost,
 	type FlowSummaryRecord,
 	type GateDecisionValue,
 	type HumanFeedbackItem,
@@ -256,15 +257,63 @@ function extractAssistantText(entry: { readonly model?: readonly unknown[] } | u
 		.trim();
 }
 
-function sumUsageCost(usage: { models?: Record<string, { cost?: { total?: number } }> } | undefined): number {
-	if (!usage?.models) return 0;
-	let total = 0;
+interface UsageTotals {
+	costUsd: number;
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens: number;
+	cacheWriteTokens: number;
+}
+
+function summarizeUsage(
+	usage:
+		| {
+				models?: Record<
+					string,
+					{
+						input?: number;
+						output?: number;
+						cacheRead?: number;
+						cacheWrite?: number;
+						cost?: { total?: number };
+					}
+				>;
+		  }
+		| undefined,
+): UsageTotals {
+	const totals: UsageTotals = {
+		costUsd: 0,
+		inputTokens: 0,
+		outputTokens: 0,
+		cacheReadTokens: 0,
+		cacheWriteTokens: 0,
+	};
+	if (!usage?.models) return totals;
 	for (const u of Object.values(usage.models)) {
-		if (typeof u?.cost?.total === "number" && Number.isFinite(u.cost.total)) {
-			total += u.cost.total;
-		}
+		if (!u) continue;
+		if (typeof u.cost?.total === "number" && Number.isFinite(u.cost.total)) totals.costUsd += u.cost.total;
+		if (typeof u.input === "number" && Number.isFinite(u.input)) totals.inputTokens += u.input;
+		if (typeof u.output === "number" && Number.isFinite(u.output)) totals.outputTokens += u.output;
+		if (typeof u.cacheRead === "number" && Number.isFinite(u.cacheRead)) totals.cacheReadTokens += u.cacheRead;
+		if (typeof u.cacheWrite === "number" && Number.isFinite(u.cacheWrite)) totals.cacheWriteTokens += u.cacheWrite;
 	}
-	return total;
+	totals.costUsd = Number(totals.costUsd.toFixed(6));
+	return totals;
+}
+
+function sumUsageCost(usage: { models?: Record<string, { cost?: { total?: number } }> } | undefined): number {
+	return summarizeUsage(usage).costUsd;
+}
+
+export function formatStepCostBreakdown(stepCosts: readonly FlowStepCost[] | undefined): string {
+	if (!stepCosts || stepCosts.length === 0) return "";
+	const byStep = new Map<string, number>();
+	for (const s of stepCosts) {
+		byStep.set(s.step, (byStep.get(s.step) ?? 0) + s.costUsd);
+	}
+	return [...byStep.entries()]
+		.map(([step, usd]) => `${step} $${usd.toFixed(2)}`)
+		.join(" · ");
 }
 
 function stripUndefined<T>(value: T): T {
@@ -528,11 +577,14 @@ export function createPRDeliveryTask(params: {
 			context,
 		);
 
+		const startedAt = runtime.now();
 		const nextCp = stripUndefined<PRDeliveryCheckpoint>({
 			...cp,
 			phase: "wait_agent",
 			seq,
 			waitStep: opts.step,
+			waitModel: opts.modelSpec,
+			waitStartedAt: startedAt,
 			waitConversationId: convId as ConversationId,
 			waitSignalKey: signalKey,
 			...(opts.returnPhase ? { waitReturnPhase: opts.returnPhase } : {}),
@@ -850,11 +902,17 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				// Accumulate step cost from child conversation usage doc
-				let stepCost = 0;
+				// Accumulate step cost & token totals from child conversation usage doc
+				let usageTotals: UsageTotals = {
+					costUsd: 0,
+					inputTokens: 0,
+					outputTokens: 0,
+					cacheReadTokens: 0,
+					cacheWriteTokens: 0,
+				};
 				if (cp.waitConversationId !== undefined) {
 					const usage = await runtime.snapshot(UsageDoc, cp.waitConversationId, context);
-					stepCost = sumUsageCost(usage);
+					usageTotals = summarizeUsage(usage);
 				}
 
 				const settled = settledSig.value;
@@ -878,15 +936,33 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
+				const completedAt = runtime.now();
+				const stepCostRecord: FlowStepCost = {
+					seq: cp.seq,
+					step,
+					model: cp.waitModel ?? "unknown",
+					costUsd: Number(usageTotals.costUsd.toFixed(4)),
+					inputTokens: usageTotals.inputTokens,
+					outputTokens: usageTotals.outputTokens,
+					cacheReadTokens: usageTotals.cacheReadTokens,
+					cacheWriteTokens: usageTotals.cacheWriteTokens,
+					durationMs: cp.waitStartedAt ? Math.max(0, completedAt - cp.waitStartedAt) : 0,
+					completedAt,
+				};
+
 				let answerEntry: { readonly model?: readonly unknown[] } | undefined;
 				await runtime.commit(
 					async (tx) => {
 						const ledger = await tx.doc(FlowLedgerDoc);
 						const existing = ledger.flows[task.input.flowId];
 						if (existing) {
-							existing.totalCostUsd = Number((existing.totalCostUsd + stepCost).toFixed(4));
+							const recorded = existing.stepCosts ?? [];
+							if (!recorded.some((r) => r.seq === stepCostRecord.seq)) {
+								existing.totalCostUsd = Number((existing.totalCostUsd + stepCostRecord.costUsd).toFixed(4));
+								existing.stepCosts = [...recorded, stepCostRecord];
+							}
 							delete existing.activeConversationId;
-							existing.updatedAt = runtime.now();
+							existing.updatedAt = completedAt;
 						}
 						answerEntry = await tx.entry(AssistantEntry, settled.answer);
 						return undefined;
@@ -898,6 +974,8 @@ export function createPRDeliveryTask(params: {
 				const baseNext = stripUndefined<PRDeliveryCheckpoint>({
 					...cp,
 					waitStep: undefined,
+					waitModel: undefined,
+					waitStartedAt: undefined,
 					waitConversationId: undefined,
 					waitSignalKey: undefined,
 					revisionNote: undefined,
@@ -1912,11 +1990,12 @@ export function createPRDeliveryTask(params: {
 						gateKey: undefined,
 						pendingAttention: undefined,
 					});
+					const breakdown = formatStepCostBreakdown(flow.stepCosts);
 					ledger.pendingNotifications.push({
 						id: `done-${task.input.flowId}-${runtime.now()}`,
 						flowId: task.input.flowId,
 						kind: "done",
-						message: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is MERGED! Total LLM cost: $${flow.totalCostUsd.toFixed(2)}.`,
+						message: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is MERGED! Total LLM cost: $${flow.totalCostUsd.toFixed(2)}${breakdown ? ` (${breakdown})` : ""}.`,
 						createdAt: runtime.now(),
 					});
 					return {

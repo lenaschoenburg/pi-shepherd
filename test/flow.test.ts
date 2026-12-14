@@ -32,7 +32,7 @@ import {
 	sanitizePrDescription,
 } from "../src/flow/prompts.ts";
 import { parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
-import { PrFlowEngine, deriveLiveActivity } from "../src/flow/workflow.ts";
+import { PrFlowEngine, deriveLiveActivity, formatStepCostBreakdown } from "../src/flow/workflow.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 
 function makeModelsWithFaux() {
@@ -590,6 +590,11 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			});
 
 			assert.deepEqual(calls.issueStatusUpdates, [{ issue: 71710, status: "IS_kgAF" }]);
+			const finalFlow = (await eng3.snapshotLedger()).flows["flow-42"]!;
+			assert.ok(finalFlow.stepCosts && finalFlow.stepCosts.length >= 8, "should persist per-step cost records in SQLite");
+			const stepsRecorded = finalFlow.stepCosts.map((s) => s.step);
+			assert.ok(stepsRecorded.includes("implement") && stepsRecorded.includes("simplify") && stepsRecorded.includes("review") && stepsRecorded.includes("describe_draft") && stepsRecorded.includes("describe_ready"));
+			assert.ok(formatStepCostBreakdown(finalFlow.stepCosts).includes("implement $"));
 			await eng3.close();
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
