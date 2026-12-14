@@ -1238,4 +1238,75 @@ describe("prompt & config papercut guards", () => {
 		const humanFix = buildHumanFixPrompt({ input, prNumber: 42, reason: "review", isDraft: false });
 		assert.match(humanFix, /do NOT force-push\/rewrite reviewed commits/i);
 	});
+
+	it("escalates immediately when CI remains failing on the same SHA after bot_fix exits without pushing or rerunning", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-stale-fail-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		const failingSnap = baseSnapshot({
+			number: 99,
+			headRefOid: "sha-flake-1",
+			checks: [{ name: "Root Acceptance Tests ITs (1)", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-flake-1";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async getCommitLog() {
+				return "- sha-flake-1 feat: test";
+			},
+			async openDraftPr() {
+				return { number: 99, url: "https://github.com/org/repo/pull/99", nodeId: "PR_99", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				return failingSnap;
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		// bot_fix diagnoses a flake and exits without pushing a new SHA or triggering a rerun
+		faux.setResponses([
+			async () => fauxAssistantMessage("Diagnosed flake — no code changes warranted."),
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "stalefail",
+					startPhase: "bot_review_loop",
+					prNumber: 99,
+					maxBotFixRounds: 4,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			await waitForCondition(async () => {
+				const f = (await eng!.snapshotLedger()).flows["stalefail"];
+				return f?.phase === "awaiting_human_decision" && f.pendingAttention?.kind === "stuck_or_failed";
+			});
+			const f = (await eng.snapshotLedger()).flows["stalefail"]!;
+			assert.match(f.statusLine, /CI still failing/i);
+			assert.match(f.statusLine, /Root Acceptance Tests ITs/i);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

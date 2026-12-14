@@ -783,8 +783,9 @@ export class FlowController {
 					widgetLines.push(theme.fg("dim", `  └─ ${live.toolOutputTail}`));
 				}
 			} else {
+				const cleanStatus = f.statusLine.replace(/^(?:Draft )?PR #\d+:\s*/i, "");
 				widgetLines.push(
-					theme.fg("dim", "shepherd ") + theme.fg("accent", tag) + ` [${f.phase}] ${f.statusLine}` + warn,
+					theme.fg("dim", "shepherd ") + theme.fg("accent", tag) + theme.fg("dim", " · ") + cleanStatus + warn,
 				);
 			}
 		}

@@ -1353,6 +1353,10 @@ export function createPRDeliveryTask(params: {
 					rollupState: snapshot.rollupState,
 					checksTruncated: snapshot.checksTruncated,
 				});
+				// If a rerun put CI back into pending on the same SHA, clear seenFailedSha so a second failure is caught
+				if (checks.state === "pending" && wm.seenFailedSha === snapshot.headRefOid) {
+					wm = { ...wm, seenFailedSha: undefined };
+				}
 				const botFeedback = collectNewBotFeedback(snapshot, wm);
 
 				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
@@ -1493,17 +1497,55 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
+				// 3.5 Guard against silent deadlock: CI is still failing with 0 pending jobs after bot_fix already ran on this SHA
+				// (e.g. bot_fix diagnosed a flake without pushing a commit or triggering `gh run rerun --failed`).
+				if (checks.state === "failure" && checks.pendingCount === 0 && wm.seenFailedSha === snapshot.headRefOid) {
+					const failedNames = checks.failedChecks
+						.map((c) => (c.workflow ? `${c.workflow} / ${c.name}` : c.name))
+						.slice(0, 5)
+						.join(", ");
+					await parkForAttention(
+						task.id,
+						task.input,
+						{ ...cp, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: wm },
+						runtime,
+						context,
+						{
+							targetPhase: "awaiting_human_decision",
+							kind: "stuck_or_failed",
+							statusLine: `CI still failing (${failedNames || `${checks.failedChecks.length} check(s)`}) — needs decision`,
+							summary: `CI is still failing on Draft PR #${snapshot.number} (${snapshot.headRefOid.slice(0, 7)}) after bot_fix ran with no new commit or rerun in flight: ${failedNames || "unknown"}.`,
+							retryPhase: "bot_review_loop",
+							notificationText: [
+								`[pr-flow:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) is still red after bot_fix ran on ${snapshot.headRefOid.slice(0, 7)} (no new commit or rerun in flight).`,
+								`Failing checks: ${failedNames || "unknown"}`,
+								cp.lastSummary ? `Last bot_fix note: ${cp.lastSummary.slice(0, 400)}` : "",
+								`Reply with \`decision: "revise"\` (e.g. rerun failed jobs or apply fix), \`decision: "retry"\` (re-check after manual rerun), or \`decision: "approve"\` (proceed to Ready gate anyway).`,
+							]
+								.filter(Boolean)
+								.join("\n"),
+						},
+					);
+					return;
+				}
+
 				// 4. Otherwise sleep durably and poll again
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
-				const delayMs = checks.state === "pending" ? task.input.pollActiveMs : task.input.pollQuietMs;
+				const delayMs =
+					checks.state === "pending" || checks.pendingCount > 0 ? task.input.pollActiveMs : task.input.pollQuietMs;
 				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, task.input.ignoreChecks, runtime.now());
+				const nextMilestone = copilotSatisfied ? "Ready gate" : "Copilot review";
 				const statusMsg =
 					checks.state === "pending"
-						? `Draft PR #${snapshot.number}: waiting on CI (${checks.pendingCount} pending${ciEtaTag})`
-						: !copilotSatisfied
-							? `Draft PR #${snapshot.number}: CI green, waiting for Copilot review`
-							: `Draft PR #${snapshot.number}: ${unresolvedBotThreads.length} bot thread(s) open`;
+						? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → next: ${nextMilestone}`
+						: checks.state === "failure"
+							? `CI rerun in flight (${checks.pendingCount} pending${ciEtaTag}, ${checks.failedChecks.length} failed)`
+							: !copilotSatisfied
+								? `CI green — waiting on Copilot review → next: Ready gate`
+								: unresolvedBotThreads.length > 0
+									? `waiting on ${unresolvedBotThreads.length} unresolved bot thread(s) → next: Ready gate`
+									: `CI & bots green — preparing Ready gate`;
 
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
@@ -1699,6 +1741,9 @@ export function createPRDeliveryTask(params: {
 					...cp.watermark,
 					lastSha: snapshot.headRefOid,
 					wasInMergeQueue: snapshot.inMergeQueue,
+					...(checks.state === "pending" && cp.watermark.seenFailedSha === snapshot.headRefOid
+						? { seenFailedSha: undefined }
+						: {}),
 				};
 
 				const { human, selfOrBot } = collectNewHumanAndSelfFeedback(snapshot, wm);
@@ -1783,12 +1828,14 @@ export function createPRDeliveryTask(params: {
 					runtime.now(),
 				);
 				const statusMsg = snapshot.inMergeQueue
-					? `PR #${snapshot.number}: in merge queue${mqTag}`
+					? `in merge queue${mqTag} → next: merge`
 					: approved && checks.state === "success"
-						? `PR #${snapshot.number}: approved & green`
+						? `approved & CI green — ready to merge`
 						: checks.state === "pending"
-							? `PR #${snapshot.number}: in review (${checks.pendingCount} checks pending${ciEtaTag})`
-							: `PR #${snapshot.number}: awaiting human review`;
+							? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) & human review`
+							: checks.state === "failure"
+								? `CI failing (${checks.failedChecks.length} check(s)${checks.pendingCount > 0 ? `, ${checks.pendingCount} pending${ciEtaTag}` : ""})`
+								: `CI green — waiting on human review`;
 
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
@@ -1977,6 +2024,7 @@ export function createPRDeliveryTask(params: {
 							checkpoint: {
 								...cp,
 								phase: retryPhase,
+								watermark: { ...cp.watermark, seenFailedSha: undefined },
 								revisionNote: decision.message,
 								pendingError: undefined,
 							},

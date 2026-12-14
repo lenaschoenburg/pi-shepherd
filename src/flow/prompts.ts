@@ -163,6 +163,9 @@ export function buildBotFixPrompt(params: {
 		"",
 		"## Instructions",
 		"- Inspect CI logs (`gh run view --job <id> --log-failed` if needed) and evaluate each bot finding critically (apply `ponytail`: fix real bugs/valid points; politely explain & decline false positives or over-engineering).",
+		"- If a failing check is clearly an unrelated infrastructure or test flake with no code change needed, re-run the failed workflow jobs (`gh run rerun <run-id> --failed --repo " +
+			params.input.repo +
+			"`) so CI actually turns green instead of leaving the PR red.",
 		"- Verify your fixes locally with relevant tests/checks.",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
@@ -256,6 +259,13 @@ export function buildHumanFixPrompt(params: {
 		"",
 		"## Instructions",
 		commitRule,
+		...(params.failedChecks?.length
+			? [
+					"- If a failing CI check is clearly an unrelated infrastructure/test flake with no code change needed, re-run the failed jobs (`gh run rerun <run-id> --failed --repo " +
+						params.input.repo +
+						"`) so CI can turn green.",
+				]
+			: []),
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
 		...(!params.isDraft || params.feedback?.length
