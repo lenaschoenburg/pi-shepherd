@@ -1,0 +1,225 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type {
+	CopilotEffort,
+	FlowHooksConfig,
+	FlowModelsConfig,
+	FlowStartOverrides,
+	IgnoreCheckRule,
+	PrMetadataConfig,
+	ProjectFlowConfig,
+} from "./types.ts";
+
+export const DEFAULT_MODELS: FlowModelsConfig = {
+	implement: "github-copilot/gpt-6.3-astra:high",
+	simplify: "github-copilot/gpt-6.3-astra:high",
+	review: "github-copilot/claude-opus-5.5:high",
+	fix: "github-copilot/gpt-6.3-astra:high",
+	triage: "github-copilot/claude-opus-5.5:high",
+};
+
+export const DEFAULT_PR_CONFIG: PrMetadataConfig = {
+	labels: [],
+	projects: [],
+	removeProjects: [],
+	reviewers: [],
+	trimAutoReviewers: false,
+	copilotReview: "ADAPTIVE",
+	issueStatus: {},
+};
+
+export const DEFAULT_CONFIG: ProjectFlowConfig = {
+	repo: "",
+	defaultBranch: "main",
+	maxReviewRounds: 2,
+	maxBotFixRounds: 4,
+	maxTurnsPerStep: 80,
+	pollActiveMs: 35_000,
+	pollQuietMs: 75_000,
+	models: { ...DEFAULT_MODELS },
+	pr: { ...DEFAULT_PR_CONFIG, issueStatus: {} },
+	ignoreChecks: [],
+	hooks: {},
+};
+
+interface RawPrFlowFile {
+	repo?: string;
+	defaultBranch?: string;
+	maxReviewRounds?: number;
+	maxBotFixRounds?: number;
+	maxTurnsPerStep?: number;
+	pollActiveMs?: number;
+	pollQuietMs?: number;
+	models?: Partial<FlowModelsConfig>;
+	pr?: Partial<PrMetadataConfig>;
+	ignoreChecks?: IgnoreCheckRule[];
+	hooks?: Partial<FlowHooksConfig>;
+}
+
+interface RawShepherdFile {
+	repo?: string;
+	ignoreChecks?: IgnoreCheckRule[];
+	flow?: RawPrFlowFile;
+}
+
+function readJsonFile<T>(filePath: string): T | undefined {
+	try {
+		if (!fs.existsSync(filePath)) return undefined;
+		return JSON.parse(fs.readFileSync(filePath, "utf8")) as T;
+	} catch {
+		return undefined;
+	}
+}
+
+function asStringArray(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	return value.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim());
+}
+
+function parseCopilotEffort(value: unknown, fallback: CopilotEffort): CopilotEffort {
+	if (value === false || value === "off" || value === "none") return false;
+	if (value === "ADAPTIVE" || value === "STANDARD") return value;
+	return fallback;
+}
+
+/**
+ * Walk upward from `cwd` to locate the project root containing `.pr-flow.json`,
+ * `.shepherd.json`, or `.git`.
+ */
+export function resolveProjectRoot(cwd: string): string {
+	let current = path.resolve(cwd);
+	while (true) {
+		if (
+			fs.existsSync(path.join(current, ".pr-flow.json")) ||
+			fs.existsSync(path.join(current, ".shepherd.json"))
+		) {
+			return current;
+		}
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return path.resolve(cwd);
+}
+
+/**
+ * Load declarative flow config from `.pr-flow.json` or `.shepherd.json` (`"flow"` section),
+ * inheriting top-level `repo` and `ignoreChecks` from `.shepherd.json` so nothing is duplicated.
+ */
+export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
+	const shepherd = readJsonFile<RawShepherdFile>(path.join(projectRoot, ".shepherd.json"));
+	const standalone = readJsonFile<RawPrFlowFile>(path.join(projectRoot, ".pr-flow.json"));
+	const flow: RawPrFlowFile | undefined = standalone ?? shepherd?.flow;
+
+	const rawPr = flow?.pr;
+	const pr: PrMetadataConfig = {
+		labels: rawPr?.labels ? asStringArray(rawPr.labels) : [],
+		projects: rawPr?.projects ? asStringArray(rawPr.projects) : [],
+		removeProjects: rawPr?.removeProjects ? asStringArray(rawPr.removeProjects) : [],
+		reviewers: rawPr?.reviewers ? asStringArray(rawPr.reviewers) : [],
+		trimAutoReviewers: Boolean(rawPr?.trimAutoReviewers),
+		copilotReview: parseCopilotEffort(rawPr?.copilotReview, DEFAULT_PR_CONFIG.copilotReview),
+		issueStatus: {
+			...(rawPr?.issueStatus?.inProgress ? { inProgress: rawPr.issueStatus.inProgress } : {}),
+			...(rawPr?.issueStatus?.inReview ? { inReview: rawPr.issueStatus.inReview } : {}),
+			...(rawPr?.issueStatus?.done ? { done: rawPr.issueStatus.done } : {}),
+		},
+	};
+
+	const models: FlowModelsConfig = {
+		implement: flow?.models?.implement?.trim() || DEFAULT_MODELS.implement,
+		simplify: flow?.models?.simplify?.trim() || DEFAULT_MODELS.simplify,
+		review: flow?.models?.review?.trim() || DEFAULT_MODELS.review,
+		fix: flow?.models?.fix?.trim() || DEFAULT_MODELS.fix,
+		triage: flow?.models?.triage?.trim() || DEFAULT_MODELS.triage,
+	};
+
+	const ignoreChecks = Array.isArray(flow?.ignoreChecks)
+		? flow.ignoreChecks
+		: Array.isArray(shepherd?.ignoreChecks)
+			? shepherd.ignoreChecks
+			: [];
+
+	const hooks: FlowHooksConfig = {
+		...(flow?.hooks?.afterOpenDraft ? { afterOpenDraft: flow.hooks.afterOpenDraft } : {}),
+		...(flow?.hooks?.beforeReady ? { beforeReady: flow.hooks.beforeReady } : {}),
+	};
+
+	return {
+		repo: flow?.repo?.trim() || shepherd?.repo?.trim() || "",
+		defaultBranch: flow?.defaultBranch?.trim() || DEFAULT_CONFIG.defaultBranch,
+		maxReviewRounds: positiveInt(flow?.maxReviewRounds, DEFAULT_CONFIG.maxReviewRounds),
+		maxBotFixRounds: positiveInt(flow?.maxBotFixRounds, DEFAULT_CONFIG.maxBotFixRounds),
+		maxTurnsPerStep: positiveInt(flow?.maxTurnsPerStep, DEFAULT_CONFIG.maxTurnsPerStep),
+		pollActiveMs: positiveInt(flow?.pollActiveMs, DEFAULT_CONFIG.pollActiveMs),
+		pollQuietMs: positiveInt(flow?.pollQuietMs, DEFAULT_CONFIG.pollQuietMs),
+		models,
+		pr,
+		ignoreChecks,
+		hooks,
+	};
+}
+
+function positiveInt(value: unknown, fallback: number): number {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
+}
+
+/** Merge per-flow overrides from `pr_flow({ action: "start", ... })` onto project defaults. */
+export function applyFlowOverrides(
+	base: ProjectFlowConfig,
+	overrides?: FlowStartOverrides,
+): {
+	models: FlowModelsConfig;
+	pr: PrMetadataConfig;
+	maxReviewRounds: number;
+	simplify: boolean;
+} {
+	const models: FlowModelsConfig = {
+		implement: overrides?.models?.implement?.trim() || base.models.implement,
+		simplify: overrides?.models?.simplify?.trim() || base.models.simplify,
+		review: overrides?.models?.review?.trim() || base.models.review,
+		fix: overrides?.models?.fix?.trim() || base.models.fix,
+		triage: overrides?.models?.triage?.trim() || base.models.triage,
+	};
+
+	const pr: PrMetadataConfig = {
+		...base.pr,
+		labels: overrides?.labels ? [...overrides.labels] : [...base.pr.labels],
+		reviewers: overrides?.reviewers ? [...overrides.reviewers] : [...base.pr.reviewers],
+		copilotReview:
+			overrides?.copilotReview !== undefined ? overrides.copilotReview : base.pr.copilotReview,
+		issueStatus: { ...base.pr.issueStatus },
+	};
+
+	return {
+		models,
+		pr,
+		maxReviewRounds: positiveInt(overrides?.maxReviewRounds, base.maxReviewRounds),
+		simplify: overrides?.simplify !== false,
+	};
+}
+
+export function getPrFlowStateDir(): string {
+	return path.join(os.homedir(), ".pi", "agent", "pr-flow");
+}
+
+export function resolveStoragePaths(projectRoot: string): {
+	dir: string;
+	dbPath: string;
+	lockPath: string;
+	slug: string;
+} {
+	const canonical = path.resolve(projectRoot);
+	const baseName = path.basename(canonical).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
+	const hash = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 12);
+	const slug = `${baseName}-${hash}`;
+	const dir = getPrFlowStateDir();
+	return {
+		dir,
+		slug,
+		dbPath: path.join(dir, `${slug}.sqlite`),
+		lockPath: path.join(dir, `${slug}.lock`),
+	};
+}

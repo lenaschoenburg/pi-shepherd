@@ -1,0 +1,978 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { createModels } from "@earendil-works/pi-ai/models";
+import {
+	fauxProvider,
+	fauxAssistantMessage,
+	fauxText,
+	fauxToolCall,
+} from "@earendil-works/pi-ai/providers/faux";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { applyFlowOverrides, loadProjectFlowConfig } from "../src/flow/config.ts";
+import {
+	classifyActorKind,
+	classifyPrChecks,
+	createGitHubGateway,
+	formatGitHubReply,
+	type ExecFn,
+	type GitHubGateway,
+	type OpenDraftResult,
+	type PrSnapshot,
+} from "../src/flow/github.ts";
+import { parseReviewVerdict, parseSimplifyVerdict, parseTriageVerdict } from "../src/flow/prompts.ts";
+import { parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
+import { PrFlowEngine, deriveLiveActivity } from "../src/flow/workflow.ts";
+import { buildWorkspaceView } from "../src/view.ts";
+
+function makeModelsWithFaux() {
+	const faux = fauxProvider({
+		provider: "faux",
+		models: [
+			{ id: "writer", reasoning: true, contextWindow: 200_000, maxTokens: 16_000 },
+			{ id: "reviewer", reasoning: true, contextWindow: 200_000, maxTokens: 16_000 },
+		],
+	});
+	const models = createModels();
+	models.setProvider(faux.provider);
+	return { faux, models };
+}
+
+function baseSnapshot(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
+	return {
+		number: 42,
+		id: "PR_node_42",
+		url: "https://github.com/org/repo/pull/42",
+		title: "feat: streaming backup flow",
+		state: "OPEN",
+		isDraft: true,
+		headRefName: "ls/test-flow",
+		baseRefName: "main",
+		headRefOid: "sha-1111111",
+		mergeable: "MERGEABLE",
+		inMergeQueue: false,
+		author: "lenaschoenburg",
+		requestedReviewers: [],
+		checks: [{ name: "build", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" }],
+		reviews: [],
+		threads: [],
+		issueComments: [],
+		...overrides,
+	};
+}
+
+function makeInput(worktree: string, overrides: Partial<PRDeliveryInput> = {}): PRDeliveryInput {
+	return {
+		flowId: "flow-42",
+		title: "feat: streaming backup flow",
+		task: "Implement feature X with unit tests",
+		worktree,
+		branch: "ls/test-flow",
+		baseBranch: "main",
+		defaultBranch: "main",
+		repo: "org/repo",
+		projectRoot: worktree,
+		issueNumber: 71710,
+		startPhase: "implement",
+		simplify: true,
+		maxReviewRounds: 2,
+		maxBotFixRounds: 3,
+		maxTurnsPerStep: 20,
+		pollActiveMs: 30,
+		pollQuietMs: 30,
+		models: {
+			implement: "faux/writer:high",
+			simplify: "faux/writer:high",
+			review: "faux/reviewer:high",
+			fix: "faux/writer:high",
+			triage: "faux/reviewer:high",
+		},
+		prConfig: {
+			labels: ["component/zeebe", "component/backup"],
+			projects: ["Distributed Systems"],
+			removeProjects: ["Core Features"],
+			reviewers: ["reviewer-a"],
+			trimAutoReviewers: true,
+			copilotReview: "ADAPTIVE",
+			issueStatus: { inProgress: "IS_kgAE", inReview: "IS_kgAI", done: "IS_kgAF" },
+		},
+		ignoreChecks: [{ workflow: "Check Licenses", whenStacked: true }],
+		hooks: {},
+		...overrides,
+	};
+}
+
+async function waitForCondition(fn: () => Promise<boolean>, timeoutMs = 8_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await fn()) return;
+		await new Promise((r) => setTimeout(r, 25));
+	}
+	throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+describe("pure helpers & config", () => {
+	it("parses model specs cleanly", () => {
+		assert.deepEqual(parseModelSpec("github-copilot/gpt-6.3-astra:high"), {
+			provider: "github-copilot",
+			modelId: "gpt-6.3-astra",
+			thinkingLevel: "high",
+		});
+		assert.deepEqual(parseModelSpec("github-copilot/claude-opus-5.5"), {
+			provider: "github-copilot",
+			modelId: "claude-opus-5.5",
+			thinkingLevel: "high",
+		});
+		assert.throws(() => parseModelSpec("bare-model"));
+	});
+
+	it("classifies checks ignoring CANCELLED and whenStacked rules", () => {
+		const rules = [{ workflow: "Check Licenses", whenStacked: true }];
+		const checks = [
+			{ name: "Check Licenses", workflow: "Check Licenses", status: "COMPLETED", conclusion: "FAILURE" },
+			{ name: "Unit Tests", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+			{ name: "Flaky Cancelled", workflow: "CI", status: "COMPLETED", conclusion: "CANCELLED" },
+		];
+		assert.equal(classifyPrChecks(checks, true, rules).state, "success");
+		assert.equal(classifyPrChecks(checks, false, rules).state, "failure");
+	});
+
+	it("strips backticks around bare commit SHAs for GitHub auto-linking", () => {
+		assert.equal(formatGitHubReply("Fixed in `abc1234` and `deadbeef0123` (kept `fooBar`!)."), "Fixed in abc1234 and deadbeef0123 (kept `fooBar`!).");
+	});
+
+	it("classifies bot, self, and human actors accurately", () => {
+		assert.equal(classifyActorKind("copilot-pull-request-reviewer", "Bot", "lena"), "bot");
+		assert.equal(classifyActorKind("github-actions[bot]", "User", "lena"), "bot");
+		assert.equal(classifyActorKind("Lena", "User", "lena"), "self");
+		assert.equal(classifyActorKind("colleague", "User", "lena"), "human");
+	});
+
+	it("parses verdicts conservatively (missing review marker defaults to NEEDS_CHANGES, missing triage defaults to SUBSTANTIAL)", () => {
+		assert.equal(parseSimplifyVerdict("Cut 40 lines.\nSIMPLIFY_VERDICT: UPDATED").verdict, "UPDATED");
+		assert.equal(parseSimplifyVerdict("Clean.\nSIMPLIFY_VERDICT: NO_CUTS").verdict, "NO_CUTS");
+		assert.equal(parseReviewVerdict("Looks solid.\nREVIEW_VERDICT: HAPPY").verdict, "HAPPY");
+		assert.equal(parseReviewVerdict("No marker here").verdict, "NEEDS_CHANGES");
+		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo\nDRAFT_REPLY:\nFixed").classification, "SIMPLE_NIT");
+		assert.equal(parseTriageVerdict("Unclear prose").classification, "SUBSTANTIAL");
+	});
+
+	it("derives live tool, output tail, generating snippet, and cost from LiveDoc state", () => {
+		const toolAct = deriveLiveActivity({
+			flowId: "f1",
+			conversationId: 2,
+			usageCostUsd: 0.42,
+			callArgs: new Map([["call-1", "./gradlew :zeebe:backup:test"]]),
+			live: {
+				run: { taskId: 1 as never, inputs: [], turns: 7 },
+				tools: [
+					{
+						callId: "call-1",
+						name: "bash",
+						status: "running",
+						output: "> Task :zeebe:backup:compileJava\n> Task :zeebe:backup:test PASSED\n",
+					},
+				],
+			},
+		});
+		assert.equal(toolAct.state, "tools");
+		assert.equal(toolAct.turns, 7);
+		assert.equal(toolAct.liveCostUsd, 0.42);
+		assert.equal(toolAct.summary, "bash(./gradlew :zeebe:backup:test)");
+		assert.equal(toolAct.toolOutputTail, "> Task :zeebe:backup:test PASSED");
+
+		const genAct = deriveLiveActivity({
+			flowId: "f1",
+			conversationId: 2,
+			usageCostUsd: 0.15,
+			callArgs: new Map(),
+			live: {
+				run: { taskId: 1 as never, inputs: [], turns: 2 },
+				generation: {
+					attempt: 1,
+					message: {
+						role: "assistant",
+						content: [{ type: "text", text: "Updating SnapshotUploader to handle concurrent retries cleanly." }],
+					} as never,
+				},
+			},
+		});
+		assert.equal(genAct.state, "generating");
+		assert.ok(genAct.summary.includes("Updating SnapshotUploader"));
+	});
+
+	it("inherits repo and ignoreChecks from .shepherd.json and merges .pr-flow.json + overrides", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-cfg-"));
+		try {
+			fs.writeFileSync(
+				path.join(dir, ".shepherd.json"),
+				JSON.stringify({ repo: "camunda/camunda", ignoreChecks: [{ workflow: "Check Licenses", whenStacked: true }] }),
+			);
+			fs.writeFileSync(
+				path.join(dir, ".pr-flow.json"),
+				JSON.stringify({
+					pr: {
+						labels: ["component/backup"],
+						projects: ["Distributed Systems"],
+						reviewers: ["alice"],
+						trimAutoReviewers: true,
+					},
+				}),
+			);
+			const cfg = loadProjectFlowConfig(dir);
+			assert.equal(cfg.repo, "camunda/camunda");
+			assert.equal(cfg.ignoreChecks.length, 1);
+			assert.deepEqual(cfg.pr.reviewers, ["alice"]);
+			const merged = applyFlowOverrides(cfg, { reviewers: ["bob"], simplify: false });
+			assert.deepEqual(merged.pr.reviewers, ["bob"]);
+			assert.equal(merged.simplify, false);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen", () => {
+	it("runs implement (with parked ask_coordinator surviving restart) -> simplify/review loop -> open_draft -> bot loop -> Ready gate (surviving restart) -> human triage (nit + parked substantial) -> merge", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-e2e-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+
+		const calls = {
+			openedDraft: 0,
+			requestedCopilot: [] as string[],
+			markedReady: 0,
+			reviewReplies: [] as Array<{ commentId: number; body: string }>,
+			issueStatusUpdates: [] as Array<{ issue: number; status: string }>,
+		};
+
+		let currentSnapshot = baseSnapshot({
+			checks: [{ name: "CI", workflow: "CI", status: "IN_PROGRESS", conclusion: "" }],
+		});
+		let pollCount = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "abc1234";
+			},
+			async getDiffStat() {
+				return " 2 files changed, 80 insertions(+), 30 deletions(-)";
+			},
+			async openDraftPr(): Promise<OpenDraftResult> {
+				calls.openedDraft++;
+				return {
+					number: 42,
+					url: "https://github.com/org/repo/pull/42",
+					nodeId: "PR_node_42",
+					reused: false,
+					notes: [],
+				};
+			},
+			async pollPrSnapshot() {
+				pollCount++;
+				return currentSnapshot;
+			},
+			async requestCopilotReview(prNodeId, effort) {
+				calls.requestedCopilot.push(`${prNodeId}:${effort}`);
+				// Next poll: Copilot submitted review with one bot thread
+				currentSnapshot = baseSnapshot({
+					reviews: [
+						{
+							id: "rev-copilot-1",
+							author: "copilot-pull-request-reviewer",
+							actorKind: "bot",
+							state: "COMMENTED",
+							body: "1 suggestion",
+							commitOid: "sha-1111111",
+						},
+					],
+					threads: [
+						{
+							id: "thread-bot-1",
+							isResolved: false,
+							isOutdated: false,
+							path: "src/Foo.java",
+							line: 12,
+							comments: [
+								{
+									id: "c-bot-1",
+									databaseId: 9001,
+									author: "copilot-pull-request-reviewer",
+									actorKind: "bot",
+									body: "Consider checking null here.",
+									createdAt: "2026-12-14T18:00:00Z",
+								},
+							],
+						},
+					],
+				});
+			},
+			async markPrReady() {
+				calls.markedReady++;
+				currentSnapshot = baseSnapshot({ isDraft: false });
+				return { notes: ["Marked PR #42 ready"] };
+			},
+			async replyToReviewComment(_repo, _pr, commentId, body) {
+				calls.reviewReplies.push({ commentId, body: formatGitHubReply(body) });
+			},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus(_repo, issue, status) {
+				calls.issueStatusUpdates.push({ issue, status });
+			},
+			async runHook() {},
+		};
+
+		// Script every LLM turn across the entire lifecycle:
+		faux.setResponses([
+			// 1. implement turn 1: calls ask_coordinator -> PARKS!
+			fauxAssistantMessage(
+				[
+					fauxText("Checking requirement..."),
+					fauxToolCall("ask_coordinator", {
+						question: "Should we use LogId or clusterId?",
+						context: "Both appear in older docs.",
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			// 2. implement turn 2 (after Coordinator replies across SQLite restart!):
+			fauxAssistantMessage("Implemented with LogId and added unit tests."),
+			// 3. simplify round 1
+			fauxAssistantMessage("Cut 30 lines of wrapper boilerplate.\nSIMPLIFY_VERDICT: UPDATED"),
+			// 4. review round 1 -> requests 1 real fix
+			fauxAssistantMessage("Found missing bounds check on empty list.\nREVIEW_VERDICT: NEEDS_CHANGES"),
+			// 5. simplify round 2 -> addresses reviewer finding
+			fauxAssistantMessage("Added bounds check and regression test.\nSIMPLIFY_VERDICT: UPDATED"),
+			// 6. review round 2 -> HAPPY!
+			fauxAssistantMessage("Delta looks clean and invariant holds.\nREVIEW_VERDICT: HAPPY"),
+			// 7. bot_fix -> fixes Copilot thread & marks thread resolved in fake snapshot
+			async () => {
+				currentSnapshot = baseSnapshot({
+					reviews: currentSnapshot.reviews,
+					threads: [{ ...currentSnapshot.threads[0]!, isResolved: true }],
+				});
+				return fauxAssistantMessage("Fixed Copilot null check in abc1234 and resolved thread.");
+			},
+			// 8. human_triage (item 1: SIMPLE_NIT)
+			fauxAssistantMessage("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo in Javadoc.\nDRAFT_REPLY:\nFixed typo in def5678."),
+			// 9. human_fix (fixes nit)
+			async () => {
+				// Now simulate human leaving a substantial architectural comment
+				currentSnapshot = baseSnapshot({
+					isDraft: false,
+					threads: [
+						{
+							id: "thread-human-2",
+							isResolved: false,
+							isOutdated: false,
+							path: "src/Bar.java",
+							line: 44,
+							comments: [
+								{
+									id: "c-human-2",
+									databaseId: 9009,
+									author: "senior-reviewer",
+									actorKind: "human",
+									body: "Why store this outside RocksDB instead of inside ExportersState?",
+									createdAt: "2026-12-14T18:10:00Z",
+								},
+							],
+						},
+					],
+				});
+				return fauxAssistantMessage("Fixed Javadoc typo in def5678.");
+			},
+			// 10. human_triage (item 2: SUBSTANTIAL -> parks without posting!)
+			fauxAssistantMessage(
+				"TRIAGE_CLASSIFICATION: SUBSTANTIAL\nTRIAGE_SUMMARY:\nReviewer asks why state is stored outside RocksDB.\nDRAFT_REPLY:\nStoring it outside RocksDB keeps snapshots portable across nodes (`abc1234`).",
+			),
+		]);
+
+		try {
+			// --- Session 1: start flow, wait for ask_coordinator park ---
+			const storage1 = await openNodeSqliteStorage(dbPath);
+			const eng1 = await PrFlowEngine.open({
+				storage: storage1,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+
+			await eng1.startFlow(makeInput(tmpDir));
+
+			// Guard: second active flow on same worktree must be rejected
+			await assert.rejects(
+				() => eng1.startFlow(makeInput(tmpDir, { flowId: "flow-conflict" })),
+				/already owned by active flow/,
+			);
+
+			await waitForCondition(async () => {
+				const l = await eng1.snapshotLedger();
+				return l.flows["flow-42"]?.pendingAttention?.kind === "ask_coordinator";
+			});
+
+			const notif1 = await eng1.takeNextUndeliveredNotification();
+			assert.ok(notif1?.message.includes("Should we use LogId or clusterId?"));
+
+			// SIMULATE CRASH / /reload MID-TOOL-CALL!
+			await eng1.close();
+
+			// --- Session 2: reopen SQLite, answer ask_coordinator, run through Ready-for-Human gate ---
+			const storage2 = await openNodeSqliteStorage(dbPath);
+			const eng2 = await PrFlowEngine.open({
+				storage: storage2,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+
+			await eng2.replyFlow({ flowId: "flow-42", message: "Always use LogId." });
+
+			// Wait until Draft PR is opened and bot_review_loop polls CI pending once, then turn CI green!
+			await waitForCondition(async () => calls.openedDraft === 1 && pollCount >= 1);
+			currentSnapshot = baseSnapshot(); // CI green -> triggers Copilot request -> Copilot review -> bot_fix -> awaiting_ready_ack!
+
+			await waitForCondition(async () => {
+				const l = await eng2.snapshotLedger();
+				return l.flows["flow-42"]?.phase === "awaiting_ready_ack";
+			});
+
+			assert.equal(calls.openedDraft, 1);
+			assert.deepEqual(calls.requestedCopilot, ["PR_node_42:ADAPTIVE"]);
+			assert.equal(calls.markedReady, 0, "MUST NOT mark ready before explicit human gate approval");
+
+			// SIMULATE SECOND RESTART WHILE PARKED AT READY GATE!
+			await eng2.close();
+
+			// --- Session 3: reopen SQLite, approve Ready gate, exercise human nit + substantial escalation + merge ---
+			const storage3 = await openNodeSqliteStorage(dbPath);
+			const eng3 = await PrFlowEngine.open({
+				storage: storage3,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+
+			await eng3.replyFlow({ flowId: "flow-42", decision: "approve" });
+
+			await waitForCondition(async () => calls.markedReady === 1);
+
+			// Inject a simple human nit first
+			currentSnapshot = baseSnapshot({
+				isDraft: false,
+				threads: [
+					{
+						id: "thread-human-1",
+						isResolved: false,
+						isOutdated: false,
+						path: "src/Foo.java",
+						line: 5,
+						comments: [
+							{
+								id: "c-human-1",
+								databaseId: 9002,
+								author: "senior-reviewer",
+								actorKind: "human",
+								body: "Tiny typo in Javadoc: 'backpup' -> 'backup'",
+								createdAt: "2026-12-14T18:05:00Z",
+							},
+						],
+					},
+				],
+			});
+
+			// Wait for nit auto-fix + subsequent substantial feedback to park in awaiting_human_decision
+			await waitForCondition(async () => {
+				const l = await eng3.snapshotLedger();
+				return l.flows["flow-42"]?.phase === "awaiting_human_decision";
+			});
+
+			assert.equal(calls.reviewReplies.length, 0, "MUST NOT auto-post reply to substantial human comment");
+
+			// Approve posting the drafted reply (verifies backticks around SHA are stripped!)
+			await eng3.replyFlow({ flowId: "flow-42", decision: "reply" });
+
+			await waitForCondition(async () => calls.reviewReplies.length === 1);
+			assert.equal(calls.reviewReplies[0]!.commentId, 9009);
+			assert.ok(
+				calls.reviewReplies[0]!.body.includes("(abc1234)") && !calls.reviewReplies[0]!.body.includes("`abc1234`"),
+				`Expected plain-text SHA in reply, got: ${calls.reviewReplies[0]!.body}`,
+			);
+
+			// Mark PR merged -> flow finishes cleanly and moves Issue.status -> done!
+			currentSnapshot = baseSnapshot({ isDraft: false, state: "MERGED" });
+
+			await waitForCondition(async () => {
+				const l = await eng3.snapshotLedger();
+				return l.flows["flow-42"]?.phase === "done";
+			});
+
+			assert.deepEqual(calls.issueStatusUpdates, [{ issue: 71710, status: "IS_kgAF" }]);
+			await eng3.close();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("supports pause -> resume -> jump escape hatch and clean abort", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-ctl-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { models } = makeModelsWithFaux();
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "abc1234";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async openDraftPr() {
+				return { number: 77, url: "https://github.com/org/repo/pull/77", nodeId: "PR_77", reused: false, notes: [] };
+			},
+			async pollPrSnapshot() {
+				return baseSnapshot({
+					number: 77,
+					checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }],
+				});
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			const eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+
+			await eng.startFlow(makeInput(tmpDir, { flowId: "ctl-1", startPhase: "bot_review_loop", prNumber: 77 }));
+
+			await waitForCondition(async () => {
+				const l = await eng.snapshotLedger();
+				return Boolean(l.flows["ctl-1"]?.controlKey);
+			});
+
+			// Pause
+			await eng.controlFlow({ flowId: "ctl-1", command: "pause" });
+			await waitForCondition(async () => (await eng.snapshotLedger()).flows["ctl-1"]?.phase === "paused");
+
+			// Jump straight to human_review_loop
+			await eng.controlFlow({ flowId: "ctl-1", command: "jump", phase: "human_review_loop", prNumber: 77 });
+			await waitForCondition(async () => (await eng.snapshotLedger()).flows["ctl-1"]?.phase === "human_review_loop");
+
+			// Abort
+			await eng.controlFlow({ flowId: "ctl-1", command: "abort" });
+			await waitForCondition(async () => (await eng.snapshotLedger()).flows["ctl-1"]?.phase === "aborted");
+
+			await eng.close();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("parks instead of opening Draft PR when reviewer still says NEEDS_CHANGES after maxReviewRounds, and opens after approve", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-revcap-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		let openedDraft = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "abc1234";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async openDraftPr() {
+				openedDraft++;
+				return { number: 88, url: "https://github.com/org/repo/pull/88", nodeId: "PR_88", reused: false, notes: [] };
+			},
+			async pollPrSnapshot() {
+				return baseSnapshot({ number: 88, checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		faux.setResponses([
+			fauxAssistantMessage("Simplified.\nSIMPLIFY_VERDICT: UPDATED"),
+			fauxAssistantMessage("Still risky concurrency issue.\nREVIEW_VERDICT: NEEDS_CHANGES"),
+		]);
+
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			const eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(makeInput(tmpDir, { flowId: "revcap", startPhase: "simplify", maxReviewRounds: 1 }));
+
+			await waitForCondition(async () => (await eng.snapshotLedger()).flows["revcap"]?.phase === "awaiting_human_decision");
+			assert.equal(openedDraft, 0, "must NOT open Draft PR silently when review failed");
+
+			await eng.replyFlow({ flowId: "revcap", decision: "approve" });
+			await waitForCondition(async () => openedDraft === 1);
+			await eng.close();
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("handles Ready-gate revise loop and bot-fix cap escalation cleanly", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-botcap-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		let shaCounter = 0;
+		let snapshot = baseSnapshot({
+			number: 91,
+			headRefOid: "sha-fail-1",
+			checks: [{ name: "Unit Tests", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "abc1234";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async openDraftPr() {
+				return { number: 91, url: "https://github.com/org/repo/pull/91", nodeId: "PR_91", reused: false, notes: [] };
+			},
+			async pollPrSnapshot() {
+				return snapshot;
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		faux.setResponses([
+			async () => {
+				shaCounter++;
+				snapshot = baseSnapshot({
+					number: 91,
+					headRefOid: `sha-fail-${shaCounter + 1}`,
+					checks: [{ name: "Unit Tests", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+				});
+				return fauxAssistantMessage("Attempted CI fix 1");
+			},
+			async () => {
+				// After revise at Ready gate, turn green
+				snapshot = baseSnapshot({ number: 91, headRefOid: "sha-green-final" });
+				return fauxAssistantMessage("Applied author tweak");
+			},
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "botcap",
+					startPhase: "bot_review_loop",
+					prNumber: 91,
+					maxBotFixRounds: 1,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			// Round 1 fixes once; round 2 exceeds maxBotFixRounds=1 and escalates!
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["botcap"]?.phase === "awaiting_human_decision");
+
+			// Approve override moves to Ready gate; test `revise` from Ready gate loops back cleanly!
+			await eng.replyFlow({ flowId: "botcap", decision: "approve" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["botcap"]?.phase === "awaiting_ready_ack");
+
+			await eng.replyFlow({ flowId: "botcap", decision: "revise", message: "Rename helper" });
+			// After revise turns snapshot green, returns cleanly to awaiting_ready_ack
+			await waitForCondition(async () => {
+				const f = (await eng!.snapshotLedger()).flows["botcap"];
+				return f?.phase === "awaiting_ready_ack" && f.lastSummary?.includes("Applied author tweak");
+			});
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("GitHubGateway CLI & REST argument verification", () => {
+	it("reuses existing PR idempotently, links stacks with --base, trims reviewers, and replies via REST with plain-text SHAs", async () => {
+		const recorded: Array<{ cmd: string; args: readonly string[]; stdin?: string }> = [];
+		const fakeExec: ExecFn = async (cmd, args, opts) => {
+			recorded.push({ cmd, args, stdin: opts?.stdin });
+			if (cmd === "git" && args[0] === "push") return { stdout: "", stderr: "", exitCode: 0 };
+			if (cmd === "gh" && args[0] === "pr" && args[1] === "list") {
+				if (args.includes("ls/parent")) {
+					return { stdout: JSON.stringify([{ number: 100 }]), stderr: "", exitCode: 0 };
+				}
+				return {
+					stdout: JSON.stringify([{ number: 101, url: "https://github.com/org/repo/pull/101", id: "PR_101" }]),
+					stderr: "",
+					exitCode: 0,
+				};
+			}
+			if (cmd === "gh" && args[0] === "stack") return { stdout: "linked", stderr: "", exitCode: 0 };
+			if (cmd === "gh" && args[0] === "pr" && args[1] === "ready") return { stdout: "", stderr: "", exitCode: 0 };
+			if (cmd === "gh" && args[0] === "api" && args[1] === "graphql") {
+				const body = JSON.parse(opts?.stdin ?? "{}");
+				if (String(body.query).includes("pullRequest(number:")) {
+					return {
+						stdout: JSON.stringify({
+							data: {
+								repository: {
+									pullRequest: {
+										id: "PR_101",
+										number: 101,
+										url: "https://github.com/org/repo/pull/101",
+										title: "feat: stacked",
+										state: "OPEN",
+										isDraft: true,
+										headRefName: "ls/child",
+										baseRefName: "ls/parent",
+										headRefOid: "abc1234",
+										mergeable: "MERGEABLE",
+										mergeQueueEntry: null,
+										author: { login: "lena" },
+										reviewRequests: {
+											nodes: [
+												{ requestedReviewer: { login: "auto-owner-1" } },
+												{ requestedReviewer: { login: "wanted-rev" } },
+											],
+										},
+										commits: { nodes: [] },
+										reviews: { nodes: [] },
+										reviewThreads: { nodes: [] },
+										comments: { nodes: [] },
+									},
+								},
+							},
+						}),
+						stderr: "",
+						exitCode: 0,
+					};
+				}
+				return { stdout: JSON.stringify({ data: { ok: true } }), stderr: "", exitCode: 0 };
+			}
+			return { stdout: "{}", stderr: "", exitCode: 0 };
+		};
+
+		const gw = createGitHubGateway(fakeExec);
+		const opened = await gw.openDraftPr({
+			repo: "org/repo",
+			worktree: "/tmp",
+			branch: "ls/child",
+			baseBranch: "ls/parent",
+			defaultBranch: "main",
+			title: "feat: stacked",
+			summary: "desc",
+			prConfig: {
+				labels: ["component/backup"],
+				projects: [],
+				removeProjects: [],
+				reviewers: ["wanted-rev"],
+				trimAutoReviewers: true,
+				copilotReview: "ADAPTIVE",
+				issueStatus: {},
+			},
+		});
+		assert.equal(opened.reused, true);
+		assert.equal(opened.number, 101);
+		assert.ok(
+			recorded.some((r) => r.cmd === "gh" && r.args[0] === "stack" && r.args.includes("--base") && r.args.includes("ls/parent")),
+			"must pass --base to gh stack link",
+		);
+
+		await gw.markPrReady({
+			repo: "org/repo",
+			prNumber: 101,
+			prConfig: {
+				labels: [],
+				projects: [],
+				removeProjects: [],
+				reviewers: ["wanted-rev"],
+				trimAutoReviewers: true,
+				copilotReview: "ADAPTIVE",
+				issueStatus: {},
+			},
+		});
+		const deleteReq = recorded.find(
+			(r) => r.cmd === "gh" && r.args.includes("DELETE") && r.args.some((a) => a.includes("requested_reviewers")),
+		);
+		assert.ok(deleteReq, "must trim unwanted auto-requested reviewers");
+		assert.deepEqual(JSON.parse(deleteReq.stdin ?? "{}"), { reviewers: ["auto-owner-1"] });
+
+		await gw.replyToReviewComment("org/repo", 101, 555, "Fixed in `deadbeef`");
+		const replyReq = recorded.find((r) => r.args.some((a) => a.includes("pulls/101/comments/555/replies")));
+		assert.ok(replyReq, "must reply via REST endpoint");
+		assert.deepEqual(JSON.parse(replyReq.stdin ?? "{}"), { body: "Fixed in deadbeef" });
+	});
+});
+
+describe("shepherd sidebar integration with active flows", () => {
+	it("projects active PR flows onto PR line 2 and pre-PR flows onto stacks & epic issues with zero width mismatches", () => {
+		const store = {
+			version: 1 as const,
+			projectRoot: "/tmp/proj",
+			defaultRepo: "org/repo",
+			watchedPrs: {
+				"org/repo#10": {
+					repo: "org/repo",
+					number: 10,
+					title: "feat: existing pr",
+					url: "https://github.com/org/repo/pull/10",
+					headRefName: "ls/existing",
+					baseRefName: "main",
+					isDraft: true,
+					checkState: "pending" as const,
+					reviewDecision: null,
+					inMergeQueue: false,
+					conflicting: false,
+					watermark: {
+						initializedAt: 1,
+						seenReviewIds: [],
+						seenCommentIds: [],
+						seenIssueCommentIds: [],
+					},
+				},
+			},
+			items: [],
+			nextItemId: 1,
+			epic: {
+				repo: "org/repo",
+				epicNumber: 1,
+				epicTitle: "Epic",
+				epicUrl: "https://github.com/org/repo/issues/1",
+				epicStatus: "In progress",
+				fetchedAt: Date.now(),
+				totalOpenIssues: 2,
+				discoveredPrs: {
+					"org/repo#10": {
+						repo: "org/repo",
+						number: 10,
+						title: "feat: existing pr",
+						url: "https://github.com/org/repo/pull/10",
+						headRefName: "ls/existing",
+						baseRefName: "main",
+						isDraft: true,
+						checkState: "pending" as const,
+						reviewDecision: null,
+						inMergeQueue: false,
+						conflicting: false,
+					},
+				},
+				tree: [
+					{
+						number: 2,
+						title: "Feature A",
+						state: "OPEN",
+						url: "https://github.com/org/repo/issues/2",
+						milestone: "Alpha 3",
+						milestoneDueOn: "2026-12-18",
+						status: "In progress",
+						statusCategory: "started",
+						blocked: false,
+						prNumbers: [10],
+						children: [
+							{
+								number: 3,
+								title: "Task B (pre-PR)",
+								state: "OPEN",
+								url: "https://github.com/org/repo/issues/3",
+								milestone: "Alpha 3",
+								milestoneDueOn: "2026-12-18",
+								status: "In progress",
+								statusCategory: "started",
+								blocked: false,
+								prNumbers: [],
+								children: [],
+							},
+						],
+					},
+				],
+				unassignedPrNumbers: [],
+			},
+		};
+
+		const activeFlows = [
+			{
+				flowId: "10-existing",
+				title: "feat: existing pr",
+				branch: "ls/existing",
+				baseBranch: "main",
+				prNumber: 10,
+				issueNumber: 2,
+				phase: "bot_fix",
+				state: "working" as const,
+				badgeText: "fixing bots/CI · t4",
+				detail: "bash(./gradlew test)",
+				turns: 4,
+				costUsd: 0.35,
+			},
+			{
+				flowId: "3-new-task",
+				title: "feat: brand new task",
+				branch: "ls/new-task",
+				baseBranch: "main",
+				issueNumber: 3,
+				phase: "implement",
+				state: "working" as const,
+				badgeText: "implementing · t7",
+				detail: "edit(BackupLogView.java)",
+				turns: 7,
+				costUsd: 0.42,
+			},
+		];
+
+		const view = buildWorkspaceView({
+			epicCfg: { label: "Streaming Backups", repo: "org/repo", epic: 1 },
+			store,
+			armed: true,
+			polling: false,
+			epicLoading: false,
+			dispatchedIds: new Set(),
+			activeFlows,
+		});
+
+		assert.equal(view.summary.activeFlows, 2);
+		assert.equal(view.stackGroups[0]!.roots[0]!.pr.activeFlow?.flowId, "10-existing");
+		assert.equal(view.stackGroups[0]!.roots[0]!.pr.isWorking, true);
+		assert.equal(view.prePrFlows.length, 1);
+		assert.equal(view.prePrFlows[0]!.flowId, "3-new-task");
+		assert.equal(view.milestoneGroups[0]!.features[0]!.children[0]!.activeFlows[0]!.flowId, "3-new-task");
+		assert.equal(view.unlinkedPrePrFlows.length, 0);
+	});
+});

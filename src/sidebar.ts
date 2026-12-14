@@ -17,6 +17,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import type {
+	ActiveFlowView,
 	IssueNodeView,
 	PrRowView,
 	SidebarViewMode,
@@ -288,6 +289,16 @@ export class WorkSidebarPanel implements Component {
 
 		// Line 2: reserved strictly for rare operational states not expressible via the 2 line-1 channels
 		const details: string[] = [];
+		if (pr.activeFlow) {
+			if (pr.activeFlow.state === "attention") {
+				details.push(th.fg("warning", th.bold(`⚠ ${pr.activeFlow.badgeText}`)));
+			} else if (pr.activeFlow.state === "working") {
+				const hint = pr.activeFlow.detail ? ` ${th.fg("dim", `· ${pr.activeFlow.detail}`)}` : "";
+				details.push(`${th.fg("accent", th.bold(`✦ ${pr.activeFlow.badgeText}`))}${hint}`);
+			} else if (pr.activeFlow.state === "paused") {
+				details.push(th.fg("dim", "⏸ flow paused"));
+			}
+		}
 		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
 		if (pr.inMergeQueue) details.push(th.fg("warning", "in merge queue"));
 		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
@@ -301,6 +312,34 @@ export class WorkSidebarPanel implements Component {
 			lines.push(`${continuationIndent}${pillColPad}${details.join(th.fg("dim", " · "))}`);
 		}
 
+		return lines;
+	}
+
+	private renderPrePrFlowLines(
+		flow: ActiveFlowView,
+		treePrefix: string,
+		continuationIndent: string,
+		th: Theme,
+		options?: { showIssueTag?: boolean }
+	): string[] {
+		const isAttention = flow.state === "attention";
+		const isPaused = flow.state === "paused";
+		const icon = isAttention
+			? th.fg("warning", th.bold("⚠"))
+			: isPaused
+				? th.fg("dim", "⏸")
+				: th.fg("accent", th.bold("✦"));
+		const phaseStyled = isAttention
+			? th.fg("warning", th.bold(flow.badgeText))
+			: isPaused
+				? th.fg("dim", flow.badgeText)
+				: th.fg("accent", flow.badgeText);
+		const issueTag = options?.showIssueTag && flow.issueNumber ? ` ${th.fg("dim", `#${flow.issueNumber}`)}` : "";
+		const line1 = `${treePrefix}${icon} ${th.fg("text", flow.branch)} ${th.fg("dim", "·")} ${phaseStyled}${issueTag}`;
+		const lines = [line1];
+		if (flow.detail) {
+			lines.push(`${continuationIndent}  ${th.fg("dim", flow.detail)}`);
+		}
 		return lines;
 	}
 
@@ -482,7 +521,25 @@ export class WorkSidebarPanel implements Component {
 			if (baseStackCount > 0) {
 				summaryParts.push(`${baseStackCount} ${baseStackCount === 1 ? "base stack" : "base stacks"}`);
 			}
+			if (view.summary.activeFlows > 0) {
+				summaryParts.push(`${view.summary.activeFlows} ${view.summary.activeFlows === 1 ? "agent" : "agents"}`);
+			}
 			pushRow(th.fg("dim", summaryParts.join(" · ")));
+
+			if (view.prePrFlows.length > 0) {
+				pushRow("");
+				pushRow(th.fg("accent", th.bold(`✦ Active agents (${view.prePrFlows.length})`)));
+				for (let i = 0; i < view.prePrFlows.length; i++) {
+					const isLast = i === view.prePrFlows.length - 1;
+					const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
+					const contIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
+					for (const line of this.renderPrePrFlowLines(view.prePrFlows[i]!, branchGlyph, contIndent, th, {
+						showIssueTag: true,
+					})) {
+						pushRow(line);
+					}
+				}
+			}
 
 			for (let g = 0; g < view.stackGroups.length; g++) {
 				pushRow("");
@@ -494,6 +551,9 @@ export class WorkSidebarPanel implements Component {
 				`${view.summary.openPrs} PRs`,
 			];
 			if (view.summary.watchedPrs > 0) summaryParts.push(`${view.summary.watchedPrs} watched`);
+			if (view.summary.activeFlows > 0) {
+				summaryParts.push(`${view.summary.activeFlows} ${view.summary.activeFlows === 1 ? "agent" : "agents"}`);
+			}
 			pushRow(th.fg("dim", summaryParts.join(" · ")));
 
 			if (!view.epic.loaded) {
@@ -541,10 +601,13 @@ export class WorkSidebarPanel implements Component {
 					pushRow(`${lead}${linked}`);
 
 					const entries: Array<
-						{ kind: "issue"; node: IssueNodeView } | { kind: "pr"; pr: PrRowView }
+						| { kind: "issue"; node: IssueNodeView }
+						| { kind: "pr"; pr: PrRowView }
+						| { kind: "flow"; flow: ActiveFlowView }
 					> = [
 						...node.children.map((c) => ({ kind: "issue" as const, node: c })),
 						...node.prs.map((p) => ({ kind: "pr" as const, pr: p })),
+						...node.activeFlows.map((f) => ({ kind: "flow" as const, flow: f })),
 					];
 
 					for (let i = 0; i < entries.length; i++) {
@@ -554,12 +617,21 @@ export class WorkSidebarPanel implements Component {
 						const nextIndent = childIndent + th.fg("borderMuted", isLast ? "   " : "│  ");
 						if (entry.kind === "issue") {
 							renderNode(entry.node, depth + 1, `${childIndent}${branchGlyph}`, nextIndent, sectionMilestone);
-						} else {
+						} else if (entry.kind === "pr") {
 							for (const line of this.renderPrLines(
 								entry.pr,
 								`${childIndent}${branchGlyph}`,
 								nextIndent,
 								contentW,
+								th
+							)) {
+								pushRow(line);
+							}
+						} else {
+							for (const line of this.renderPrePrFlowLines(
+								entry.flow,
+								`${childIndent}${branchGlyph}`,
+								nextIndent,
 								th
 							)) {
 								pushRow(line);
@@ -580,6 +652,19 @@ export class WorkSidebarPanel implements Component {
 				}
 			} else {
 				pushRow(th.fg("dim", " (no open issues in epic)"));
+			}
+
+			if (view.unlinkedPrePrFlows.length > 0) {
+				pushRow("");
+				pushRow(th.fg("accent", th.bold(`✦ Active agents (${view.unlinkedPrePrFlows.length})`)));
+				for (let i = 0; i < view.unlinkedPrePrFlows.length; i++) {
+					const isLast = i === view.unlinkedPrePrFlows.length - 1;
+					const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
+					const contIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
+					for (const line of this.renderPrePrFlowLines(view.unlinkedPrePrFlows[i]!, branchGlyph, contIndent, th)) {
+						pushRow(line);
+					}
+				}
 			}
 
 			if (view.otherPrs.length > 0) {

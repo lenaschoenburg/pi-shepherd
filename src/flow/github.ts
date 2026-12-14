@@ -1,0 +1,779 @@
+import { execFile } from "node:child_process";
+import type { CopilotEffort, IgnoreCheckRule, PrMetadataConfig } from "./types.ts";
+
+export interface ExecResult {
+	stdout: string;
+	stderr: string;
+	exitCode: number;
+}
+
+export type ExecFn = (
+	cmd: string,
+	args: readonly string[],
+	options?: { cwd?: string; stdin?: string; timeoutMs?: number },
+) => Promise<ExecResult>;
+
+export const defaultExec: ExecFn = (cmd, args, options) =>
+	new Promise((resolve) => {
+		const child = execFile(
+			cmd,
+			[...args],
+			{
+				cwd: options?.cwd,
+				timeout: options?.timeoutMs ?? 120_000,
+				maxBuffer: 16 * 1024 * 1024,
+			},
+			(err, stdout, stderr) => {
+				const exitCode =
+					err && typeof (err as { code?: unknown }).code === "number"
+						? ((err as { code: number }).code ?? 1)
+						: err
+							? 1
+							: 0;
+				resolve({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode });
+			},
+		);
+		if (options?.stdin !== undefined && child.stdin) {
+			child.stdin.write(options.stdin);
+			child.stdin.end();
+		}
+	});
+
+export type ActorKind = "bot" | "self" | "human";
+
+export interface PrCheckItem {
+	name: string;
+	workflow?: string;
+	status: string;
+	conclusion: string;
+	url?: string;
+}
+
+export interface PrReviewItem {
+	id: string;
+	author: string;
+	actorKind: ActorKind;
+	state: string;
+	body: string;
+	commitOid?: string;
+	submittedAt?: string;
+}
+
+export interface PrThreadComment {
+	id: string;
+	databaseId: number;
+	author: string;
+	actorKind: ActorKind;
+	body: string;
+	createdAt: string;
+}
+
+export interface PrReviewThread {
+	id: string;
+	isResolved: boolean;
+	isOutdated: boolean;
+	path: string;
+	line?: number;
+	comments: PrThreadComment[];
+}
+
+export interface PrIssueComment {
+	id: string;
+	databaseId: number;
+	author: string;
+	actorKind: ActorKind;
+	body: string;
+	createdAt: string;
+}
+
+export interface PrSnapshot {
+	number: number;
+	id: string;
+	url: string;
+	title: string;
+	state: "OPEN" | "CLOSED" | "MERGED";
+	isDraft: boolean;
+	headRefName: string;
+	baseRefName: string;
+	headRefOid: string;
+	mergeable: string;
+	inMergeQueue: boolean;
+	author: string;
+	requestedReviewers: string[];
+	checks: PrCheckItem[];
+	reviews: PrReviewItem[];
+	threads: PrReviewThread[];
+	issueComments: PrIssueComment[];
+}
+
+export interface CheckSummary {
+	state: "pending" | "success" | "failure";
+	failedChecks: PrCheckItem[];
+	pendingCount: number;
+	totalChecks: number;
+}
+
+export interface OpenDraftParams {
+	repo: string;
+	worktree: string;
+	branch: string;
+	baseBranch: string;
+	defaultBranch: string;
+	title: string;
+	summary: string;
+	issueNumber?: number;
+	prConfig: PrMetadataConfig;
+}
+
+export interface OpenDraftResult {
+	number: number;
+	url: string;
+	nodeId: string;
+	reused: boolean;
+	notes: string[];
+}
+
+export interface GitHubGateway {
+	pushBranch(worktree: string, branch: string): Promise<void>;
+	getHeadSha(worktree: string): Promise<string>;
+	getDiffStat(worktree: string, baseBranch: string): Promise<string>;
+	openDraftPr(params: OpenDraftParams): Promise<OpenDraftResult>;
+	pollPrSnapshot(repo: string, prNumber: number): Promise<PrSnapshot>;
+	requestCopilotReview(prNodeId: string, effort: Exclude<CopilotEffort, false>): Promise<void>;
+	markPrReady(params: {
+		repo: string;
+		prNumber: number;
+		issueNumber?: number;
+		prConfig: PrMetadataConfig;
+	}): Promise<{ notes: string[] }>;
+	replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
+	replyToIssueComment(repo: string, prNumber: number, body: string): Promise<void>;
+	resolveReviewThread(threadId: string): Promise<void>;
+	setIssueStatus(repo: string, issueNumber: number, statusId: string): Promise<void>;
+	runHook(command: string, cwd: string, env: Record<string, string>): Promise<void>;
+}
+
+const KNOWN_BOT_LOGINS = new Set([
+	"copilot",
+	"copilot-pull-request-reviewer",
+	"github-actions",
+	"dependabot",
+	"renovate",
+	"codecov",
+	"sonarcloud",
+	"camunda-bot",
+]);
+
+export function classifyActorKind(
+	login: string | undefined,
+	typename: string | undefined,
+	prAuthor: string | undefined,
+): ActorKind {
+	const clean = (login ?? "").trim().toLowerCase();
+	if (typename === "Bot" || clean.endsWith("[bot]") || KNOWN_BOT_LOGINS.has(clean)) {
+		return "bot";
+	}
+	if (prAuthor && clean && clean === prAuthor.trim().toLowerCase()) {
+		return "self";
+	}
+	return "human";
+}
+
+export function isCopilotLogin(login: string | undefined): boolean {
+	const clean = (login ?? "").trim().toLowerCase();
+	return clean === "copilot" || clean === "copilot-pull-request-reviewer" || clean === "copilot-pull-request-reviewer[bot]";
+}
+
+/**
+ * Strip backticks around bare git commit SHAs (7–40 hex chars) so GitHub
+ * auto-links commits cleanly (e.g. `Fixed in abc1234`).
+ */
+export function formatGitHubReply(body: string): string {
+	return body.replace(/`([0-9a-f]{7,40})`/g, "$1");
+}
+
+function matchesIgnoreRule(check: PrCheckItem, isStacked: boolean, rule: IgnoreCheckRule): boolean {
+	if (rule.whenStacked && !isStacked) return false;
+	const checkName = check.name.toLowerCase();
+	const workflow = (check.workflow ?? "").toLowerCase();
+	if (rule.workflow) {
+		const target = rule.workflow.toLowerCase();
+		if (workflow !== target && !checkName.includes(target)) return false;
+	}
+	if (rule.name) {
+		const target = rule.name.toLowerCase();
+		if (checkName !== target && !checkName.includes(target)) return false;
+	}
+	return Boolean(rule.workflow || rule.name);
+}
+
+const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"]);
+const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"]);
+
+export function classifyPrChecks(
+	checks: readonly PrCheckItem[],
+	isStacked: boolean,
+	ignoreChecks: readonly IgnoreCheckRule[],
+): CheckSummary {
+	const relevant = checks.filter((c) => !ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r)));
+	if (relevant.length === 0) {
+		return { state: "pending", failedChecks: [], pendingCount: 0, totalChecks: 0 };
+	}
+
+	const failedChecks: PrCheckItem[] = [];
+	let pendingCount = 0;
+
+	for (const check of relevant) {
+		const status = check.status.toUpperCase();
+		const conclusion = check.conclusion.toUpperCase();
+		if (PENDING_STATUSES.has(status) || (!conclusion && status !== "COMPLETED")) {
+			pendingCount++;
+			continue;
+		}
+		if (FAILED_CONCLUSIONS.has(conclusion)) {
+			failedChecks.push(check);
+		}
+		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
+	}
+
+	if (failedChecks.length > 0) {
+		return { state: "failure", failedChecks, pendingCount, totalChecks: relevant.length };
+	}
+	if (pendingCount > 0) {
+		return { state: "pending", failedChecks: [], pendingCount, totalChecks: relevant.length };
+	}
+	return { state: "success", failedChecks: [], pendingCount: 0, totalChecks: relevant.length };
+}
+
+function splitRepo(repo: string): { owner: string; name: string } {
+	const [owner, name] = repo.split("/");
+	if (!owner || !name) throw new Error(`Invalid GitHub repo "${repo}" (expected "owner/name")`);
+	return { owner, name };
+}
+
+async function runOrThrow(
+	exec: ExecFn,
+	cmd: string,
+	args: readonly string[],
+	options?: { cwd?: string; stdin?: string; timeoutMs?: number },
+): Promise<string> {
+	const res = await exec(cmd, args, options);
+	if (res.exitCode !== 0) {
+		throw new Error(
+			`${cmd} ${args.slice(0, 4).join(" ")} failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim().slice(0, 600)}`,
+		);
+	}
+	return res.stdout;
+}
+
+const POLL_PR_QUERY = `
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      number
+      url
+      title
+      state
+      isDraft
+      headRefName
+      baseRefName
+      headRefOid
+      mergeable
+      mergeQueueEntry { id }
+      author { login }
+      reviewRequests(first: 25) {
+        nodes {
+          requestedReviewer {
+            ... on User { login }
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            statusCheckRollup {
+              contexts(first: 100) {
+                nodes {
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    checkSuite { workflowRun { workflow { name } } }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      reviews(last: 50) {
+        nodes {
+          id
+          state
+          body
+          submittedAt
+          commit { oid }
+          author { __typename login }
+        }
+      }
+      reviewThreads(last: 100) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 30) {
+            nodes {
+              id
+              databaseId
+              body
+              createdAt
+              author { __typename login }
+            }
+          }
+        }
+      }
+      comments(last: 50) {
+        nodes {
+          id
+          databaseId
+          body
+          createdAt
+          author { __typename login }
+        }
+      }
+    }
+  }
+}
+`;
+
+export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
+	async function graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
+		const payload = JSON.stringify({ query, variables });
+		const out = await runOrThrow(exec, "gh", ["api", "graphql", "--input", "-"], { stdin: payload });
+		const parsed = JSON.parse(out) as { data?: T; errors?: Array<{ message: string }> };
+		if (parsed.errors?.length) {
+			throw new Error(`GitHub GraphQL error: ${parsed.errors.map((e) => e.message).join("; ")}`);
+		}
+		if (!parsed.data) throw new Error("GitHub GraphQL returned empty data");
+		return parsed.data;
+	}
+
+	async function setIssueStatus(repo: string, issueNumber: number, statusId: string): Promise<void> {
+		const { owner, name } = splitRepo(repo);
+		const data = await graphql<{ repository?: { issue?: { id: string } } }>(
+			`query($owner: String!, $name: String!, $number: Int!) {
+        repository(owner: $owner, name: $name) { issue(number: $number) { id } }
+      }`,
+			{ owner, name, number: issueNumber },
+		);
+		const issueId = data.repository?.issue?.id;
+		if (!issueId) return;
+		await graphql(
+			`mutation($issueId: ID!, $statusId: ID!) {
+        setIssueStatus(input: { issueId: $issueId, statusId: $statusId }) { issue { id } }
+      }`,
+			{ issueId, statusId },
+		);
+	}
+
+	async function removeUnwantedProjects(prNodeId: string, removeProjects: readonly string[]): Promise<void> {
+		if (removeProjects.length === 0) return;
+		const wanted = new Set(removeProjects.map((p) => p.trim().toLowerCase()));
+		const data = await graphql<{
+			node?: {
+				projectItems?: {
+					nodes?: Array<{ id: string; project?: { id: string; title: string } }>;
+				};
+			};
+		}>(
+			`query($id: ID!) {
+        node(id: $id) {
+          ... on PullRequest {
+            projectItems(first: 20) {
+              nodes { id project { id title } }
+            }
+          }
+        }
+      }`,
+			{ id: prNodeId },
+		);
+		for (const item of data.node?.projectItems?.nodes ?? []) {
+			const title = item.project?.title?.trim().toLowerCase() ?? "";
+			if (title && wanted.has(title) && item.project?.id) {
+				await graphql(
+					`mutation($projectId: ID!, $itemId: ID!) {
+            deleteProjectV2Item(input: { projectId: $projectId, itemId: $itemId }) { deletedItemId }
+          }`,
+					{ projectId: item.project.id, itemId: item.id },
+				);
+			}
+		}
+	}
+
+	return {
+		async pushBranch(worktree: string, branch: string): Promise<void> {
+			await runOrThrow(exec, "git", ["push", "-u", "origin", branch], { cwd: worktree });
+		},
+
+		async getHeadSha(worktree: string): Promise<string> {
+			const out = await runOrThrow(exec, "git", ["rev-parse", "--short", "HEAD"], { cwd: worktree });
+			return out.trim();
+		},
+
+		async getDiffStat(worktree: string, baseBranch: string): Promise<string> {
+			const res = await exec("git", ["diff", "--stat", `${baseBranch}...HEAD`], { cwd: worktree });
+			if (res.exitCode === 0 && res.stdout.trim()) return res.stdout.trim();
+			const fallback = await exec("git", ["diff", "--stat", `origin/${baseBranch}...HEAD`], { cwd: worktree });
+			return fallback.stdout.trim() || "(diff stat unavailable)";
+		},
+
+		async openDraftPr(params: OpenDraftParams): Promise<OpenDraftResult> {
+			const notes: string[] = [];
+			await this.pushBranch(params.worktree, params.branch);
+
+			// Idempotent: check if an open PR already exists for this branch
+			const listOut = await runOrThrow(exec, "gh", [
+				"pr",
+				"list",
+				"--repo",
+				params.repo,
+				"--head",
+				params.branch,
+				"--state",
+				"open",
+				"--json",
+				"number,url,id",
+			]);
+			const existing = JSON.parse(listOut) as Array<{ number: number; url: string; id: string }>;
+			let number: number;
+			let url: string;
+			let nodeId: string;
+			let reused = false;
+
+			if (existing.length > 0) {
+				number = existing[0]!.number;
+				url = existing[0]!.url;
+				nodeId = existing[0]!.id;
+				reused = true;
+				notes.push(`Reused existing open PR #${number}`);
+			} else {
+				const bodyLines = [
+					"## Description",
+					"",
+					params.summary.trim() || params.title,
+				];
+				if (params.issueNumber) {
+					bodyLines.push("", "## Related issues", "", `Relates to #${params.issueNumber}`);
+				}
+				const createArgs = [
+					"pr",
+					"create",
+					"--draft",
+					"--repo",
+					params.repo,
+					"--base",
+					params.baseBranch,
+					"--head",
+					params.branch,
+					"--title",
+					params.title,
+					"--body",
+					bodyLines.join("\n"),
+				];
+				for (const label of params.prConfig.labels) {
+					createArgs.push("--label", label);
+				}
+				for (const project of params.prConfig.projects) {
+					createArgs.push("--project", project);
+				}
+				const createOut = await runOrThrow(exec, "gh", createArgs, { cwd: params.worktree });
+				url = createOut.trim().split("\n").pop()?.trim() ?? "";
+				const viewOut = await runOrThrow(exec, "gh", [
+					"pr",
+					"view",
+					url || params.branch,
+					"--repo",
+					params.repo,
+					"--json",
+					"number,url,id",
+				]);
+				const viewed = JSON.parse(viewOut) as { number: number; url: string; id: string };
+				number = viewed.number;
+				url = viewed.url;
+				nodeId = viewed.id;
+			}
+
+			// Register stacked PR if baseBranch differs from defaultBranch
+			if (params.baseBranch && params.baseBranch !== params.defaultBranch) {
+				const parentOut = await exec("gh", [
+					"pr",
+					"list",
+					"--repo",
+					params.repo,
+					"--head",
+					params.baseBranch,
+					"--state",
+					"open",
+					"--json",
+					"number",
+				]);
+				const parents = parentOut.exitCode === 0 ? (JSON.parse(parentOut.stdout) as Array<{ number: number }>) : [];
+				if (parents.length > 0) {
+					const linkRes = await exec(
+						"gh",
+						["stack", "link", "--remote", "origin", "--base", params.baseBranch, String(parents[0]!.number), String(number)],
+						{ cwd: params.worktree },
+					);
+					if (linkRes.exitCode === 0) {
+						notes.push(`Linked stack #${parents[0]!.number} -> #${number}`);
+					} else {
+						notes.push(`gh stack link skipped: ${(linkRes.stderr || linkRes.stdout).trim().slice(0, 140)}`);
+					}
+				}
+			}
+
+			// Best-effort metadata cleanup & issue status update
+			if (params.prConfig.removeProjects.length > 0) {
+				try {
+					await removeUnwantedProjects(nodeId, params.prConfig.removeProjects);
+				} catch (err) {
+					notes.push(`removeProjects warning: ${String(err)}`);
+				}
+			}
+
+			if (params.issueNumber && params.prConfig.issueStatus.inProgress) {
+				try {
+					await setIssueStatus(params.repo, params.issueNumber, params.prConfig.issueStatus.inProgress);
+				} catch (err) {
+					notes.push(`setIssueStatus(inProgress) warning: ${String(err)}`);
+				}
+			}
+
+			return { number, url, nodeId, reused, notes };
+		},
+
+		async pollPrSnapshot(repo: string, prNumber: number): Promise<PrSnapshot> {
+			const { owner, name } = splitRepo(repo);
+			// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw response
+			const data = await graphql<any>(POLL_PR_QUERY, { owner, name, number: prNumber });
+			const pr = data?.repository?.pullRequest;
+			if (!pr) throw new Error(`PR #${prNumber} not found in ${repo}`);
+			const prAuthor: string = pr.author?.login ?? "";
+
+			const requestedReviewers: string[] = [];
+			for (const n of pr.reviewRequests?.nodes ?? []) {
+				const login = n?.requestedReviewer?.login;
+				if (typeof login === "string" && login) requestedReviewers.push(login);
+			}
+
+			const checks: PrCheckItem[] = [];
+			const contexts = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+			for (const c of contexts) {
+				if (!c) continue;
+				if (typeof c.name === "string") {
+					checks.push({
+						name: c.name,
+						workflow: c.checkSuite?.workflowRun?.workflow?.name,
+						status: String(c.status ?? ""),
+						conclusion: String(c.conclusion ?? ""),
+						url: c.detailsUrl,
+					});
+				} else if (typeof c.context === "string") {
+					const st = String(c.state ?? "").toUpperCase();
+					checks.push({
+						name: c.context,
+						status: st === "PENDING" ? "PENDING" : "COMPLETED",
+						conclusion: st === "PENDING" ? "" : st,
+						url: c.targetUrl,
+					});
+				}
+			}
+
+			const reviews: PrReviewItem[] = (pr.reviews?.nodes ?? []).map((r: any) => ({
+				id: String(r.id),
+				author: String(r.author?.login ?? "unknown"),
+				actorKind: classifyActorKind(r.author?.login, r.author?.__typename, prAuthor),
+				state: String(r.state ?? ""),
+				body: String(r.body ?? ""),
+				commitOid: r.commit?.oid,
+				submittedAt: r.submittedAt,
+			}));
+
+			const threads: PrReviewThread[] = (pr.reviewThreads?.nodes ?? []).map((t: any) => ({
+				id: String(t.id),
+				isResolved: Boolean(t.isResolved),
+				isOutdated: Boolean(t.isOutdated),
+				path: String(t.path ?? ""),
+				line: typeof t.line === "number" ? t.line : undefined,
+				comments: (t.comments?.nodes ?? []).map((c: any) => ({
+					id: String(c.id),
+					databaseId: Number(c.databaseId ?? 0),
+					author: String(c.author?.login ?? "unknown"),
+					actorKind: classifyActorKind(c.author?.login, c.author?.__typename, prAuthor),
+					body: String(c.body ?? ""),
+					createdAt: String(c.createdAt ?? ""),
+				})),
+			}));
+
+			const issueComments: PrIssueComment[] = (pr.comments?.nodes ?? []).map((c: any) => ({
+				id: String(c.id),
+				databaseId: Number(c.databaseId ?? 0),
+				author: String(c.author?.login ?? "unknown"),
+				actorKind: classifyActorKind(c.author?.login, c.author?.__typename, prAuthor),
+				body: String(c.body ?? ""),
+				createdAt: String(c.createdAt ?? ""),
+			}));
+
+			return {
+				number: Number(pr.number),
+				id: String(pr.id),
+				url: String(pr.url),
+				title: String(pr.title ?? ""),
+				state: pr.state,
+				isDraft: Boolean(pr.isDraft),
+				headRefName: String(pr.headRefName ?? ""),
+				baseRefName: String(pr.baseRefName ?? ""),
+				headRefOid: String(pr.headRefOid ?? ""),
+				mergeable: String(pr.mergeable ?? "UNKNOWN"),
+				inMergeQueue: Boolean(pr.mergeQueueEntry?.id),
+				author: prAuthor,
+				requestedReviewers,
+				checks,
+				reviews,
+				threads,
+				issueComments,
+			};
+		},
+
+		async requestCopilotReview(prNodeId: string, effort: Exclude<CopilotEffort, false>): Promise<void> {
+			await graphql(
+				`mutation($prId: ID!, $effort: CopilotCodeReviewEffort!) {
+          requestCopilotCodeReview(input: { pullRequestId: $prId, reviewEffort: $effort }) {
+            pullRequest { id }
+          }
+        }`,
+				{ prId: prNodeId, effort },
+			);
+		},
+
+		async markPrReady(params): Promise<{ notes: string[] }> {
+			const notes: string[] = [];
+			const snap = await this.pollPrSnapshot(params.repo, params.prNumber);
+			if (snap.isDraft) {
+				await runOrThrow(exec, "gh", ["pr", "ready", String(params.prNumber), "--repo", params.repo]);
+				notes.push(`Marked PR #${params.prNumber} ready for review`);
+			}
+
+			const { owner, name } = splitRepo(params.repo);
+			const desired = params.prConfig.reviewers.map((r) => r.replace(/^@/, "").trim()).filter(Boolean);
+			const desiredLower = new Set(desired.map((r) => r.toLowerCase()));
+
+			if (params.prConfig.trimAutoReviewers && desired.length > 0) {
+				// Re-poll after marking ready in case CODEOWNERS auto-requested reviewers
+				const refreshed = await this.pollPrSnapshot(params.repo, params.prNumber);
+				const toRemove = refreshed.requestedReviewers.filter((r) => !desiredLower.has(r.toLowerCase()));
+				if (toRemove.length > 0) {
+					const payload = JSON.stringify({ reviewers: toRemove });
+					await exec("gh", ["api", "-X", "DELETE", `repos/${owner}/${name}/pulls/${params.prNumber}/requested_reviewers`, "--input", "-"], {
+						stdin: payload,
+					});
+					notes.push(`Trimmed auto-reviewers: ${toRemove.join(", ")}`);
+				}
+				const existingLower = new Set(refreshed.requestedReviewers.map((r) => r.toLowerCase()));
+				const toAdd = desired.filter((r) => !existingLower.has(r.toLowerCase()));
+				if (toAdd.length > 0) {
+					const payload = JSON.stringify({ reviewers: toAdd });
+					await exec("gh", ["api", "-X", "POST", `repos/${owner}/${name}/pulls/${params.prNumber}/requested_reviewers`, "--input", "-"], {
+						stdin: payload,
+					});
+					notes.push(`Requested reviewers: ${toAdd.join(", ")}`);
+				}
+			} else if (desired.length > 0) {
+				const existingLower = new Set(snap.requestedReviewers.map((r) => r.toLowerCase()));
+				const toAdd = desired.filter((r) => !existingLower.has(r.toLowerCase()));
+				if (toAdd.length > 0) {
+					const payload = JSON.stringify({ reviewers: toAdd });
+					await exec("gh", ["api", "-X", "POST", `repos/${owner}/${name}/pulls/${params.prNumber}/requested_reviewers`, "--input", "-"], {
+						stdin: payload,
+					});
+					notes.push(`Requested reviewers: ${toAdd.join(", ")}`);
+				}
+			}
+
+			if (params.issueNumber && params.prConfig.issueStatus.inReview) {
+				try {
+					await setIssueStatus(params.repo, params.issueNumber, params.prConfig.issueStatus.inReview);
+				} catch (err) {
+					notes.push(`setIssueStatus(inReview) warning: ${String(err)}`);
+				}
+			}
+
+			return { notes };
+		},
+
+		async replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {
+			const { owner, name } = splitRepo(repo);
+			const payload = JSON.stringify({ body: formatGitHubReply(body) });
+			await runOrThrow(
+				exec,
+				"gh",
+				["api", "-X", "POST", `repos/${owner}/${name}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"],
+				{ stdin: payload },
+			);
+		},
+
+		async replyToIssueComment(repo: string, prNumber: number, body: string): Promise<void> {
+			const { owner, name } = splitRepo(repo);
+			const payload = JSON.stringify({ body: formatGitHubReply(body) });
+			await runOrThrow(
+				exec,
+				"gh",
+				["api", "-X", "POST", `repos/${owner}/${name}/issues/${prNumber}/comments`, "--input", "-"],
+				{ stdin: payload },
+			);
+		},
+
+		async resolveReviewThread(threadId: string): Promise<void> {
+			await graphql(
+				`mutation($threadId: ID!) {
+          resolveReviewThread(input: { threadId: $threadId }) { thread { isResolved } }
+        }`,
+				{ threadId },
+			);
+		},
+
+		setIssueStatus,
+
+		async runHook(command: string, cwd: string, env: Record<string, string>): Promise<void> {
+			const mergedEnv = { ...process.env, ...env };
+			const res = await new Promise<ExecResult>((resolve) => {
+				execFile(
+					"bash",
+					["-lc", command],
+					{ cwd, env: mergedEnv, timeout: 120_000, maxBuffer: 4 * 1024 * 1024 },
+					(err, stdout, stderr) => {
+						const exitCode =
+							err && typeof (err as { code?: unknown }).code === "number"
+								? ((err as { code: number }).code ?? 1)
+								: err
+									? 1
+									: 0;
+						resolve({ stdout: stdout ?? "", stderr: stderr ?? "", exitCode });
+					},
+				);
+			});
+			if (res.exitCode !== 0) {
+				throw new Error(`Hook "${command}" failed (exit ${res.exitCode}): ${(res.stderr || res.stdout).trim().slice(0, 400)}`);
+			}
+		},
+	};
+}

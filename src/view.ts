@@ -3,6 +3,7 @@
  * into a single ready-to-render `WorkspaceView` so UI components stay completely dumb.
  */
 
+import type { ActiveFlowView } from "./flow/controller.ts";
 import {
 	prKey,
 	type BacklogItem,
@@ -14,6 +15,7 @@ import {
 	type WatchStore,
 } from "./types.ts";
 
+export type { ActiveFlowView };
 export type SidebarViewMode = "stacks" | "epic";
 
 export interface PrRowView {
@@ -38,6 +40,8 @@ export interface PrRowView {
 	/** Owning issue in the epic tree (used as a dim tag in stacks view). */
 	ownerIssueNumber?: number;
 	ownerIssueUrl?: string;
+	/** Active in-process durable flow working on this PR, if any. */
+	activeFlow?: ActiveFlowView;
 }
 
 export interface StackNodeView {
@@ -63,6 +67,8 @@ export interface IssueNodeView {
 	statusCategory: string | null;
 	blocked: boolean;
 	prs: PrRowView[];
+	/** Pre-PR durable flows implementing a branch linked to this issue. */
+	activeFlows: ActiveFlowView[];
 	children: IssueNodeView[];
 }
 
@@ -89,10 +95,15 @@ export interface WorkspaceView {
 	milestoneGroups: MilestoneGroupView[];
 	stackGroups: StackGroupView[];
 	otherPrs: PrRowView[];
+	/** Active durable flows that do not yet match an open PR in GitHub (e.g. during implement/simplify/review). */
+	prePrFlows: ActiveFlowView[];
+	/** Pre-PR flows not attached to any epic issue node (for epic view fallback). */
+	unlinkedPrePrFlows: ActiveFlowView[];
 	summary: {
 		openIssues: number;
 		openPrs: number;
 		watchedPrs: number;
+		activeFlows: number;
 	};
 }
 
@@ -103,6 +114,7 @@ export interface BuildWorkspaceViewInput {
 	polling: boolean;
 	epicLoading: boolean;
 	dispatchedIds: ReadonlySet<number>;
+	activeFlows?: readonly ActiveFlowView[];
 }
 
 function isDefaultBranch(branch: string | undefined): boolean {
@@ -133,6 +145,7 @@ function minPrNumberInSubtree(node: StackNodeView): number {
  */
 export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceView {
 	const { epicCfg, store, armed, polling, epicLoading, dispatchedIds } = input;
+	const activeFlows = input.activeFlows ?? [];
 	const epic = store.epic && epicCfg && store.epic.epicNumber === epicCfg.epic ? store.epic : null;
 
 	const needsYou: BacklogItem[] = [];
@@ -184,6 +197,32 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 	for (const pr of prByNum.values()) {
 		if (pr.headRefName) prByHeadBranch.set(pr.headRefName, pr.number);
 	}
+
+	// Match active durable flows to existing PRs (by prNumber or head branch) vs pre-PR flows
+	const flowByPrNum = new Map<number, ActiveFlowView>();
+	const matchedFlowIds = new Set<string>();
+	for (const flow of activeFlows) {
+		const matchedPr =
+			flow.prNumber !== undefined && prByNum.has(flow.prNumber)
+				? flow.prNumber
+				: flow.branch
+					? prByHeadBranch.get(flow.branch)
+					: undefined;
+		if (matchedPr !== undefined) {
+			flowByPrNum.set(matchedPr, flow);
+			matchedFlowIds.add(flow.flowId);
+		}
+	}
+	const prePrFlows = activeFlows.filter((f) => !matchedFlowIds.has(f.flowId));
+	const prePrByIssue = new Map<number, ActiveFlowView[]>();
+	for (const flow of prePrFlows) {
+		if (flow.issueNumber !== undefined) {
+			const list = prePrByIssue.get(flow.issueNumber) ?? [];
+			list.push(flow);
+			prePrByIssue.set(flow.issueNumber, list);
+		}
+	}
+	const placedPrePrIds = new Set<string>();
 	if (epic) {
 		const indexOwners = (node: EpicIssueNode) => {
 			for (const num of node.prNumbers) ownerIssueByPr.set(num, { number: node.number, url: node.url });
@@ -270,12 +309,13 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			onGreen: watched?.onGreen,
 			hasNeedsYou: needsYouPrs.has(pr.number),
 			hasOpenBacklog: openBacklogPrs.has(pr.number),
-			isWorking: workingPrs.has(pr.number),
+			isWorking: workingPrs.has(pr.number) || flowByPrNum.get(pr.number)?.state === "working",
 			isStacked,
 			crossIssueBasePr,
 			externalBaseBranch,
 			ownerIssueNumber: owner?.number,
 			ownerIssueUrl: owner?.url,
+			activeFlow: flowByPrNum.get(pr.number),
 		};
 	};
 
@@ -345,6 +385,8 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			if (da !== db) return da - db;
 			return a.number - b.number;
 		});
+		const nodeFlows = prePrByIssue.get(node.number) ?? [];
+		for (const f of nodeFlows) placedPrePrIds.add(f.flowId);
 		return {
 			number: node.number,
 			title: node.title,
@@ -356,6 +398,7 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			statusCategory: node.statusCategory,
 			blocked: node.blocked,
 			prs,
+			activeFlows: nodeFlows,
 			children: node.children.map(buildIssueView),
 		};
 	};
@@ -410,6 +453,8 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 		}
 	}
 
+	const unlinkedPrePrFlows = prePrFlows.filter((f) => !placedPrePrIds.has(f.flowId));
+
 	return {
 		epic: epicCfg
 			? {
@@ -429,10 +474,13 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 		milestoneGroups,
 		stackGroups,
 		otherPrs,
+		prePrFlows,
+		unlinkedPrePrFlows,
 		summary: {
 			openIssues: epic?.totalOpenIssues ?? 0,
 			openPrs: prByNum.size,
 			watchedPrs: watchedByNum.size,
+			activeFlows: activeFlows.length,
 		},
 	};
 }

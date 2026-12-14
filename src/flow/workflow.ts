@@ -1,0 +1,2409 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
+import {
+	AssistantEntry,
+	Harness,
+	LiveDoc,
+	SubmissionSettled,
+	UsageDoc,
+	configure,
+	createRegistry,
+	defineExtension,
+	defineTask,
+	defineTool,
+	section,
+	type ConversationId,
+	type Extension,
+	type LiveState,
+	type Storage,
+	type TaskId,
+	type TaskRuntime,
+	type Tx,
+} from "@earendil-works/pi-durable";
+import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import {
+	createBashTool,
+	createEditTool,
+	createReadTool,
+	createWriteTool,
+} from "@earendil-works/pi-durable/tools";
+import { obj, opt, str } from "@earendil-works/pi-schema";
+import {
+	classifyPrChecks,
+	createGitHubGateway,
+	isCopilotLogin,
+	type GitHubGateway,
+	type PrCheckItem,
+	type PrSnapshot,
+} from "./github.ts";
+import {
+	buildBotFixPrompt,
+	buildHumanFixPrompt,
+	buildHumanTriagePrompt,
+	buildImplementPrompt,
+	buildReviewPrompt,
+	buildSimplifyPrompt,
+	parseReviewVerdict,
+	parseSimplifyVerdict,
+	parseTriageVerdict,
+} from "./prompts.ts";
+import {
+	ControlSignal,
+	FlowLedgerDoc,
+	GateDecisionSignal,
+	HelpAnswerSignal,
+	asJson,
+	createEmptyWatermark,
+	isValidJumpPhase,
+	parseModelSpec,
+	toModelRef,
+	type BotWatermark,
+	type ControlSignalValue,
+	type FlowLedgerState,
+	type FlowSummaryRecord,
+	type GateDecisionValue,
+	type HumanFeedbackItem,
+	type JumpablePhase,
+	type PRDeliveryCheckpoint,
+	type PRDeliveryInput,
+	type PRDeliveryResult,
+	type PendingAttention,
+} from "./types.ts";
+
+export interface EngineCallbacks {
+	onLedgerUpdated?: (ledger: FlowLedgerState) => void;
+	onReportError?: (message: string) => void;
+}
+
+export interface PrFlowEngineOptions {
+	storage: Storage;
+	models: Models | (() => Models);
+	gateway?: GitHubGateway;
+	callbacks?: EngineCallbacks;
+	/** Optional clock override for deterministic tests. */
+	now?: () => number;
+}
+
+const READ_TOOL = createReadTool();
+const WRITE_TOOL = createWriteTool();
+const EDIT_TOOL = createEditTool();
+const BASH_TOOL = createBashTool();
+
+const WriterToolsExt = defineExtension({
+	name: "pr-flow-writer-tools",
+	tools: [READ_TOOL, WRITE_TOOL, EDIT_TOOL, BASH_TOOL],
+});
+
+const ReadOnlyToolsExt = defineExtension({
+	name: "pr-flow-readonly-tools",
+	tools: [READ_TOOL, BASH_TOOL],
+});
+
+/** Conversation metadata remembered in-doc via instructions tag so `ask_coordinator` knows its flowId. */
+const FLOW_MARKER_RE = /\[pr-flow:([^\]:]+):([^\]]+)\]/;
+
+function makeFlowTag(flowId: string, phase: string): string {
+	return `[pr-flow:${flowId}:${phase}]`;
+}
+
+function readOptionalFile(filePath: string, maxChars = 14_000): string | undefined {
+	try {
+		if (!fs.existsSync(filePath)) return undefined;
+		const content = fs.readFileSync(filePath, "utf8").trim();
+		if (!content) return undefined;
+		return content.length > maxChars ? `${content.slice(0, maxChars)}\n... [truncated]` : content;
+	} catch {
+		return undefined;
+	}
+}
+
+function buildContextSections(projectRoot: string): Extension {
+	const contextSection = section("project_instructions", (input) => {
+		const parts: string[] = [];
+		const globalAgents = readOptionalFile(path.join(os.homedir(), ".pi", "agent", "AGENTS.md"), 8_000);
+		if (globalAgents) parts.push(`## Global AGENTS.md\n${globalAgents}`);
+
+		const projectAgents = readOptionalFile(path.join(projectRoot, "AGENTS.md"), 12_000);
+		if (projectAgents) parts.push(`## Project AGENTS.md (${projectRoot})\n${projectAgents}`);
+
+		const cwd = input.agent.cwd;
+		if (cwd && path.resolve(cwd) !== path.resolve(projectRoot)) {
+			const wtAgents = readOptionalFile(path.join(cwd, "AGENTS.md"), 6_000);
+			if (wtAgents) parts.push(`## Worktree AGENTS.md (${cwd})\n${wtAgents}`);
+		}
+
+		const ponytail = readOptionalFile(
+			path.join(os.homedir(), ".pi", "agent", "skills", "ponytail", "SKILL.md"),
+			6_000,
+		);
+		if (ponytail) parts.push(`## Review & Simplicity Standard (ponytail)\n${ponytail}`);
+
+		return parts.length > 0 ? parts.join("\n\n") : undefined;
+	});
+
+	return defineExtension({
+		name: "pr-flow-context",
+		sections: [contextSection],
+	});
+}
+
+function createAskCoordinatorExtension(notify: () => void): Extension {
+	const AskParams = obj({
+		question: str({ description: "Crisp blocking question for the Coordinator." }),
+		context: opt(str({ description: "Short summary of what you tried and the options." })),
+	});
+
+	const askCoordinator = defineTool({
+		name: "ask_coordinator",
+		description:
+			"Park this step durably and ask the Coordinator for guidance on a blocking design decision, ambiguity, or unresolvable issue. Execution resumes seamlessly when the Coordinator replies.",
+		parameters: AskParams,
+		replay: "safe",
+		async execute(args, api, context) {
+			const sig = await api.readSignal(HelpAnswerSignal, "answer", context);
+			if (sig?.kind === "value") {
+				// Clear pending attention on wake
+				await api.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					for (const flow of Object.values(ledger.flows)) {
+						if (flow.pendingAttention?.targetTaskId === Number(api.taskId)) {
+							delete flow.pendingAttention;
+							flow.statusLine = `${flow.phase}: resumed after coordinator reply`;
+							flow.updatedAt = api.now();
+						}
+					}
+				}, context);
+				notify();
+				return {
+					output: [{ type: "text", text: `Coordinator reply:\n${sig.value.answer}` }],
+				};
+			}
+
+			// Determine flowId & phase from the conversation's instructions tag
+			const agent = await api.agent(context);
+			const marker = agent.instructions?.match(FLOW_MARKER_RE);
+			const flowId = marker?.[1] ?? "unknown";
+			const phase = marker?.[2] ?? "agent";
+
+			await api.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				const flow = ledger.flows[flowId];
+				const attentionId = `help-${api.taskId}-${api.now()}`;
+				const attention: PendingAttention = {
+					id: attentionId,
+					kind: "ask_coordinator",
+					flowId,
+					phase,
+					summary: args.question,
+					question: args.context ? `${args.question}\n\nContext:\n${args.context}` : args.question,
+					targetTaskId: Number(api.taskId),
+					askedAt: api.now(),
+				};
+				if (flow) {
+					flow.pendingAttention = attention;
+					flow.statusLine = `parked (${phase}): awaiting coordinator reply`;
+					flow.updatedAt = api.now();
+				}
+				ledger.pendingNotifications.push({
+					id: attentionId,
+					flowId,
+					kind: "attention",
+					message: [
+						`[pr-flow:${flowId}] Sub-agent in phase \`${phase}\` needs Coordinator help:`,
+						"",
+						`Question: ${args.question}`,
+						args.context ? `Context: ${args.context}` : "",
+						"",
+						`Reply with: pr_flow({ action: "reply", id: "${flowId}", message: "..." })`,
+					]
+						.filter(Boolean)
+						.join("\n"),
+					createdAt: api.now(),
+				});
+			}, context);
+			notify();
+
+			return {
+				kind: "sleep",
+				signals: [HelpAnswerSignal.key("answer")],
+				checkpoint: { flowId, phase },
+			};
+		},
+	});
+
+	return defineExtension({
+		name: "pr-flow-coordinator-bridge",
+		tools: [askCoordinator],
+	});
+}
+
+function extractAssistantText(entry: { readonly model?: readonly unknown[] } | undefined): string {
+	const msg = entry?.model?.[0] as AssistantMessage | undefined;
+	if (!msg || !Array.isArray(msg.content)) return "";
+	return msg.content
+		.filter((b): b is { type: "text"; text: string } => b.type === "text" && typeof b.text === "string")
+		.map((b) => b.text)
+		.join("\n")
+		.trim();
+}
+
+function sumUsageCost(usage: { models?: Record<string, { cost?: { total?: number } }> } | undefined): number {
+	if (!usage?.models) return 0;
+	let total = 0;
+	for (const u of Object.values(usage.models)) {
+		if (typeof u?.cost?.total === "number" && Number.isFinite(u.cost.total)) {
+			total += u.cost.total;
+		}
+	}
+	return total;
+}
+
+function stripUndefined<T>(value: T): T {
+	return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function upsertFlowInLedger(
+	ledger: FlowLedgerState,
+	input: PRDeliveryInput,
+	taskId: TaskId<PRDeliveryResult>,
+	now: number,
+	patch: Partial<FlowSummaryRecord>,
+): FlowSummaryRecord {
+	const existing = ledger.flows[input.flowId];
+	const base: FlowSummaryRecord = existing ?? {
+		flowId: input.flowId,
+		taskId: Number(taskId),
+		title: input.title,
+		repo: input.repo,
+		worktree: input.worktree,
+		branch: input.branch,
+		baseBranch: input.baseBranch,
+		...(input.issueNumber !== undefined ? { issueNumber: input.issueNumber } : {}),
+		...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
+		...(input.prUrl !== undefined ? { prUrl: input.prUrl } : {}),
+		phase: input.startPhase,
+		statusLine: input.startPhase,
+		reviewRound: 0,
+		botFixRound: 0,
+		createdAt: now,
+		updatedAt: now,
+		totalCostUsd: 0,
+	};
+	const merged = stripUndefined({ ...base, ...patch, updatedAt: now });
+	ledger.flows[input.flowId] = merged;
+	return merged;
+}
+
+function collectNewBotFeedback(snapshot: PrSnapshot, watermark: BotWatermark): HumanFeedbackItem[] {
+	const seenComments = new Set(watermark.seenCommentIds);
+	const seenIssue = new Set(watermark.seenIssueCommentIds);
+	const items: HumanFeedbackItem[] = [];
+
+	for (const thread of snapshot.threads) {
+		if (thread.isResolved || thread.isOutdated) continue;
+		const last = thread.comments.at(-1);
+		if (!last || last.actorKind !== "bot") continue;
+		if (seenComments.has(last.id)) continue;
+		items.push({
+			id: last.id,
+			kind: "review_thread",
+			author: last.author,
+			body: last.body,
+			path: thread.path,
+			line: thread.line,
+			commentId: last.databaseId,
+			threadId: thread.id,
+		});
+	}
+
+	for (const c of snapshot.issueComments) {
+		if (c.actorKind !== "bot" || seenIssue.has(c.id)) continue;
+		// Skip purely empty or badge-only noise without actionable text
+		if (c.body.trim().length < 12) continue;
+		items.push({
+			id: c.id,
+			kind: "issue_comment",
+			author: c.author,
+			body: c.body,
+			commentId: c.databaseId,
+		});
+	}
+
+	return items;
+}
+
+function collectNewHumanAndSelfFeedback(
+	snapshot: PrSnapshot,
+	watermark: BotWatermark,
+): { human: HumanFeedbackItem[]; selfOrBot: HumanFeedbackItem[] } {
+	const seenComments = new Set(watermark.seenCommentIds);
+	const seenIssue = new Set(watermark.seenIssueCommentIds);
+	const seenReviews = new Set(watermark.seenReviewIds);
+
+	const human: HumanFeedbackItem[] = [];
+	const selfOrBot: HumanFeedbackItem[] = [];
+
+	for (const thread of snapshot.threads) {
+		if (thread.isResolved || thread.isOutdated) continue;
+		const last = thread.comments.at(-1);
+		if (!last || seenComments.has(last.id)) continue;
+		const item: HumanFeedbackItem = {
+			id: last.id,
+			kind: "review_thread",
+			author: last.author,
+			body: last.body,
+			path: thread.path,
+			line: thread.line,
+			commentId: last.databaseId,
+			threadId: thread.id,
+		};
+		if (last.actorKind === "human") human.push(item);
+		else selfOrBot.push(item);
+	}
+
+	for (const review of snapshot.reviews) {
+		if (seenReviews.has(review.id)) continue;
+		if (!review.body.trim()) continue;
+		const item: HumanFeedbackItem = {
+			id: review.id,
+			kind: "review_body",
+			author: review.author,
+			body: review.body,
+			reviewId: review.id,
+		};
+		if (review.actorKind === "human") human.push(item);
+		else if (review.actorKind === "self") selfOrBot.push(item);
+	}
+
+	for (const c of snapshot.issueComments) {
+		if (seenIssue.has(c.id) || !c.body.trim()) continue;
+		const item: HumanFeedbackItem = {
+			id: c.id,
+			kind: "issue_comment",
+			author: c.author,
+			body: c.body,
+			commentId: c.databaseId,
+		};
+		if (c.actorKind === "human") human.push(item);
+		else selfOrBot.push(item);
+	}
+
+	return { human, selfOrBot };
+}
+
+function markItemsSeen(watermark: BotWatermark, items: readonly HumanFeedbackItem[]): BotWatermark {
+	const next: BotWatermark = {
+		...watermark,
+		seenReviewIds: [...watermark.seenReviewIds],
+		seenCommentIds: [...watermark.seenCommentIds],
+		seenIssueCommentIds: [...watermark.seenIssueCommentIds],
+	};
+	for (const item of items) {
+		if (item.kind === "review_thread" && !next.seenCommentIds.includes(item.id)) {
+			next.seenCommentIds.push(item.id);
+		} else if (item.kind === "issue_comment" && !next.seenIssueCommentIds.includes(item.id)) {
+			next.seenIssueCommentIds.push(item.id);
+		} else if (item.kind === "review_body" && !next.seenReviewIds.includes(item.id)) {
+			next.seenReviewIds.push(item.id);
+		}
+	}
+	return next;
+}
+
+function markAllSnapshotNoiseSeen(snapshot: PrSnapshot, watermark: BotWatermark): BotWatermark {
+	const next: BotWatermark = {
+		...watermark,
+		lastSha: snapshot.headRefOid,
+		seenReviewIds: [...watermark.seenReviewIds],
+		seenCommentIds: [...watermark.seenCommentIds],
+		seenIssueCommentIds: [...watermark.seenIssueCommentIds],
+	};
+	for (const r of snapshot.reviews) {
+		if (isCopilotLogin(r.author)) {
+			if (r.commitOid === snapshot.headRefOid) {
+				next.copilotReviewedForSha = snapshot.headRefOid;
+			}
+			if (
+				next.copilotRequestedForSha &&
+				(r.commitOid === next.copilotRequestedForSha || r.commitOid === snapshot.headRefOid)
+			) {
+				next.copilotCompleted = true;
+			}
+		}
+		if (r.actorKind === "bot" && !next.seenReviewIds.includes(r.id)) {
+			next.seenReviewIds.push(r.id);
+		}
+	}
+	return next;
+}
+
+/**
+ * Build the `PRDeliveryTask` durable state machine.
+ *
+ * State transitions:
+ *   implement -> simplify <-> review (max N rounds) -> open_draft
+ *     -> bot_review_loop <-> bot_fix -> awaiting_ready_ack (YOUR GATE)
+ *     -> ready_for_human -> human_review_loop <-> (triage | human_fix | awaiting_human_decision)
+ *     -> done
+ *
+ * Any LLM step runs in a fresh owned conversation and parks via `SubmissionSettled`;
+ * any phase can be interrupted cleanly via `ControlSignal` (`pause` | `resume` | `jump`).
+ */
+export function createPRDeliveryTask(params: {
+	gateway: GitHubGateway;
+	contextExt: Extension;
+	coordExt: Extension;
+	notify: () => void;
+}) {
+	const { gateway, contextExt, coordExt, notify } = params;
+
+	async function startAgentStep(
+		taskId: TaskId<PRDeliveryResult>,
+		input: PRDeliveryInput,
+		cp: PRDeliveryCheckpoint,
+		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
+		context: Context,
+		opts: {
+			step: NonNullable<PRDeliveryCheckpoint["waitStep"]>;
+			modelSpec: string;
+			readOnly: boolean;
+			prompt: string;
+			statusLine: string;
+			returnPhase?: "bot_review_loop" | "human_review_loop";
+		},
+	): Promise<void> {
+		const seq = cp.seq + 1;
+		const signalKey = `sub-${seq}`;
+		const controlKey = `ctl-${seq}`;
+		const requestId = `pr-flow-${input.flowId}-step-${seq}`;
+		const parsed = parseModelSpec(opts.modelSpec);
+		const toolsExt = opts.readOnly ? ReadOnlyToolsExt : WriterToolsExt;
+		const extensions: Extension[] = opts.readOnly
+			? [toolsExt, contextExt, coordExt]
+			: [toolsExt, contextExt, coordExt];
+
+		// Memoize child conversation ID so crash-replay reuses the exact conversation & requestId
+		let convId = await runtime.memo<number>(`conv.${seq}`, context);
+		if (convId === undefined) {
+			let createdId: number | undefined;
+			await runtime.commit(async (tx) => {
+				const created = await tx.createConversation({
+					ownership: { kind: "task", taskId },
+				});
+				await configure(tx, created.id, {
+					model: toModelRef(parsed),
+					thinkingLevel: parsed.thinkingLevel,
+					cwd: input.worktree,
+					maxTurns: input.maxTurnsPerStep,
+					extensions,
+					instructions: makeFlowTag(input.flowId, opts.step),
+				});
+				createdId = Number(created.id);
+				return undefined;
+			}, context);
+			convId = await runtime.memo(`conv.${seq}`, createdId!, context);
+		}
+
+		const conv = await runtime.conversation(convId as ConversationId, context);
+		if (!conv) {
+			throw new Error(`Owned conversation ${convId} vanished for flow ${input.flowId}`);
+		}
+
+		await conv.submit(
+			{
+				type: "input",
+				content: opts.prompt,
+				requestId,
+				notify: { taskId, key: signalKey },
+			},
+			context,
+		);
+
+		const nextCp = stripUndefined<PRDeliveryCheckpoint>({
+			...cp,
+			phase: "wait_agent",
+			seq,
+			waitStep: opts.step,
+			waitConversationId: convId as ConversationId,
+			waitSignalKey: signalKey,
+			...(opts.returnPhase ? { waitReturnPhase: opts.returnPhase } : {}),
+		});
+
+		await runtime.commit(async (tx) => {
+			const ledger = await tx.doc(FlowLedgerDoc);
+			upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+				phase: opts.step,
+				statusLine: opts.statusLine,
+				reviewRound: nextCp.reviewRound,
+				botFixRound: nextCp.botFixRound,
+				prNumber: nextCp.prNumber,
+				prUrl: nextCp.prUrl,
+				activeConversationId: convId,
+				lastConversationId: convId,
+				stepStartedAt: runtime.now(),
+				controlKey,
+				gateKey: undefined,
+				pendingAttention: undefined,
+			});
+			return {
+				status: "sleeping",
+				signals: [SubmissionSettled.key(signalKey), ControlSignal.key(controlKey)],
+				checkpoint: nextCp,
+			};
+		}, context);
+		notify();
+	}
+
+	async function handleControlIfPresent(
+		taskId: TaskId<PRDeliveryResult>,
+		input: PRDeliveryInput,
+		cp: PRDeliveryCheckpoint,
+		controlKey: string,
+		resumeFallback: JumpablePhase,
+		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
+		context: Context,
+		activeConvId?: ConversationId,
+	): Promise<boolean> {
+		const sig = await runtime.readSignal(ControlSignal, controlKey, context);
+		if (sig?.kind !== "value") return false;
+		const cmd: ControlSignalValue = sig.value;
+
+		if (activeConvId !== undefined) {
+			const conv = await runtime.conversation(activeConvId, context);
+			if (conv) await conv.abort(context);
+		}
+
+		const nextSeq = cp.seq + 1;
+		const nextCtlKey = `ctl-${nextSeq}`;
+
+		if (cmd.command === "pause") {
+			const pausedCp = stripUndefined<PRDeliveryCheckpoint>({
+				...cp,
+				phase: "paused",
+				seq: nextSeq,
+				resumePhase: resumeFallback,
+				waitStep: undefined,
+				waitConversationId: undefined,
+				waitSignalKey: undefined,
+			});
+			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+					phase: "paused",
+					statusLine: `paused (resume -> ${resumeFallback})`,
+					activeConversationId: undefined,
+					controlKey: nextCtlKey,
+					gateKey: undefined,
+					pendingAttention: undefined,
+				});
+				return {
+					status: "sleeping",
+					signals: [ControlSignal.key(nextCtlKey)],
+					checkpoint: pausedCp,
+				};
+			}, context);
+			notify();
+			return true;
+		}
+
+		if (cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)) {
+			const target = cmd.phase;
+			const jumpedCp = stripUndefined<PRDeliveryCheckpoint>({
+				...cp,
+				phase: target,
+				seq: nextSeq,
+				...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
+				...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
+				...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),
+				waitStep: undefined,
+				waitConversationId: undefined,
+				waitSignalKey: undefined,
+			});
+			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+					phase: target,
+					statusLine: `jumped to ${target}`,
+					prNumber: jumpedCp.prNumber,
+					prUrl: jumpedCp.prUrl,
+					activeConversationId: undefined,
+					controlKey: undefined,
+					gateKey: undefined,
+					pendingAttention: undefined,
+				});
+				return { status: "running", checkpoint: jumpedCp };
+			}, context);
+			notify();
+			return true;
+		}
+
+		return false;
+	}
+
+	async function parkForAttention(
+		taskId: TaskId<PRDeliveryResult>,
+		input: PRDeliveryInput,
+		cp: PRDeliveryCheckpoint,
+		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
+		context: Context,
+		opts: {
+			targetPhase: "awaiting_ready_ack" | "awaiting_human_decision";
+			kind: PendingAttention["kind"];
+			statusLine: string;
+			summary: string;
+			draftReply?: string;
+			notificationText: string;
+			retryPhase?: JumpablePhase;
+			pendingFeedback?: HumanFeedbackItem[];
+			error?: string;
+		},
+	): Promise<void> {
+		const seq = cp.seq + 1;
+		const gateKey = `gate-${seq}`;
+		const controlKey = `ctl-${seq}`;
+		const attentionId = `${opts.kind}-${input.flowId}-${seq}`;
+
+		const nextCp = stripUndefined<PRDeliveryCheckpoint>({
+			...cp,
+			phase: opts.targetPhase,
+			seq,
+			pendingSummary: opts.summary,
+			pendingDraftReply: opts.draftReply,
+			pendingFeedback: opts.pendingFeedback,
+			pendingError: opts.error,
+			pendingRetryPhase: opts.retryPhase,
+			waitStep: undefined,
+			waitConversationId: undefined,
+			waitSignalKey: undefined,
+		});
+
+		await runtime.commit(async (tx) => {
+			const ledger = await tx.doc(FlowLedgerDoc);
+			const primary = opts.pendingFeedback?.[0];
+			upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+				phase: opts.targetPhase,
+				statusLine: opts.statusLine,
+				prNumber: nextCp.prNumber,
+				prUrl: nextCp.prUrl,
+				lastSummary: nextCp.lastSummary,
+				lastDiffStat: nextCp.lastDiffStat,
+				activeConversationId: undefined,
+				controlKey,
+				gateKey,
+				pendingAttention: {
+					id: attentionId,
+					kind: opts.kind,
+					flowId: input.flowId,
+					phase: opts.targetPhase,
+					summary: opts.summary,
+					draftReply: opts.draftReply,
+					commentId: primary?.commentId,
+					threadId: primary?.threadId,
+					isIssueComment: primary?.kind === "issue_comment",
+					askedAt: runtime.now(),
+				},
+			});
+			ledger.pendingNotifications.push({
+				id: attentionId,
+				flowId: input.flowId,
+				kind: opts.kind === "ready_for_human_gate" ? "milestone" : "attention",
+				message: opts.notificationText,
+				createdAt: runtime.now(),
+			});
+			return {
+				status: "sleeping",
+				signals: [GateDecisionSignal.key(gateKey), ControlSignal.key(controlKey)],
+				checkpoint: nextCp,
+			};
+		}, context);
+		notify();
+	}
+
+	return defineTask<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult>({
+		name: "pr_flow.delivery",
+		version: 1,
+		initial: (input) => ({
+			phase: input.startPhase,
+			seq: 0,
+			...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
+			...(input.prUrl !== undefined ? { prUrl: input.prUrl } : {}),
+			...(input.prNodeId !== undefined ? { prNodeId: input.prNodeId } : {}),
+			reviewRound: 0,
+			botFixRound: 0,
+			watermark: createEmptyWatermark(),
+		}),
+
+		phases: {
+			implement: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				await startAgentStep(task.id, task.input, cp, runtime, context, {
+					step: "implement",
+					modelSpec: task.input.models.implement,
+					readOnly: false,
+					prompt: buildImplementPrompt(task.input, cp.revisionNote),
+					statusLine: "implementing task",
+				});
+			},
+
+			simplify: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const nextRound = cp.reviewRound + 1;
+				const updatedCp: PRDeliveryCheckpoint = { ...cp, reviewRound: nextRound };
+				await startAgentStep(task.id, task.input, updatedCp, runtime, context, {
+					step: "simplify",
+					modelSpec: task.input.models.simplify,
+					readOnly: false,
+					prompt: buildSimplifyPrompt(task.input, nextRound, cp.lastReviewFeedback),
+					statusLine: `simplifying (round ${nextRound}/${task.input.maxReviewRounds})`,
+				});
+			},
+
+			review: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const round = Math.max(1, cp.reviewRound);
+				await startAgentStep(task.id, task.input, cp, runtime, context, {
+					step: "review",
+					modelSpec: task.input.models.review,
+					readOnly: true,
+					prompt: buildReviewPrompt(task.input, round, cp.lastSummary),
+					statusLine: `reviewing diff (round ${round}/${task.input.maxReviewRounds})`,
+				});
+			},
+
+			wait_agent: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const step = cp.waitStep ?? "implement";
+				const ctlKey = `ctl-${cp.seq}`;
+				const fallbackPhase: JumpablePhase =
+					step === "bot_fix" || step === "revise"
+						? (cp.waitReturnPhase ?? "bot_review_loop")
+						: step === "human_triage" || step === "human_fix"
+							? "human_review_loop"
+							: step;
+
+				if (
+					await handleControlIfPresent(
+						task.id,
+						task.input,
+						cp,
+						ctlKey,
+						fallbackPhase,
+						runtime,
+						context,
+						cp.waitConversationId,
+					)
+				) {
+					return;
+				}
+
+				const settledSig = cp.waitSignalKey
+					? await runtime.readSignal(SubmissionSettled, cp.waitSignalKey, context)
+					: undefined;
+
+				if (settledSig?.kind !== "value") {
+					// Defensive re-sleep if woken unexpectedly
+					await runtime.commit(
+						() => ({
+							status: "sleeping",
+							signals: [
+								...(cp.waitSignalKey ? [SubmissionSettled.key(cp.waitSignalKey)] : []),
+								ControlSignal.key(ctlKey),
+							],
+							checkpoint: cp,
+						}),
+						context,
+					);
+					return;
+				}
+
+				// Accumulate step cost from child conversation usage doc
+				let stepCost = 0;
+				if (cp.waitConversationId !== undefined) {
+					const usage = await runtime.snapshot(UsageDoc, cp.waitConversationId, context);
+					stepCost = sumUsageCost(usage);
+				}
+
+				const settled = settledSig.value;
+				if (settled.status !== "done" || settled.type !== "input") {
+					const reason =
+						settled.status === "unanswered"
+							? `${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`
+							: "submission did not complete";
+					await parkForAttention(task.id, task.input, cp, runtime, context, {
+						targetPhase: "awaiting_human_decision",
+						kind: "stuck_or_failed",
+						statusLine: `failed in ${step}: ${reason}`,
+						summary: `Step \`${step}\` ended without an answer: ${reason}`,
+						error: reason,
+						retryPhase: fallbackPhase,
+						notificationText: [
+							`[pr-flow:${task.input.flowId}] Step \`${step}\` did not finish cleanly: ${reason}`,
+							`Reply with \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "retry", message: "optional guidance" })\` or jump phases via \`pr_flow({ action: "control", ... })\`.`,
+						].join("\n"),
+					});
+					return;
+				}
+
+				let answerEntry: { readonly model?: readonly unknown[] } | undefined;
+				await runtime.commit(
+					async (tx) => {
+						const ledger = await tx.doc(FlowLedgerDoc);
+						const existing = ledger.flows[task.input.flowId];
+						if (existing) {
+							existing.totalCostUsd = Number((existing.totalCostUsd + stepCost).toFixed(4));
+							delete existing.activeConversationId;
+							existing.updatedAt = runtime.now();
+						}
+						answerEntry = await tx.entry(AssistantEntry, settled.answer);
+						return undefined;
+					},
+					context,
+				);
+				const answerText = extractAssistantText(answerEntry);
+
+				const baseNext = stripUndefined<PRDeliveryCheckpoint>({
+					...cp,
+					waitStep: undefined,
+					waitConversationId: undefined,
+					waitSignalKey: undefined,
+					revisionNote: undefined,
+				});
+
+				if (step === "implement") {
+					const nextPhase = task.input.simplify ? "simplify" : "open_draft";
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: { ...baseNext, phase: nextPhase, lastSummary: answerText.slice(0, 2000) },
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (step === "simplify") {
+					const parsed = parseSimplifyVerdict(answerText);
+					// Always run reviewer on round 1 or whenever simplifier made changes
+					const nextPhase = cp.reviewRound <= 1 || parsed.verdict === "UPDATED" ? "review" : "open_draft";
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								...baseNext,
+								phase: nextPhase,
+								lastSummary: parsed.summary,
+								lastReviewFeedback: undefined,
+							},
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (step === "review") {
+					const parsed = parseReviewVerdict(answerText);
+					if (parsed.verdict === "HAPPY") {
+						await runtime.commit(
+							() => ({
+								status: "running",
+								checkpoint: { ...baseNext, phase: "open_draft", lastReviewFeedback: undefined },
+							}),
+							context,
+						);
+						return;
+					}
+					if (cp.reviewRound < task.input.maxReviewRounds) {
+						await runtime.commit(
+							() => ({
+								status: "running",
+								checkpoint: { ...baseNext, phase: "simplify", lastReviewFeedback: parsed.summary },
+							}),
+							context,
+						);
+						return;
+					}
+					// Exhausted review rounds with unresolved findings — escalate instead of silently opening Draft PR!
+					await parkForAttention(task.id, task.input, baseNext, runtime, context, {
+						targetPhase: "awaiting_human_decision",
+						kind: "stuck_or_failed",
+						statusLine: `review still flagged issues after ${cp.reviewRound} rounds`,
+						summary: `Reviewer still requested changes after ${cp.reviewRound}/${task.input.maxReviewRounds} rounds:\n\n${parsed.summary}`,
+						retryPhase: "open_draft",
+						notificationText: [
+							`[pr-flow:${task.input.flowId}] Pre-PR review still has findings after ${cp.reviewRound} rounds:`,
+							"",
+							parsed.summary.slice(0, 1200),
+							"",
+							`Options: \`decision: "approve"\` (proceed to open Draft PR as-is) or \`decision: "revise"\` (with guidance to fix).`,
+						].join("\n"),
+					});
+					return;
+				}
+
+				if (step === "bot_fix" || step === "revise") {
+					const target = cp.waitReturnPhase ?? "bot_review_loop";
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 2000) },
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (step === "human_fix") {
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: { ...baseNext, phase: "human_review_loop", lastSummary: answerText.slice(0, 2000) },
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (step === "human_triage") {
+					const triaged = parseTriageVerdict(answerText);
+					const feedback = cp.pendingFeedback ?? [];
+					if (triaged.classification === "SIMPLE_NIT" && cp.prNumber !== undefined) {
+						const markedWatermark = markItemsSeen(cp.watermark, feedback);
+						const fixCp: PRDeliveryCheckpoint = {
+							...baseNext,
+							watermark: markedWatermark,
+							pendingFeedback: undefined,
+						};
+						await startAgentStep(task.id, task.input, fixCp, runtime, context, {
+							step: "human_fix",
+							modelSpec: task.input.models.fix,
+							readOnly: false,
+							prompt: buildHumanFixPrompt({
+								input: task.input,
+								prNumber: cp.prNumber,
+								reason: "Simple human review nit",
+								feedback,
+							}),
+							statusLine: `auto-fixing simple nit on PR #${cp.prNumber}`,
+							returnPhase: "human_review_loop",
+						});
+						return;
+					}
+
+					// Substantial human feedback — PARK WITHOUT POSTING ANYTHING TO GITHUB!
+					await parkForAttention(task.id, task.input, baseNext, runtime, context, {
+						targetPhase: "awaiting_human_decision",
+						kind: "human_feedback",
+						statusLine: `parked: human review feedback on PR #${cp.prNumber ?? "?"}`,
+						summary: triaged.summary,
+						draftReply: triaged.draftReply,
+						pendingFeedback: feedback,
+						retryPhase: "human_review_loop",
+						notificationText: [
+							`[pr-flow:${task.input.flowId}] Substantial human feedback on PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) — parked (nothing posted to GitHub):`,
+							"",
+							"Summary:",
+							triaged.summary,
+							"",
+							"Proposed draft reply:",
+							triaged.draftReply || "(none drafted)",
+							"",
+							`Reply with \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "reply" | "revise" | "ignore", message: "..." })\`.`,
+						].join("\n"),
+					});
+				}
+			},
+
+			open_draft: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
+				const opened = await gateway.openDraftPr({
+					repo: task.input.repo,
+					worktree: task.input.worktree,
+					branch: task.input.branch,
+					baseBranch: task.input.baseBranch,
+					defaultBranch: task.input.defaultBranch,
+					title: task.input.title,
+					summary: cp.lastSummary ?? task.input.task,
+					issueNumber: task.input.issueNumber,
+					prConfig: task.input.prConfig,
+				});
+
+				if (task.input.hooks.afterOpenDraft) {
+					await gateway.runHook(task.input.hooks.afterOpenDraft, task.input.worktree, {
+						PR_FLOW_ID: task.input.flowId,
+						PR_FLOW_PR_NUMBER: String(opened.number),
+						PR_FLOW_PR_URL: opened.url,
+						PR_FLOW_BRANCH: task.input.branch,
+					});
+				}
+
+				const nextCp: PRDeliveryCheckpoint = {
+					...cp,
+					phase: "bot_review_loop",
+					prNumber: opened.number,
+					prUrl: opened.url,
+					prNodeId: opened.nodeId,
+					lastDiffStat: diffStat,
+				};
+
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+						phase: "bot_review_loop",
+						prNumber: opened.number,
+						prUrl: opened.url,
+						lastDiffStat: diffStat,
+						statusLine: `Draft PR #${opened.number} opened — watching CI & bots`,
+					});
+					return { status: "running", checkpoint: nextCp };
+				}, context);
+				notify();
+			},
+
+			bot_review_loop: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const ctlKey = `ctl-${cp.seq}`;
+				if (
+					await handleControlIfPresent(task.id, task.input, cp, ctlKey, "bot_review_loop", runtime, context)
+				) {
+					return;
+				}
+
+				if (cp.prNumber === undefined) {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: "open_draft" } }),
+						context,
+					);
+					return;
+				}
+
+				const snapshot = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+				if (snapshot.state === "MERGED") {
+					await runtime.commit(() => ({ status: "running", checkpoint: { ...cp, phase: "done" } }), context);
+					return;
+				}
+
+				let wm = markAllSnapshotNoiseSeen(snapshot, cp.watermark);
+				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
+				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks);
+				const botFeedback = collectNewBotFeedback(snapshot, wm);
+
+				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
+				const hasNewCiFailure =
+					checks.state === "failure" && wm.seenFailedSha !== snapshot.headRefOid;
+
+				if (hasNewCiFailure || botFeedback.length > 0) {
+					const nextFixRound = cp.botFixRound + 1;
+					if (nextFixRound > task.input.maxBotFixRounds) {
+						await parkForAttention(task.id, task.input, { ...cp, watermark: wm }, runtime, context, {
+							targetPhase: "awaiting_human_decision",
+							kind: "stuck_or_failed",
+							statusLine: `bot/CI fix cap (${task.input.maxBotFixRounds}) reached on PR #${snapshot.number}`,
+							summary: `Reached maxBotFixRounds (${task.input.maxBotFixRounds}) on Draft PR #${snapshot.number}. Failing checks: ${checks.failedChecks.map((c) => c.name).join(", ") || "none"}. Open bot items: ${botFeedback.length}.`,
+							retryPhase: "bot_review_loop",
+							notificationText: [
+								`[pr-flow:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
+								checks.failedChecks.length
+									? `Failing checks: ${checks.failedChecks.map((c) => c.name).join(", ")}`
+									: "",
+								botFeedback.length ? `Unresolved bot comments: ${botFeedback.length}` : "",
+								`Reply with \`decision: "revise"\` (guidance), \`decision: "approve"\` (move to Ready gate anyway), or pause/inspect.`,
+							]
+								.filter(Boolean)
+								.join("\n"),
+						});
+						return;
+					}
+
+					wm = markItemsSeen(wm, botFeedback);
+					if (hasNewCiFailure) wm.seenFailedSha = snapshot.headRefOid;
+
+					const fixCp: PRDeliveryCheckpoint = {
+						...cp,
+						prNodeId: snapshot.id,
+						prUrl: snapshot.url,
+						botFixRound: nextFixRound,
+						watermark: wm,
+					};
+
+					await startAgentStep(task.id, task.input, fixCp, runtime, context, {
+						step: "bot_fix",
+						modelSpec: task.input.models.fix,
+						readOnly: false,
+						prompt: buildBotFixPrompt({
+							input: task.input,
+							prNumber: snapshot.number,
+							failedChecks: hasNewCiFailure ? checks.failedChecks : [],
+							botFeedback,
+							round: nextFixRound,
+						}),
+						statusLine: `fixing CI/bots on Draft PR #${snapshot.number} (round ${nextFixRound})`,
+						returnPhase: "bot_review_loop",
+					});
+					return;
+				}
+
+				// 2. CI is green -> request Copilot review once per draft milestone if configured
+				const copilotEffort = task.input.prConfig.copilotReview;
+				const copilotAlreadyReviewed = Boolean(
+					wm.copilotCompleted || wm.copilotReviewedForSha === snapshot.headRefOid,
+				);
+				if (
+					checks.state === "success" &&
+					copilotEffort !== false &&
+					!copilotAlreadyReviewed &&
+					!wm.copilotRequestedForSha
+				) {
+					await gateway.requestCopilotReview(snapshot.id, copilotEffort);
+					wm = { ...wm, copilotRequestedForSha: snapshot.headRefOid };
+				}
+
+				// 3. Ready for Lena's Ready-for-Human gate when CI is green + Copilot completed (or disabled) + no unresolved bot threads
+				const unresolvedBotThreads = snapshot.threads.filter(
+					(t) => !t.isResolved && !t.isOutdated && t.comments.at(-1)?.actorKind === "bot",
+				);
+				const copilotSatisfied = copilotEffort === false || copilotAlreadyReviewed;
+
+				if (checks.state === "success" && copilotSatisfied && unresolvedBotThreads.length === 0) {
+					const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
+					await parkForAttention(
+						task.id,
+						task.input,
+						{ ...cp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
+						runtime,
+						context,
+						{
+							targetPhase: "awaiting_ready_ack",
+							kind: "ready_for_human_gate",
+							statusLine: `Draft PR #${snapshot.number} clean — awaiting your Ready-for-Review gate`,
+							summary: `Draft PR #${snapshot.number} (${snapshot.url}) is green: local simplify/review passed, CI green (${checks.totalChecks} checks), ${copilotEffort === false ? "Copilot disabled" : `Copilot ${copilotEffort} clean`}.`,
+							notificationText: [
+								`[pr-flow:${task.input.flowId}] Draft PR #${snapshot.number} is ready for your Ready-for-Human-Review gate!`,
+								`URL: ${snapshot.url}`,
+								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
+								`Diff stat:\n${diffStat}`,
+								"",
+								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", message: "go" })`,
+								`Or request tweaks first: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "revise", message: "..." })`,
+							].join("\n"),
+						},
+					);
+					return;
+				}
+
+				// 4. Otherwise sleep durably and poll again
+				const nextSeq = cp.seq + 1;
+				const nextCtl = `ctl-${nextSeq}`;
+				const delayMs = checks.state === "pending" ? task.input.pollActiveMs : task.input.pollQuietMs;
+				const statusMsg =
+					checks.state === "pending"
+						? `Draft PR #${snapshot.number}: waiting on CI (${checks.pendingCount} pending)`
+						: !copilotSatisfied
+							? `Draft PR #${snapshot.number}: CI green, waiting for Copilot review`
+							: `Draft PR #${snapshot.number}: ${unresolvedBotThreads.length} bot thread(s) open`;
+
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+						phase: "bot_review_loop",
+						prNumber: snapshot.number,
+						prUrl: snapshot.url,
+						statusLine: statusMsg,
+						controlKey: nextCtl,
+					});
+					return {
+						status: "sleeping",
+						until: runtime.now() + delayMs,
+						signals: [ControlSignal.key(nextCtl)],
+						checkpoint: { ...cp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: wm },
+					};
+				}, context);
+				notify();
+			},
+
+			awaiting_ready_ack: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const ctlKey = `ctl-${cp.seq}`;
+				if (
+					await handleControlIfPresent(task.id, task.input, cp, ctlKey, "awaiting_ready_ack", runtime, context)
+				) {
+					return;
+				}
+
+				const gateKey = `gate-${cp.seq}`;
+				const sig = await runtime.readSignal(GateDecisionSignal, gateKey, context);
+				if (sig?.kind !== "value") {
+					// If entered directly (e.g. startPhase/jump), register fresh gateKey & attention in ledger
+					const ledgerSnap = await runtime.snapshot(FlowLedgerDoc, context);
+					const flowSnap = ledgerSnap?.flows[task.input.flowId];
+					if (flowSnap?.gateKey !== gateKey) {
+						await parkForAttention(task.id, task.input, cp, runtime, context, {
+							targetPhase: "awaiting_ready_ack",
+							kind: "ready_for_human_gate",
+							statusLine: `PR #${cp.prNumber ?? "?"} awaiting your Ready-for-Review gate`,
+							summary: cp.pendingSummary ?? `PR #${cp.prNumber ?? "?"} is waiting for your Ready-for-Review approval.`,
+							notificationText: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is waiting at the Ready-for-Review gate. Approve via \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve" })\`.`,
+						});
+						return;
+					}
+					await runtime.commit(
+						() => ({
+							status: "sleeping",
+							signals: [GateDecisionSignal.key(gateKey), ControlSignal.key(ctlKey)],
+							checkpoint: cp,
+						}),
+						context,
+					);
+					return;
+				}
+
+				const decision: GateDecisionValue = sig.value;
+				if (decision.decision === "approve") {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: "ready_for_human" } }),
+						context,
+					);
+					return;
+				}
+
+				if (decision.decision === "revise" && cp.prNumber !== undefined) {
+					const resetWm: BotWatermark = {
+						...cp.watermark,
+						copilotRequestedForSha: undefined,
+						copilotCompleted: false,
+					};
+					await startAgentStep(task.id, task.input, { ...cp, watermark: resetWm }, runtime, context, {
+						step: "revise",
+						modelSpec: task.input.models.fix,
+						readOnly: false,
+						prompt: buildHumanFixPrompt({
+							input: task.input,
+							prNumber: cp.prNumber,
+							reason: "Author requested changes before marking PR ready for human review",
+							extraGuidance: decision.message ?? "Address the requested tweaks.",
+						}),
+						statusLine: `applying your tweaks on Draft PR #${cp.prNumber}`,
+						returnPhase: "bot_review_loop",
+					});
+					return;
+				}
+
+				// Fallback: re-enter bot_review_loop
+				await runtime.commit(
+					() => ({ status: "running", checkpoint: { ...cp, phase: "bot_review_loop" } }),
+					context,
+				);
+			},
+
+			ready_for_human: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				if (cp.prNumber === undefined) {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: "open_draft" } }),
+						context,
+					);
+					return;
+				}
+
+				if (task.input.hooks.beforeReady) {
+					await gateway.runHook(task.input.hooks.beforeReady, task.input.worktree, {
+						PR_FLOW_ID: task.input.flowId,
+						PR_FLOW_PR_NUMBER: String(cp.prNumber),
+						PR_FLOW_PR_URL: cp.prUrl ?? "",
+						PR_FLOW_BRANCH: task.input.branch,
+					});
+				}
+
+				const readyRes = await gateway.markPrReady({
+					repo: task.input.repo,
+					prNumber: cp.prNumber,
+					issueNumber: task.input.issueNumber,
+					prConfig: task.input.prConfig,
+				});
+
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+						phase: "human_review_loop",
+						statusLine: `PR #${cp.prNumber} in human review${readyRes.notes.length ? ` (${readyRes.notes[0]})` : ""}`,
+						pendingAttention: undefined,
+						gateKey: undefined,
+					});
+					return { status: "running", checkpoint: { ...cp, phase: "human_review_loop" } };
+				}, context);
+				notify();
+			},
+
+			human_review_loop: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const ctlKey = `ctl-${cp.seq}`;
+				if (
+					await handleControlIfPresent(task.id, task.input, cp, ctlKey, "human_review_loop", runtime, context)
+				) {
+					return;
+				}
+
+				if (cp.prNumber === undefined) {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: "open_draft" } }),
+						context,
+					);
+					return;
+				}
+
+				const snapshot = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+				if (snapshot.state === "MERGED") {
+					await runtime.commit(
+						() => ({ status: "running", checkpoint: { ...cp, phase: "done", prUrl: snapshot.url } }),
+						context,
+					);
+					return;
+				}
+				if (snapshot.state === "CLOSED") {
+					await runtime.commit(async (tx) => {
+						const ledger = await tx.doc(FlowLedgerDoc);
+						upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+							phase: "aborted",
+							statusLine: `PR #${snapshot.number} was closed without merge`,
+							completedAt: runtime.now(),
+						});
+						return {
+							status: "terminal",
+							outcome: {
+								status: "aborted",
+								reason: "pr_closed",
+								result: { flowId: task.input.flowId, status: "aborted", prNumber: snapshot.number, prUrl: snapshot.url },
+							},
+						};
+					}, context);
+					notify();
+					return;
+				}
+
+				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
+				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks);
+				const mqEjected = Boolean(cp.watermark.wasInMergeQueue && !snapshot.inMergeQueue);
+				let wm: BotWatermark = {
+					...cp.watermark,
+					lastSha: snapshot.headRefOid,
+					wasInMergeQueue: snapshot.inMergeQueue,
+				};
+
+				const { human, selfOrBot } = collectNewHumanAndSelfFeedback(snapshot, wm);
+				const hasNewCiFailure = checks.state === "failure" && wm.seenFailedSha !== snapshot.headRefOid;
+				const hasConflict =
+					snapshot.mergeable === "CONFLICTING" && wm.conflictNotifiedForSha !== snapshot.headRefOid;
+
+				// 1. Auto-handle CI failure, merge conflict, merge-queue ejection, or author/bot comment
+				if (hasNewCiFailure || hasConflict || mqEjected || selfOrBot.length > 0) {
+					wm = markItemsSeen(wm, selfOrBot);
+					if (hasNewCiFailure) wm.seenFailedSha = snapshot.headRefOid;
+					if (hasConflict) wm.conflictNotifiedForSha = snapshot.headRefOid;
+
+					const reasons = [
+						hasNewCiFailure ? "CI failure" : "",
+						hasConflict ? "merge conflict" : "",
+						mqEjected ? "merge-queue ejection" : "",
+						selfOrBot.length ? `${selfOrBot.length} author/bot comment(s)` : "",
+					]
+						.filter(Boolean)
+						.join(" + ");
+
+					await startAgentStep(
+						task.id,
+						task.input,
+						{ ...cp, prUrl: snapshot.url, watermark: wm },
+						runtime,
+						context,
+						{
+							step: "human_fix",
+							modelSpec: task.input.models.fix,
+							readOnly: false,
+							prompt: buildHumanFixPrompt({
+								input: task.input,
+								prNumber: snapshot.number,
+								reason: reasons,
+								failedChecks: hasNewCiFailure ? checks.failedChecks : [],
+								feedback: selfOrBot,
+							}),
+							statusLine: `auto-handling ${reasons} on PR #${snapshot.number}`,
+							returnPhase: "human_review_loop",
+						},
+					);
+					return;
+				}
+
+				// 2. New human feedback -> read-only triage (SIMPLE_NIT vs SUBSTANTIAL)
+				if (human.length > 0) {
+					await startAgentStep(
+						task.id,
+						task.input,
+						{ ...cp, prUrl: snapshot.url, watermark: wm, pendingFeedback: human },
+						runtime,
+						context,
+						{
+							step: "human_triage",
+							modelSpec: task.input.models.triage,
+							readOnly: true,
+							prompt: buildHumanTriagePrompt({
+								input: task.input,
+								prNumber: snapshot.number,
+								feedback: human,
+							}),
+							statusLine: `triaging ${human.length} human comment(s) on PR #${snapshot.number}`,
+						},
+					);
+					return;
+				}
+
+				// 3. Quiet — sleep durably and poll again
+				const nextSeq = cp.seq + 1;
+				const nextCtl = `ctl-${nextSeq}`;
+				const delayMs =
+					checks.state === "pending" || snapshot.inMergeQueue
+						? task.input.pollActiveMs
+						: task.input.pollQuietMs;
+				const approved = snapshot.reviews.some((r) => r.actorKind === "human" && r.state === "APPROVED");
+				const statusMsg = snapshot.inMergeQueue
+					? `PR #${snapshot.number}: in merge queue`
+					: approved && checks.state === "success"
+						? `PR #${snapshot.number}: approved & green`
+						: checks.state === "pending"
+							? `PR #${snapshot.number}: in review (${checks.pendingCount} checks pending)`
+							: `PR #${snapshot.number}: awaiting human review`;
+
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+						phase: "human_review_loop",
+						prNumber: snapshot.number,
+						prUrl: snapshot.url,
+						statusLine: statusMsg,
+						controlKey: nextCtl,
+					});
+					return {
+						status: "sleeping",
+						until: runtime.now() + delayMs,
+						signals: [ControlSignal.key(nextCtl)],
+						checkpoint: { ...cp, seq: nextSeq, prUrl: snapshot.url, watermark: wm },
+					};
+				}, context);
+				notify();
+			},
+
+			awaiting_human_decision: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const ctlKey = `ctl-${cp.seq}`;
+				if (
+					await handleControlIfPresent(
+						task.id,
+						task.input,
+						cp,
+						ctlKey,
+						cp.pendingRetryPhase ?? "human_review_loop",
+						runtime,
+						context,
+					)
+				) {
+					return;
+				}
+
+				const gateKey = `gate-${cp.seq}`;
+				const sig = await runtime.readSignal(GateDecisionSignal, gateKey, context);
+				if (sig?.kind !== "value") {
+					await runtime.commit(
+						() => ({
+							status: "sleeping",
+							signals: [GateDecisionSignal.key(gateKey), ControlSignal.key(ctlKey)],
+							checkpoint: cp,
+						}),
+						context,
+					);
+					return;
+				}
+
+				const decision = sig.value;
+				const feedback = cp.pendingFeedback ?? [];
+				const markedWm = markItemsSeen(cp.watermark, feedback);
+				const retryPhase = cp.pendingRetryPhase ?? "human_review_loop";
+
+				// Clear attention before acting
+				const clearAttention = async (statusLine: string, nextPhase: PRDeliveryCheckpoint["phase"]) => {
+					await runtime.commit(async (tx) => {
+						const ledger = await tx.doc(FlowLedgerDoc);
+						upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+							phase: nextPhase,
+							statusLine,
+							pendingAttention: undefined,
+							gateKey: undefined,
+						});
+					}, context);
+				};
+
+				if (decision.decision === "reply" && cp.prNumber !== undefined) {
+					const replyBody = (decision.message?.trim() || cp.pendingDraftReply || "").trim();
+					if (replyBody) {
+						const primary = feedback[0];
+						if (primary?.kind === "review_thread" && primary.commentId) {
+							await gateway.replyToReviewComment(task.input.repo, cp.prNumber, primary.commentId, replyBody);
+						} else {
+							await gateway.replyToIssueComment(task.input.repo, cp.prNumber, replyBody);
+						}
+					}
+					await clearAttention(`posted reply on PR #${cp.prNumber}`, retryPhase);
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								...cp,
+								phase: retryPhase,
+								watermark: markedWm,
+								pendingFeedback: undefined,
+								pendingDraftReply: undefined,
+								pendingSummary: undefined,
+								pendingError: undefined,
+							},
+						}),
+						context,
+					);
+					notify();
+					return;
+				}
+
+				if (decision.decision === "revise") {
+					if (cp.prNumber !== undefined) {
+						await startAgentStep(
+							task.id,
+							task.input,
+							{ ...cp, watermark: markedWm, pendingFeedback: undefined, pendingDraftReply: undefined },
+							runtime,
+							context,
+							{
+								step: retryPhase === "bot_review_loop" ? "revise" : "human_fix",
+								modelSpec: task.input.models.fix,
+								readOnly: false,
+								prompt: buildHumanFixPrompt({
+									input: task.input,
+									prNumber: cp.prNumber,
+									reason: "Addressing escalated feedback per Coordinator/Author decision",
+									feedback,
+									extraGuidance: decision.message,
+								}),
+								statusLine: `applying decision on PR #${cp.prNumber}`,
+								returnPhase: retryPhase === "bot_review_loop" ? "bot_review_loop" : "human_review_loop",
+							},
+						);
+						return;
+					}
+					// Pre-PR revision (e.g. review exhausted) -> run implement/simplify with guidance
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								...cp,
+								phase: "simplify",
+								reviewRound: Math.max(0, cp.reviewRound - 1),
+								lastReviewFeedback: decision.message ?? cp.pendingSummary,
+								pendingError: undefined,
+							},
+						}),
+						context,
+					);
+					return;
+				}
+
+				if (decision.decision === "approve") {
+					if (retryPhase === "bot_review_loop") {
+						await parkForAttention(
+							task.id,
+							task.input,
+							{ ...cp, watermark: markedWm, pendingFeedback: undefined, pendingDraftReply: undefined, pendingError: undefined },
+							runtime,
+							context,
+							{
+								targetPhase: "awaiting_ready_ack",
+								kind: "ready_for_human_gate",
+								statusLine: `PR #${cp.prNumber ?? "?"} awaiting your Ready-for-Review gate`,
+								summary: `Override approved on PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) — ready for your Ready-for-Human-Review gate.`,
+								notificationText: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} moved to Ready-for-Review gate. Approve with \`decision: "approve"\` or request tweaks with \`decision: "revise"\`.`,
+							},
+						);
+						return;
+					}
+					await clearAttention(`approved to continue -> ${retryPhase}`, retryPhase);
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								...cp,
+								phase: retryPhase,
+								watermark: markedWm,
+								pendingFeedback: undefined,
+								pendingDraftReply: undefined,
+								pendingError: undefined,
+							},
+						}),
+						context,
+					);
+					notify();
+					return;
+				}
+
+				if (decision.decision === "retry") {
+					await clearAttention(`retrying ${retryPhase}`, retryPhase);
+					await runtime.commit(
+						() => ({
+							status: "running",
+							checkpoint: {
+								...cp,
+								phase: retryPhase,
+								revisionNote: decision.message,
+								pendingError: undefined,
+							},
+						}),
+						context,
+					);
+					notify();
+					return;
+				}
+
+				// "ignore" -> mark feedback seen & resume watching
+				await clearAttention(`dismissed feedback, resuming ${retryPhase}`, retryPhase);
+				await runtime.commit(
+					() => ({
+						status: "running",
+						checkpoint: {
+							...cp,
+							phase: retryPhase,
+							watermark: markedWm,
+							pendingFeedback: undefined,
+							pendingDraftReply: undefined,
+							pendingError: undefined,
+						},
+					}),
+					context,
+				);
+				notify();
+			},
+
+			paused: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				const ctlKey = `ctl-${cp.seq}`;
+				const sig = await runtime.readSignal(ControlSignal, ctlKey, context);
+				if (sig?.kind !== "value") {
+					await runtime.commit(
+						() => ({
+							status: "sleeping",
+							signals: [ControlSignal.key(ctlKey)],
+							checkpoint: cp,
+						}),
+						context,
+					);
+					return;
+				}
+
+				const cmd = sig.value;
+				const target: JumpablePhase =
+					cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)
+						? cmd.phase
+						: (cp.resumePhase ?? "implement");
+
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+						phase: target,
+						statusLine: `resumed -> ${target}`,
+						prNumber: cmd.prNumber ?? cp.prNumber,
+						prUrl: cmd.prUrl ?? cp.prUrl,
+						controlKey: undefined,
+					});
+					return {
+						status: "running",
+						checkpoint: {
+							...cp,
+							phase: target,
+							...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
+							...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
+							...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),
+						},
+					};
+				}, context);
+				notify();
+			},
+
+			done: async (task, runtime, context) => {
+				const cp = task.state.checkpoint;
+				if (task.input.issueNumber && task.input.prConfig.issueStatus.done) {
+					try {
+						await gateway.setIssueStatus(
+							task.input.repo,
+							task.input.issueNumber,
+							task.input.prConfig.issueStatus.done,
+						);
+					} catch {
+						// non-fatal
+					}
+				}
+
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					const flow = upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+						phase: "done",
+						statusLine: `PR #${cp.prNumber ?? "?"} merged`,
+						completedAt: runtime.now(),
+						activeConversationId: undefined,
+						controlKey: undefined,
+						gateKey: undefined,
+						pendingAttention: undefined,
+					});
+					ledger.pendingNotifications.push({
+						id: `done-${task.input.flowId}-${runtime.now()}`,
+						flowId: task.input.flowId,
+						kind: "done",
+						message: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is MERGED! Total LLM cost: $${flow.totalCostUsd.toFixed(2)}.`,
+						createdAt: runtime.now(),
+					});
+					return {
+						status: "terminal",
+						outcome: {
+							status: "completed",
+							result: {
+								flowId: task.input.flowId,
+								status: "merged",
+								prNumber: cp.prNumber,
+								prUrl: cp.prUrl,
+							},
+						},
+					};
+				}, context);
+				notify();
+			},
+		},
+
+		abort: async (task, runtime, context) => {
+			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+					phase: "aborted",
+					statusLine: "aborted",
+					completedAt: runtime.now(),
+					activeConversationId: undefined,
+					controlKey: undefined,
+					gateKey: undefined,
+					pendingAttention: undefined,
+				});
+				return {
+					status: "terminal",
+					outcome: {
+						status: "aborted",
+						result: {
+							flowId: task.input.flowId,
+							status: "aborted",
+							prNumber: task.state.checkpoint.prNumber,
+							prUrl: task.state.checkpoint.prUrl,
+						},
+					},
+				};
+			}, context);
+			notify();
+		},
+	});
+}
+
+export interface LiveFlowActivity {
+	flowId: string;
+	conversationId: number;
+	turns: number;
+	liveCostUsd: number;
+	state: "thinking" | "generating" | "tools" | "retrying" | "compacting" | "idle";
+	summary: string;
+	toolOutputTail?: string;
+	streamingSnippet?: string;
+	activeTools: Array<{
+		name: string;
+		status: string;
+		argHint?: string;
+		outputTail?: string;
+	}>;
+}
+
+function summarizeToolArgs(name: string, args: unknown): string | undefined {
+	if (!args || typeof args !== "object") return undefined;
+	const rec = args as Record<string, unknown>;
+	if (name === "bash" && typeof rec.command === "string") {
+		return rec.command.replace(/\s+/g, " ").trim().slice(0, 80);
+	}
+	if ((name === "read" || name === "edit" || name === "write") && typeof rec.path === "string") {
+		const p = rec.path.trim();
+		const parts = p.split("/");
+		return parts.length > 2 ? parts.slice(-2).join("/") : p;
+	}
+	if (name === "ask_coordinator" && typeof rec.question === "string") {
+		return rec.question.replace(/\s+/g, " ").trim().slice(0, 70);
+	}
+	for (const v of Object.values(rec)) {
+		if (typeof v === "string" && v.trim()) {
+			return v.replace(/\s+/g, " ").trim().slice(0, 60);
+		}
+	}
+	return undefined;
+}
+
+function extractLastNonEmptyLine(text: string | undefined, maxLen = 110): string | undefined {
+	if (!text) return undefined;
+	const lines = text
+		.split(/\r?\n/)
+		.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trim())
+		.filter(Boolean);
+	const last = lines.at(-1);
+	return last ? last.slice(0, maxLen) : undefined;
+}
+
+function extractCallArgMap(entries: readonly { model?: readonly unknown[] }[]): Map<string, string> {
+	const map = new Map<string, string>();
+	for (const entry of entries) {
+		const msg = entry.model?.[0] as { role?: string; content?: unknown } | undefined;
+		if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+		for (const block of msg.content as Array<{ type?: string; id?: string; name?: string; arguments?: unknown }>) {
+			if (block.type === "toolCall" && block.id && block.name) {
+				const hint = summarizeToolArgs(block.name, block.arguments);
+				if (hint) map.set(block.id, hint);
+			}
+		}
+	}
+	return map;
+}
+
+export function deriveLiveActivity(params: {
+	flowId: string;
+	conversationId: number;
+	live: Readonly<LiveState> | undefined;
+	usageCostUsd: number;
+	callArgs: ReadonlyMap<string, string>;
+}): LiveFlowActivity {
+	const { flowId, conversationId, live, usageCostUsd, callArgs } = params;
+	const turns = live?.run?.turns ?? 0;
+
+	if (live?.compactions && live.compactions.length > 0) {
+		return {
+			flowId,
+			conversationId,
+			turns,
+			liveCostUsd: usageCostUsd,
+			state: "compacting",
+			summary: "compacting context…",
+			activeTools: [],
+		};
+	}
+
+	if (live?.tools && live.tools.length > 0) {
+		const activeTools = live.tools.map((slot) => {
+			const argHint = callArgs.get(slot.callId);
+			const outputTail = extractLastNonEmptyLine(slot.output);
+			return {
+				name: slot.name,
+				status: slot.status,
+				...(argHint ? { argHint } : {}),
+				...(outputTail ? { outputTail } : {}),
+			};
+		});
+		const running = activeTools.filter((t) => t.status === "running" || t.status === "sleeping" || t.status === "pending");
+		const focus = running.length > 0 ? running : activeTools;
+		const summary = focus
+			.slice(0, 3)
+			.map((t) => {
+				const arg = t.argHint ? `(${t.argHint})` : "";
+				const st = t.status === "sleeping" ? " [parked]" : "";
+				return `${t.name}${arg}${st}`;
+			})
+			.join(", ");
+		const tail = focus.find((t) => t.outputTail)?.outputTail;
+		return {
+			flowId,
+			conversationId,
+			turns,
+			liveCostUsd: usageCostUsd,
+			state: "tools",
+			summary: summary || "running tools…",
+			...(tail ? { toolOutputTail: tail } : {}),
+			activeTools,
+		};
+	}
+
+	if (live?.generation?.retry) {
+		return {
+			flowId,
+			conversationId,
+			turns,
+			liveCostUsd: usageCostUsd,
+			state: "retrying",
+			summary: `retrying (attempt ${live.generation.attempt}): ${live.generation.retry.error.slice(0, 60)}`,
+			activeTools: [],
+		};
+	}
+
+	if (live?.generation) {
+		const content = (live.generation.message as AssistantMessage | undefined)?.content;
+		let textSnippet = "";
+		let hasThinking = false;
+		if (Array.isArray(content)) {
+			for (const b of content as Array<{ type?: string; text?: string; thinking?: string }>) {
+				if (b.type === "text" && b.text) textSnippet += b.text;
+				if (b.type === "thinking" && b.thinking) hasThinking = true;
+			}
+		}
+		const clean = textSnippet.replace(/\s+/g, " ").trim();
+		if (clean) {
+			const tail = clean.length > 72 ? `…${clean.slice(-72)}` : clean;
+			return {
+				flowId,
+				conversationId,
+				turns,
+				liveCostUsd: usageCostUsd,
+				state: "generating",
+				summary: `generating: "${tail}"`,
+				streamingSnippet: clean.slice(-400),
+				activeTools: [],
+			};
+		}
+		return {
+			flowId,
+			conversationId,
+			turns,
+			liveCostUsd: usageCostUsd,
+			state: "thinking",
+			summary: hasThinking ? "thinking…" : "calling model…",
+			activeTools: [],
+		};
+	}
+
+	return {
+		flowId,
+		conversationId,
+		turns,
+		liveCostUsd: usageCostUsd,
+		state: "idle",
+		summary: "working…",
+		activeTools: [],
+	};
+}
+
+/**
+ * In-process durable engine wrapping one `@earendil-works/pi-durable` Harness.
+ * Cleanly opens/resumes from SQLite, enforces single-writer PID locking when
+ * backed by a file, and exposes typed control methods for the Pi extension.
+ */
+export class PrFlowEngine {
+	readonly harness: Harness;
+	readonly #deliveryTask: ReturnType<typeof createPRDeliveryTask>;
+	readonly #callbacks: EngineCallbacks;
+	readonly #lockPath?: string;
+	#closed = false;
+
+	private constructor(
+		harness: Harness,
+		deliveryTask: ReturnType<typeof createPRDeliveryTask>,
+		callbacks: EngineCallbacks,
+		lockPath?: string,
+	) {
+		this.harness = harness;
+		this.#deliveryTask = deliveryTask;
+		this.#callbacks = callbacks;
+		this.#lockPath = lockPath;
+	}
+
+	static async open(
+		options: PrFlowEngineOptions & { projectRoot: string; lockPath?: string; startScheduling?: boolean },
+	): Promise<PrFlowEngine> {
+		const callbacks = options.callbacks ?? {};
+		const gateway = options.gateway ?? createGitHubGateway();
+
+		let engineRef: PrFlowEngine | undefined;
+		const notify = () => {
+			if (!engineRef || engineRef.#closed) return;
+			void engineRef.snapshotLedger().then((ledger) => {
+				callbacks.onLedgerUpdated?.(ledger);
+			});
+		};
+
+		const contextExt = buildContextSections(options.projectRoot);
+		const coordExt = createAskCoordinatorExtension(notify);
+		const deliveryTask = createPRDeliveryTask({ gateway, contextExt, coordExt, notify });
+		const workflowExt = defineExtension({
+			name: "pr-flow-workflow",
+			tasks: [deliveryTask],
+		});
+
+		const registry = createRegistry();
+		registry.install(WriterToolsExt);
+		registry.install(ReadOnlyToolsExt);
+		registry.install(contextExt);
+		registry.install(coordExt);
+		registry.install(workflowExt);
+
+		const harness = await Harness.open(
+			options.storage,
+			{
+				models: options.models,
+				registry,
+				...(options.now ? { now: options.now } : {}),
+				env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? options.projectRoot }),
+				settings: {
+					compaction: {
+						enabled: true,
+						reserveTokens: 32_768,
+						keepRecentTokens: 20_000,
+						backgroundTokens: 65_536,
+						modelOverrides: {
+							"github-copilot/gpt-6.3-astra": {
+								reserveTokens: 525_000,
+								backgroundTokens: 100_000,
+							},
+						},
+					},
+					retry: {
+						enabled: true,
+						maxRetries: 3,
+						baseDelayMs: 2_000,
+					},
+				},
+				onReport: (err, info) => {
+					callbacks.onReportError?.(`${info.kind}: ${err instanceof Error ? err.message : String(err)}`);
+				},
+			},
+			BACKGROUND_CONTEXT,
+		);
+
+		await harness.root(BACKGROUND_CONTEXT);
+		const engine = new PrFlowEngine(harness, deliveryTask, callbacks, options.lockPath);
+		engineRef = engine;
+
+		if (options.startScheduling) {
+			harness.resume();
+		}
+		return engine;
+	}
+
+	static async openSqlite(params: {
+		dbPath: string;
+		lockPath: string;
+		projectRoot: string;
+		models: Models | (() => Models);
+		gateway?: GitHubGateway;
+		callbacks?: EngineCallbacks;
+		startScheduling?: boolean;
+	}): Promise<PrFlowEngine> {
+		fs.mkdirSync(path.dirname(params.dbPath), { recursive: true });
+		acquirePidLock(params.lockPath);
+		try {
+			const storage = await openNodeSqliteStorage(params.dbPath);
+			return await PrFlowEngine.open({
+				storage,
+				projectRoot: params.projectRoot,
+				lockPath: params.lockPath,
+				models: params.models,
+				gateway: params.gateway,
+				callbacks: params.callbacks,
+				startScheduling: params.startScheduling,
+			});
+		} catch (err) {
+			releasePidLock(params.lockPath);
+			throw err;
+		}
+	}
+
+	resumeScheduling(): void {
+		if (!this.#closed) this.harness.resume();
+	}
+
+	async startFlow(input: PRDeliveryInput): Promise<FlowSummaryRecord> {
+		const root = await this.harness.root(BACKGROUND_CONTEXT);
+		const existing = await this.snapshotLedger();
+		if (existing.flows[input.flowId] && !["done", "aborted"].includes(existing.flows[input.flowId]!.phase)) {
+			throw new Error(`Flow "${input.flowId}" is already active in phase ${existing.flows[input.flowId]!.phase}`);
+		}
+
+		// Guard against two concurrent active flows targeting the same worktree
+		const canonicalWt = path.resolve(input.worktree);
+		for (const f of Object.values(existing.flows)) {
+			if (
+				!["done", "aborted"].includes(f.phase) &&
+				path.resolve(f.worktree) === canonicalWt
+			) {
+				throw new Error(
+					`Worktree "${input.worktree}" is already owned by active flow "${f.flowId}" (${f.phase}). Pause or abort it first.`,
+				);
+			}
+		}
+
+		const safeInput = asJson(input);
+		const record = await root.commit(async (tx) => {
+			const taskId = await tx.createTask(this.#deliveryTask, safeInput, {
+				ownership: { kind: "conversation" },
+			});
+			const ledger = await tx.doc(FlowLedgerDoc);
+			return upsertFlowInLedger(ledger, safeInput, taskId, Date.now(), {
+				phase: safeInput.startPhase,
+				statusLine: `starting (${safeInput.startPhase})`,
+			});
+		}, BACKGROUND_CONTEXT);
+
+		this.harness.resume();
+		this.#callbacks.onLedgerUpdated?.(await this.snapshotLedger());
+		return record;
+	}
+
+	async replyFlow(params: {
+		flowId: string;
+		message?: string;
+		decision?: GateDecisionValue["decision"];
+	}): Promise<string> {
+		const ledger = await this.snapshotLedger();
+		const flow = ledger.flows[params.flowId];
+		if (!flow) throw new Error(`Unknown flow "${params.flowId}"`);
+
+		// Case 1: parked sub-agent `ask_coordinator` tool call
+		if (flow.pendingAttention?.kind === "ask_coordinator" && flow.pendingAttention.targetTaskId !== undefined) {
+			const answer = params.message?.trim();
+			if (!answer) throw new Error("A reply message is required to answer ask_coordinator");
+			const res = await this.harness.signal(
+				flow.pendingAttention.targetTaskId as TaskId,
+				HelpAnswerSignal,
+				"answer",
+				{ answer },
+				BACKGROUND_CONTEXT,
+			);
+			return `Delivered answer to sub-agent (${res})`;
+		}
+
+		// Case 2: parked gate (`awaiting_ready_ack` or `awaiting_human_decision`)
+		if (flow.gateKey) {
+			const decision: GateDecisionValue["decision"] =
+				params.decision ??
+				(flow.phase === "awaiting_ready_ack" ? "approve" : params.message ? "reply" : "approve");
+			const res = await this.harness.signal(
+				flow.taskId as TaskId,
+				GateDecisionSignal,
+				flow.gateKey,
+				{ decision, ...(params.message ? { message: params.message } : {}) },
+				BACKGROUND_CONTEXT,
+			);
+			return `Delivered gate decision "${decision}" (${res})`;
+		}
+
+		throw new Error(`Flow "${params.flowId}" is not waiting for a reply (phase: ${flow.phase})`);
+	}
+
+	async controlFlow(params: {
+		flowId: string;
+		command: "pause" | "resume" | "jump" | "abort";
+		phase?: string;
+		prNumber?: number;
+		prUrl?: string;
+		note?: string;
+	}): Promise<string> {
+		const ledger = await this.snapshotLedger();
+		const flow = ledger.flows[params.flowId];
+		if (!flow) throw new Error(`Unknown flow "${params.flowId}"`);
+
+		if (params.command === "abort") {
+			const res = await this.harness.abortTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
+			return `Abort requested (${res})`;
+		}
+
+		if (params.command === "jump") {
+			if (!params.phase || !isValidJumpPhase(params.phase)) {
+				throw new Error(`Invalid jump phase "${params.phase ?? ""}"`);
+			}
+		}
+
+		if (!flow.controlKey) {
+			throw new Error(
+				`Flow "${params.flowId}" is currently in a short deterministic transition (${flow.phase}); try again in a moment.`,
+			);
+		}
+
+		const res = await this.harness.signal(
+			flow.taskId as TaskId,
+			ControlSignal,
+			flow.controlKey,
+			{
+				command: params.command,
+				...(params.phase ? { phase: params.phase } : {}),
+				...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
+				...(params.prUrl ? { prUrl: params.prUrl } : {}),
+				...(params.note ? { note: params.note } : {}),
+			},
+			BACKGROUND_CONTEXT,
+		);
+		return `Control "${params.command}" delivered (${res})`;
+	}
+
+	async snapshotLedger(): Promise<FlowLedgerState> {
+		const snap = await this.harness.snapshot(FlowLedgerDoc, BACKGROUND_CONTEXT);
+		return snap ? (JSON.parse(JSON.stringify(snap)) as FlowLedgerState) : { flows: {}, pendingNotifications: [] };
+	}
+
+	async takeNextUndeliveredNotification(): Promise<{ id: string; flowId: string; kind: string; message: string } | undefined> {
+		const ledger = await this.snapshotLedger();
+		const next = ledger.pendingNotifications.find((n) => n.deliveredAt === undefined);
+		if (!next) return undefined;
+		await this.harness.commit(async (tx) => {
+			const doc = await tx.doc(FlowLedgerDoc);
+			const target = doc.pendingNotifications.find((n) => n.id === next.id);
+			if (target && target.deliveredAt === undefined) {
+				target.deliveredAt = Date.now();
+			}
+			// Keep ledger tidy: drop delivered notifications older than 25 entries
+			if (doc.pendingNotifications.length > 40) {
+				const delivered = doc.pendingNotifications.filter((n) => n.deliveredAt !== undefined);
+				if (delivered.length > 20) {
+					const dropIds = new Set(delivered.slice(0, delivered.length - 20).map((n) => n.id));
+					doc.pendingNotifications = doc.pendingNotifications.filter((n) => !dropIds.has(n.id));
+				}
+			}
+		}, BACKGROUND_CONTEXT);
+		return next;
+	}
+
+	async getLiveFlowActivity(flowId: string): Promise<LiveFlowActivity | undefined> {
+		if (this.#closed) return undefined;
+		const ledger = await this.snapshotLedger();
+		const flow = ledger.flows[flowId];
+		const convId = flow?.activeConversationId;
+		if (!flow || convId === undefined) return undefined;
+
+		const [live, usage, conv] = await Promise.all([
+			this.harness.snapshot(LiveDoc, convId as ConversationId, BACKGROUND_CONTEXT),
+			this.harness.snapshot(UsageDoc, convId as ConversationId, BACKGROUND_CONTEXT),
+			this.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT),
+		]);
+		let callArgs = new Map<string, string>();
+		if (conv && live?.tools && live.tools.length > 0) {
+			const recent = await conv.entries({}, 6, undefined, BACKGROUND_CONTEXT);
+			callArgs = extractCallArgMap(recent.items);
+		}
+		return deriveLiveActivity({
+			flowId,
+			conversationId: convId,
+			live,
+			usageCostUsd: sumUsageCost(usage),
+			callArgs,
+		});
+	}
+
+	async inspectRecentConversation(flowId: string, limit = 16): Promise<string[]> {
+		const ledger = await this.snapshotLedger();
+		const flow = ledger.flows[flowId];
+		const convId = flow?.activeConversationId ?? flow?.lastConversationId;
+		if (!flow || convId === undefined) return [];
+		const conv = await this.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT);
+		if (!conv) return [];
+		const page = await conv.entries({}, limit, undefined, BACKGROUND_CONTEXT);
+		const lines: string[] = [];
+		for (const entry of [...page.items].reverse()) {
+			const msg = entry.model?.[0] as { role?: string; content?: unknown; toolName?: string; isError?: boolean } | undefined;
+			if (!msg) continue;
+			const role = msg.role ?? entry.kind;
+			if (role === "toolResult") {
+				const raw = Array.isArray(msg.content)
+					? (msg.content as Array<{ type?: string; text?: string }>)
+							.filter((b) => b.type === "text" && b.text)
+							.map((b) => b.text!)
+							.join(" ")
+					: typeof msg.content === "string"
+						? msg.content
+						: "";
+				const preview = raw.replace(/\s+/g, " ").trim().slice(0, 140);
+				const tag = msg.isError ? "ERR" : "ok";
+				lines.push(`  <- ${msg.toolName ?? "tool"} [${tag}] ${preview}`);
+				continue;
+			}
+			let text = "";
+			if (typeof msg.content === "string") {
+				text = msg.content;
+			} else if (Array.isArray(msg.content)) {
+				text = (msg.content as Array<{ type?: string; text?: string; name?: string; arguments?: unknown }>)
+					.map((b) => {
+						if (b.type === "text") return b.text ?? "";
+						if (b.type === "toolCall" && b.name) {
+							const hint = summarizeToolArgs(b.name, b.arguments);
+							return `[${b.name}${hint ? `(${hint})` : ""}]`;
+						}
+						return "";
+					})
+					.filter(Boolean)
+					.join(" ");
+			}
+			if (text.trim()) {
+				lines.push(`[${role}] ${text.replace(/\s+/g, " ").trim().slice(0, 240)}`);
+			}
+		}
+		return lines;
+	}
+
+	async close(): Promise<void> {
+		if (this.#closed) return;
+		this.#closed = true;
+		try {
+			await this.harness.close(BACKGROUND_CONTEXT);
+		} finally {
+			if (this.#lockPath) releasePidLock(this.#lockPath);
+		}
+	}
+}
+
+function isPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export function acquirePidLock(lockPath: string): void {
+	fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: "wx" });
+			return;
+		} catch (err) {
+			const code = (err as { code?: string }).code;
+			if (code !== "EEXIST") throw err;
+			try {
+				const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
+				if (typeof raw.pid === "number" && raw.pid !== process.pid && isPidAlive(raw.pid)) {
+					throw new Error(
+						`pr-flow runner is already active in another Pi session (PID ${raw.pid}). Run /flow off there first.`,
+					);
+				}
+				if (raw.pid === process.pid) return;
+			} catch (parseErr) {
+				if (parseErr instanceof Error && parseErr.message.includes("already active")) throw parseErr;
+			}
+			// Stale lockfile from a dead process — remove and retry once
+			try {
+				fs.unlinkSync(lockPath);
+			} catch {
+				// ignore race
+			}
+		}
+	}
+	throw new Error(`Could not acquire pr-flow lock at ${lockPath}`);
+}
+
+export function releasePidLock(lockPath: string): void {
+	try {
+		const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
+		if (raw.pid === process.pid) {
+			fs.unlinkSync(lockPath);
+		}
+	} catch {
+		// ignore
+	}
+}

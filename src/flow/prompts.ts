@@ -1,0 +1,267 @@
+import type { HumanFeedbackItem, PRDeliveryInput } from "./types.ts";
+import type { PrCheckItem } from "./github.ts";
+
+export interface SimplifyVerdict {
+	verdict: "UPDATED" | "NO_CUTS";
+	summary: string;
+}
+
+export interface ReviewVerdict {
+	verdict: "HAPPY" | "NEEDS_CHANGES";
+	summary: string;
+}
+
+export interface TriageVerdict {
+	classification: "SIMPLE_NIT" | "SUBSTANTIAL";
+	summary: string;
+	draftReply: string;
+}
+
+export function buildImplementPrompt(input: PRDeliveryInput, extraNote?: string): string {
+	return [
+		`You are implementing a PR in worktree: ${input.worktree}`,
+		`Branch: ${input.branch} (base: ${input.baseBranch})`,
+		input.issueNumber ? `Issue: #${input.issueNumber}` : "",
+		"",
+		"## Task",
+		input.task,
+		extraNote ? `\n## Additional Guidance from Coordinator\n${extraNote}` : "",
+		"",
+		"## Instructions",
+		"- Implement the smallest complete, clean change that satisfies the task.",
+		"- Run the relevant build, test, and style/static checks yourself before finishing.",
+		"- Commit your changes on this branch in clean, logical Conventional Commits (`<type>: <description>` <= 72 chars with body explaining what/why). Do NOT push or open a PR — the workflow handles that next.",
+		"- If you hit a genuine design ambiguity, missing requirement, or blocking trade-off that you cannot resolve safely from the repo/docs, call `ask_coordinator` with a crisp question and wait for the answer.",
+		"- End with a concise PR description summary (what changed, key tests verified).",
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
+export function buildSimplifyPrompt(
+	input: PRDeliveryInput,
+	round: number,
+	reviewerFeedback?: string,
+): string {
+	const lines = [
+		`You are the SIMPLIFIER in round ${round}/${input.maxReviewRounds} of a local pre-PR simplification & review pass.`,
+		`Worktree: ${input.worktree} | Branch: ${input.branch} | Base: ${input.baseBranch}`,
+		"",
+		"## Goal",
+		"Apply `ponytail` discipline to the branch diff (`git diff " + `${input.baseBranch}...HEAD` + "`):",
+		"- Cut unnecessary abstractions, wrappers, speculative flexibility, duplicated code, and dead branches.",
+		"- Never weaken trust-boundary validation, concurrency/durability invariants, error handling, or high-value tests.",
+		"- Keep changes verified with tests/checks.",
+	];
+
+	if (reviewerFeedback) {
+		lines.push(
+			"",
+			"## Reviewer Findings from Previous Round (address these first!)",
+			reviewerFeedback,
+		);
+	}
+
+	lines.push(
+		"",
+		"## Commit & Output Contract",
+		"- If you made changes, run relevant tests/checks and commit them as clean follow-up Conventional Commit(s) on this branch (do NOT push).",
+		"- If you hit a genuine ambiguity, call `ask_coordinator`.",
+		"- End your final message with an explicit verdict line on its own line:",
+		"  `SIMPLIFY_VERDICT: UPDATED`  (if you committed improvements)",
+		"  or",
+		"  `SIMPLIFY_VERDICT: NO_CUTS`  (if nothing material should change)",
+	);
+	return lines.join("\n");
+}
+
+export function buildReviewPrompt(
+	input: PRDeliveryInput,
+	round: number,
+	simplifierSummary?: string,
+): string {
+	return [
+		`You are the READ-ONLY REVIEWER in round ${round}/${input.maxReviewRounds} of a pre-PR review pass.`,
+		`Worktree: ${input.worktree} | Branch: ${input.branch} | Base: ${input.baseBranch}`,
+		"You do NOT edit files. Inspect the branch diff (`git diff " + `${input.baseBranch}...HEAD` + "`) and the actual source/test files.",
+		"",
+		"## Task Context",
+		input.task,
+		simplifierSummary ? `\n## Simplifier Report\n${simplifierSummary}` : "",
+		"",
+		"## What to Check",
+		"1. Correctness, concurrency, durability, silent failure modes, and downstream caller compatibility.",
+		"2. Did simplification accidentally remove a subtle guard or weaken a test?",
+		"3. Are there still major structural simplifications worth taking (ponytail)?",
+		"4. Cap findings at **at most 5 concrete, high-signal items** — do NOT request cosmetic nits or style churn.",
+		"",
+		"## Verdict Contract",
+		"End your final message with an explicit verdict line on its own line:",
+		"- `REVIEW_VERDICT: HAPPY`  (no blocking bugs or major simplifications remaining)",
+		"- `REVIEW_VERDICT: NEEDS_CHANGES`  (concrete bugs or substantial cuts listed above)",
+	]
+		.filter(Boolean)
+		.join("\n");
+}
+
+export function buildBotFixPrompt(params: {
+	input: PRDeliveryInput;
+	prNumber: number;
+	failedChecks: readonly PrCheckItem[];
+	botFeedback: readonly HumanFeedbackItem[];
+	round: number;
+}): string {
+	const sections: string[] = [
+		`You are fixing automated CI / bot review feedback on Draft PR #${params.prNumber} (${params.input.repo}).`,
+		`Worktree: ${params.input.worktree} | Branch: ${params.input.branch} | Round: ${params.round}/${params.input.maxBotFixRounds}`,
+	];
+
+	if (params.failedChecks.length > 0) {
+		sections.push(
+			"",
+			"## Failing CI Checks",
+			...params.failedChecks.map(
+				(c) => `- ${c.name}${c.workflow ? ` (${c.workflow})` : ""}: ${c.conclusion}${c.url ? ` — ${c.url}` : ""}`,
+			),
+		);
+	}
+
+	if (params.botFeedback.length > 0) {
+		sections.push("", "## Automated Review Comments / Threads");
+		for (const item of params.botFeedback) {
+			const loc = item.path ? ` (${item.path}${item.line ? `:${item.line}` : ""})` : "";
+			const ids = [
+				item.commentId ? `commentId=${item.commentId}` : "",
+				item.threadId ? `threadId=${item.threadId}` : "",
+			]
+				.filter(Boolean)
+				.join(" ");
+			sections.push(`- [${item.kind}] @${item.author}${loc}${ids ? ` [${ids}]` : ""}:\n  ${item.body.slice(0, 1400)}`);
+		}
+	}
+
+	sections.push(
+		"",
+		"## Instructions",
+		"- Inspect CI logs (`gh run view --job <id> --log-failed` if needed) and evaluate each bot finding critically (apply `ponytail`: fix real bugs/valid points; politely explain & decline false positives or over-engineering).",
+		"- Verify your fixes locally with relevant tests/checks.",
+		"- Commit in clean Conventional Commit(s) and push (`git push origin " + params.input.branch + "`).",
+		"- For each inline bot review thread (`commentId`), reply via REST (`gh api -X POST repos/" +
+			params.input.repo +
+			"/pulls/" +
+			params.prNumber +
+			"/comments/<commentId>/replies -f body='...'`) using plain-text commit SHAs WITHOUT backticks (e.g. `Fixed in abc1234`), and resolve the bot thread (`gh api graphql` `resolveReviewThread`).",
+		"- If you are genuinely stuck or a failure needs architectural guidance, call `ask_coordinator`.",
+	);
+
+	return sections.join("\n");
+}
+
+export function buildHumanTriagePrompt(params: {
+	input: PRDeliveryInput;
+	prNumber: number;
+	feedback: readonly HumanFeedbackItem[];
+}): string {
+	const items = params.feedback.map((item, idx) => {
+		const loc = item.path ? ` (${item.path}${item.line ? `:${item.line}` : ""})` : "";
+		return `### Item ${idx + 1}: @${item.author} [${item.kind}]${loc}\n${item.body}`;
+	});
+
+	return [
+		`You are triaging human reviewer feedback on PR #${params.prNumber} (${params.input.repo}).`,
+		`Worktree: ${params.input.worktree} (READ-ONLY: do NOT edit files, push, or post to GitHub!).`,
+		"",
+		"## Feedback",
+		...items,
+		"",
+		"## Classification Rules",
+		"- `SIMPLE_NIT`: unambiguous typo, tiny formatting/doc nit, trivial test rename, or obvious 1-line fix with zero design/scope trade-off.",
+		"- `SUBSTANTIAL`: any design discussion, architectural trade-off, scope question, pushback, request for non-trivial behavior change, or real question where Lena should decide before replying.",
+		"When in doubt, classify as `SUBSTANTIAL`.",
+		"",
+		"## Output Contract (exact markers)",
+		"Output these three sections cleanly:",
+		"TRIAGE_CLASSIFICATION: SIMPLE_NIT | SUBSTANTIAL",
+		"TRIAGE_SUMMARY:",
+		"<2-4 bullet summary of what the reviewer is asking and the trade-off>",
+		"DRAFT_REPLY:",
+		"<concise proposed GitHub reply (plain-text commit SHAs, no backticks around SHAs)>",
+	].join("\n");
+}
+
+export function buildHumanFixPrompt(params: {
+	input: PRDeliveryInput;
+	prNumber: number;
+	reason: string;
+	feedback?: readonly HumanFeedbackItem[];
+	failedChecks?: readonly PrCheckItem[];
+	extraGuidance?: string;
+}): string {
+	const sections = [
+		`You are addressing an update on PR #${params.prNumber} (${params.input.repo}).`,
+		`Worktree: ${params.input.worktree} | Branch: ${params.input.branch}`,
+		`Trigger: ${params.reason}`,
+	];
+
+	if (params.failedChecks?.length) {
+		sections.push(
+			"",
+			"## Failing Checks",
+			...params.failedChecks.map((c) => `- ${c.name}: ${c.conclusion}${c.url ? ` — ${c.url}` : ""}`),
+		);
+	}
+
+	if (params.feedback?.length) {
+		sections.push("", "## Comments to Address");
+		for (const item of params.feedback) {
+			const loc = item.path ? ` (${item.path}${item.line ? `:${item.line}` : ""})` : "";
+			sections.push(
+				`- @${item.author}${loc}${item.commentId ? ` [commentId=${item.commentId}]` : ""}:\n  ${item.body.slice(0, 1400)}`,
+			);
+		}
+	}
+
+	if (params.extraGuidance) {
+		sections.push("", "## Coordinator / Author Guidance", params.extraGuidance);
+	}
+
+	sections.push(
+		"",
+		"## Instructions",
+		"- Make the fix cleanly, verify with relevant tests/checks, commit as a new follow-up Conventional Commit (do NOT force-push/rewrite reviewed commits during active human review unless resolving a merge conflict requires rebase), and push.",
+		"- Reply to any inline review comment via REST (`pulls/" +
+			params.prNumber +
+			"/comments/<commentId>/replies`) with plain-text commit SHAs (no backticks). Leave human review threads UNRESOLVED so the reviewer can resolve them.",
+		"- Call `ask_coordinator` if anything is unclear.",
+	);
+
+	return sections.join("\n");
+}
+
+export function parseSimplifyVerdict(text: string): SimplifyVerdict {
+	const match = text.match(/SIMPLIFY_VERDICT:\s*(UPDATED|NO_CUTS)/i);
+	const verdict = match && match[1]!.toUpperCase() === "NO_CUTS" ? "NO_CUTS" : "UPDATED";
+	return { verdict, summary: text.trim().slice(0, 2000) };
+}
+
+export function parseReviewVerdict(text: string): ReviewVerdict {
+	const match = text.match(/REVIEW_VERDICT:\s*(HAPPY|NEEDS_CHANGES)/i);
+	// Default conservatively to NEEDS_CHANGES if marker is missing so silent failures can't slip through
+	const verdict = match && match[1]!.toUpperCase() === "HAPPY" ? "HAPPY" : "NEEDS_CHANGES";
+	return { verdict, summary: text.trim().slice(0, 2400) };
+}
+
+export function parseTriageVerdict(text: string): TriageVerdict {
+	const clsMatch = text.match(/TRIAGE_CLASSIFICATION:\s*(SIMPLE_NIT|SUBSTANTIAL)/i);
+	const classification =
+		clsMatch && clsMatch[1]!.toUpperCase() === "SIMPLE_NIT" ? "SIMPLE_NIT" : "SUBSTANTIAL";
+
+	const summaryMatch = text.match(/TRIAGE_SUMMARY:\s*([\s\S]*?)(?:DRAFT_REPLY:|$)/i);
+	const draftMatch = text.match(/DRAFT_REPLY:\s*([\s\S]*)$/i);
+
+	return {
+		classification,
+		summary: (summaryMatch?.[1] ?? text).trim().slice(0, 1600),
+		draftReply: (draftMatch?.[1] ?? "").trim().slice(0, 1600),
+	};
+}

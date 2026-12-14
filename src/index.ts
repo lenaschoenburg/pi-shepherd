@@ -36,6 +36,7 @@ import {
 	syncWatermarkOnDone,
 } from "./diff.ts";
 import { fetchEpicTopology, selectEpicWatchPrNumbers } from "./epic.ts";
+import { FlowController } from "./flow/controller.ts";
 import {
 	buildFooterBadge,
 	buildWidgetLines,
@@ -207,6 +208,22 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	/** Items already auto-dispatched in this session (prevents loops & double-dispatch). */
 	const dispatchedIds = new Set<number>();
 
+	const flowController = new FlowController(pi, {
+		isWakeReserved: (ctx) => isReservedByAnotherWake(ctx),
+		reserveWake: (ctx) => {
+			getReservation(ctx).sentAt = Date.now();
+		},
+		onStateChanged: () => {
+			renderUI(activeCtx);
+		},
+		onPrOpened: () => {
+			if (activeCtx && epicConfig) {
+				void refreshEpic(activeCtx, false);
+			}
+		},
+	});
+	flowController.register();
+
 	const sidebar = new SidebarController({
 		getView: () =>
 			buildWorkspaceView({
@@ -216,6 +233,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				polling,
 				epicLoading,
 				dispatchedIds,
+				activeFlows: flowController.getActiveFlowViews(),
 			}),
 		getViewMode: () => sidebarViewMode,
 		onToggleViewMode: () => {
@@ -441,7 +459,15 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (isReservedByAnotherWake(ctx)) return false;
 
 		store = reloadStoreFromDisk(store);
-		const next = pickNextDispatchableItem(store, dispatchedIds, cachedWorktrees);
+		// Automatically skip passive wake events for PRs owned by an active durable flow
+		const ownedPrs = flowController.getOwnedPrNumbers();
+		const skipIds = new Set<number>(dispatchedIds);
+		if (ownedPrs.size > 0) {
+			for (const item of store.items) {
+				if (ownedPrs.has(item.prNumber)) skipIds.add(item.id);
+			}
+		}
+		const next = pickNextDispatchableItem(store, skipIds, cachedWorktrees);
 		if (!next) return false;
 
 		dispatchedIds.add(next.id);
@@ -762,6 +788,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (ctx.mode === "tui") {
 			sidebar.mount(ctx);
 		}
+		void flowController.onSessionStart(ctx);
 		renderUI(ctx);
 
 		if (epicConfig && ctx.hasUI) {
@@ -787,6 +814,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", (_event, ctx) => {
 		const res = getReservation(ctx);
 		res.sentAt = undefined;
+		flowController.onAgentStart();
 	});
 
 	pi.on("session_before_compact", () => {
@@ -815,6 +843,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_settled", (event, ctx) => {
 		activeCtx = ctx;
+		flowController.onAgentEnd(ctx);
 
 		if (event.aborted) {
 			if (armed) {
@@ -836,12 +865,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("session_shutdown", (event) => {
+	pi.on("session_shutdown", async (event) => {
 		generation++;
 		clearPollTimer();
 		clearEpicRefreshTimer();
 		abortInFlightRequests();
 		sidebar.unmount();
+		await flowController.onSessionShutdown();
 		if (event.reason !== "reload" && activeCtx) {
 			try {
 				const res = getReservation(activeCtx);
