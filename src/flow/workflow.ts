@@ -621,6 +621,7 @@ export function createPRDeliveryTask(params: {
 				...cp,
 				phase: target,
 				seq: nextSeq,
+				...(target === "open_draft" ? { prDescription: undefined } : {}),
 				...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 				...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
 				...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),

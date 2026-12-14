@@ -634,7 +634,12 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				url = existing[0]!.url;
 				nodeId = existing[0]!.id;
 				reused = true;
-				notes.push(`Reused existing open PR #${number}`);
+				if (params.summary.trim()) {
+					await this.updatePrBody(params.repo, number, composePrBody(params.summary, params.title, params.issueNumber));
+					notes.push(`Reused existing open PR #${number} and updated description`);
+				} else {
+					notes.push(`Reused existing open PR #${number}`);
+				}
 			} else {
 				const body = composePrBody(params.summary, params.title, params.issueNumber);
 				const createArgs = [
