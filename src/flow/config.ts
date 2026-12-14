@@ -34,9 +34,9 @@ export const DEFAULT_PR_CONFIG: PrMetadataConfig = {
 export const DEFAULT_CONFIG: ProjectFlowConfig = {
 	repo: "",
 	defaultBranch: "main",
-	maxReviewRounds: 2,
+	maxReviewRounds: 4,
 	maxBotFixRounds: 4,
-	maxTurnsPerStep: 80,
+	maxTurnsPerStep: 160,
 	pollActiveMs: 35_000,
 	pollQuietMs: 75_000,
 	models: { ...DEFAULT_MODELS },

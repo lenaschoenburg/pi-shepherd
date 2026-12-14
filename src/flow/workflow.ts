@@ -552,7 +552,7 @@ export function createPRDeliveryTask(params: {
 					model: toModelRef(parsed),
 					thinkingLevel: parsed.thinkingLevel,
 					cwd: input.worktree,
-					maxTurns: input.maxTurnsPerStep,
+					maxTurns: Math.max(input.maxTurnsPerStep, 160),
 					extensions,
 					instructions: makeFlowTag(input.flowId, opts.step),
 				});
@@ -669,10 +669,12 @@ export function createPRDeliveryTask(params: {
 
 		if (cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)) {
 			const target = cmd.phase;
+			const resetReviewLoop = target === "implement" || target === "simplify";
 			const jumpedCp = stripUndefined<PRDeliveryCheckpoint>({
 				...cp,
 				phase: target,
 				seq: nextSeq,
+				...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
 				...(target === "open_draft" ? { prDescription: undefined } : {}),
 				...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 				...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
@@ -1941,25 +1943,29 @@ export function createPRDeliveryTask(params: {
 					cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)
 						? cmd.phase
 						: (cp.resumePhase ?? "implement");
+				const resetReviewLoop = cmd.command === "jump" && (target === "implement" || target === "simplify");
 
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
 					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
 						phase: target,
 						statusLine: `resumed -> ${target}`,
+						...(resetReviewLoop ? { reviewRound: 0 } : {}),
 						prNumber: cmd.prNumber ?? cp.prNumber,
 						prUrl: cmd.prUrl ?? cp.prUrl,
 						controlKey: undefined,
 					});
 					return {
 						status: "running",
-						checkpoint: {
+						checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 							...cp,
 							phase: target,
+							...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
+							...(cmd.command === "jump" && target === "open_draft" ? { prDescription: undefined } : {}),
 							...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 							...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
 							...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),
-						},
+						}),
 					};
 				}, context);
 				notify();

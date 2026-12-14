@@ -725,6 +725,17 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 
 			await eng.replyFlow({ flowId: "revcap", decision: "approve" });
 			await waitForCondition(async () => openedDraft === 1);
+
+			// Jumping back to simplify resets reviewRound to 0 so round numbering stays 1/N (never 4/2)
+			faux.appendResponses([
+				fauxAssistantMessage("Clean.\nSIMPLIFY_VERDICT: UPDATED"),
+				fauxAssistantMessage("Good.\nREVIEW_VERDICT: HAPPY"),
+				fauxAssistantMessage("Updated desc."),
+			]);
+			await waitForCondition(async () => Boolean((await eng.snapshotLedger()).flows["revcap"]?.controlKey));
+			await eng.controlFlow({ flowId: "revcap", command: "jump", phase: "simplify", note: "Try another cut" });
+			await waitForCondition(async () => openedDraft === 2);
+			assert.equal((await eng.snapshotLedger()).flows["revcap"]?.reviewRound, 1);
 			await eng.close();
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
