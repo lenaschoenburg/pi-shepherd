@@ -14,6 +14,8 @@ import {
 	type WatchStore,
 } from "./types.ts";
 
+export type SidebarViewMode = "stacks" | "epic";
+
 export interface PrRowView {
 	number: number;
 	title: string;
@@ -29,7 +31,25 @@ export interface PrRowView {
 	hasOpenBacklog: boolean;
 	isWorking: boolean;
 	isStacked: boolean;
+	/** Set when stacked on another open PR belonging to a different issue (used in epic view). */
 	crossIssueBasePr?: number;
+	/** Set when targeting a non-default branch that is not another open PR (e.g. integration base). */
+	externalBaseBranch?: string;
+	/** Owning issue in the epic tree (used as a dim tag in stacks view). */
+	ownerIssueNumber?: number;
+	ownerIssueUrl?: string;
+}
+
+export interface StackNodeView {
+	pr: PrRowView;
+	children: StackNodeView[];
+}
+
+export interface StackGroupView {
+	baseBranch: string;
+	isDefaultBase: boolean;
+	totalPrs: number;
+	roots: StackNodeView[];
 }
 
 export interface IssueNodeView {
@@ -67,6 +87,7 @@ export interface WorkspaceView {
 	openBacklog: BacklogItem[];
 	workingItemIds: ReadonlySet<number>;
 	milestoneGroups: MilestoneGroupView[];
+	stackGroups: StackGroupView[];
 	otherPrs: PrRowView[];
 	summary: {
 		openIssues: number;
@@ -87,6 +108,23 @@ export interface BuildWorkspaceViewInput {
 function isDefaultBranch(branch: string | undefined): boolean {
 	if (!branch) return true;
 	return branch === "main" || branch === "master";
+}
+
+function countStackNodes(nodes: StackNodeView[]): number {
+	let n = 0;
+	for (const node of nodes) {
+		n += 1 + countStackNodes(node.children);
+	}
+	return n;
+}
+
+function minPrNumberInSubtree(node: StackNodeView): number {
+	let min = node.pr.number;
+	for (const c of node.children) {
+		const cm = minPrNumberInSubtree(c);
+		if (cm < min) min = cm;
+	}
+	return min;
 }
 
 /**
@@ -140,35 +178,82 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 		});
 	}
 
-	// Build cross-epic stack index (headRefName -> prNumber, prNumber -> owningIssueNumber)
+	// Build cross-epic stack index (headRefName -> prNumber, prNumber -> owning issue)
 	const prByHeadBranch = new Map<string, number>();
-	const ownerIssueByPr = new Map<number, number>();
+	const ownerIssueByPr = new Map<number, { number: number; url: string }>();
 	for (const pr of prByNum.values()) {
 		if (pr.headRefName) prByHeadBranch.set(pr.headRefName, pr.number);
 	}
 	if (epic) {
 		const indexOwners = (node: EpicIssueNode) => {
-			for (const num of node.prNumbers) ownerIssueByPr.set(num, node.number);
+			for (const num of node.prNumbers) ownerIssueByPr.set(num, { number: node.number, url: node.url });
 			for (const child of node.children) indexOwners(child);
 		};
 		for (const feature of epic.tree) indexOwners(feature);
 	}
 
+	// Build cycle-safe parent/children PR dependency DAG and topological depth
+	const parentPrByPr = new Map<number, number>();
+	const childPrsByPr = new Map<number, number[]>();
+	for (const pr of prByNum.values()) {
+		if (pr.baseRefName && !isDefaultBranch(pr.baseRefName)) {
+			const parentNum = prByHeadBranch.get(pr.baseRefName);
+			if (parentNum && parentNum !== pr.number) {
+				parentPrByPr.set(pr.number, parentNum);
+			}
+		}
+	}
+	// Break any hypothetical cycles before indexing children / depth
+	for (const num of Array.from(parentPrByPr.keys())) {
+		const seen = new Set<number>([num]);
+		let cur = parentPrByPr.get(num);
+		while (cur !== undefined) {
+			if (seen.has(cur)) {
+				parentPrByPr.delete(num);
+				break;
+			}
+			seen.add(cur);
+			cur = parentPrByPr.get(cur);
+		}
+	}
+	for (const [child, parent] of parentPrByPr.entries()) {
+		const list = childPrsByPr.get(parent) ?? [];
+		list.push(child);
+		childPrsByPr.set(parent, list);
+	}
+	for (const list of childPrsByPr.values()) {
+		list.sort((a, b) => a - b);
+	}
+
+	const depthCache = new Map<number, number>();
+	const getStackDepth = (num: number): number => {
+		const cached = depthCache.get(num);
+		if (cached !== undefined) return cached;
+		const parent = parentPrByPr.get(num);
+		const d = parent === undefined ? 0 : getStackDepth(parent) + 1;
+		depthCache.set(num, d);
+		return d;
+	};
+
 	const toPrRow = (num: number, ownerIssueNum?: number): PrRowView | null => {
 		const pr = prByNum.get(num);
 		if (!pr) return null;
 		const watched = watchedByNum.get(num);
+		const owner = ownerIssueByPr.get(num);
 
 		let isStacked = false;
 		let crossIssueBasePr: number | undefined;
+		let externalBaseBranch: string | undefined;
 		if (pr.baseRefName && !isDefaultBranch(pr.baseRefName)) {
 			isStacked = true;
-			const parentPr = prByHeadBranch.get(pr.baseRefName);
-			if (parentPr && parentPr !== pr.number) {
+			const parentPr = parentPrByPr.get(pr.number);
+			if (parentPr !== undefined) {
 				const parentOwner = ownerIssueByPr.get(parentPr);
-				if (parentOwner !== undefined && parentOwner !== ownerIssueNum) {
+				if (parentOwner !== undefined && parentOwner.number !== ownerIssueNum) {
 					crossIssueBasePr = parentPr;
 				}
+			} else {
+				externalBaseBranch = pr.baseRefName;
 			}
 		}
 
@@ -188,9 +273,59 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			isWorking: workingPrs.has(pr.number),
 			isStacked,
 			crossIssueBasePr,
+			externalBaseBranch,
+			ownerIssueNumber: owner?.number,
+			ownerIssueUrl: owner?.url,
 		};
 	};
 
+	// --- Build StackGroups (pure git DAG grouped by root base branch) ---
+	const buildStackSubtree = (num: number): StackNodeView | null => {
+		const row = toPrRow(num, ownerIssueByPr.get(num)?.number);
+		if (!row) return null;
+		const children: StackNodeView[] = [];
+		for (const childNum of childPrsByPr.get(num) ?? []) {
+			const childNode = buildStackSubtree(childNum);
+			if (childNode) children.push(childNode);
+		}
+		return { pr: row, children };
+	};
+
+	const groupRootsByBase = new Map<string, StackNodeView[]>();
+	for (const pr of prByNum.values()) {
+		if (parentPrByPr.has(pr.number)) continue; // non-root; attached beneath its parent PR
+		const node = buildStackSubtree(pr.number);
+		if (!node) continue;
+		const base = pr.baseRefName || "main";
+		const list = groupRootsByBase.get(base) ?? [];
+		list.push(node);
+		groupRootsByBase.set(base, list);
+	}
+
+	const stackGroups: StackGroupView[] = [];
+	for (const [baseBranch, roots] of groupRootsByBase.entries()) {
+		const isDefault = isDefaultBranch(baseBranch);
+		// Within default branch: ready PRs before drafts, then PR number; within stack bases: PR number
+		roots.sort((a, b) => {
+			if (isDefault && a.pr.isDraft !== b.pr.isDraft) return a.pr.isDraft ? 1 : -1;
+			return a.pr.number - b.pr.number;
+		});
+		stackGroups.push({
+			baseBranch,
+			isDefaultBase: isDefault,
+			totalPrs: countStackNodes(roots),
+			roots,
+		});
+	}
+	stackGroups.sort((a, b) => {
+		if (a.isDefaultBase !== b.isDefaultBase) return a.isDefaultBase ? -1 : 1;
+		const minA = a.roots.length > 0 ? Math.min(...a.roots.map(minPrNumberInSubtree)) : Number.MAX_SAFE_INTEGER;
+		const minB = b.roots.length > 0 ? Math.min(...b.roots.map(minPrNumberInSubtree)) : Number.MAX_SAFE_INTEGER;
+		if (minA !== minB) return minA - minB;
+		return a.baseBranch.localeCompare(b.baseBranch);
+	});
+
+	// --- Build Epic Issue Tree (with fixed topological PR ordering inside each issue) ---
 	const placedPrs = new Set<number>();
 
 	const buildIssueView = (node: EpicIssueNode): IssueNodeView => {
@@ -202,6 +337,14 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 				prs.push(row);
 			}
 		}
+		prs.sort((a, b) => {
+			// Default-branch PRs first, then ascending global stack depth, then PR number
+			if (a.isStacked !== b.isStacked) return a.isStacked ? 1 : -1;
+			const da = getStackDepth(a.number);
+			const db = getStackDepth(b.number);
+			if (da !== db) return da - db;
+			return a.number - b.number;
+		});
 		return {
 			number: node.number,
 			title: node.title,
@@ -284,6 +427,7 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 		openBacklog,
 		workingItemIds: dispatchedIds,
 		milestoneGroups,
+		stackGroups,
 		otherPrs,
 		summary: {
 			openIssues: epic?.totalOpenIssues ?? 0,

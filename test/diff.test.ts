@@ -1279,5 +1279,142 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 			view.otherPrs.map((p) => p.number),
 			[99]
 		);
+
+		// stackGroups groups main roots (#10 with nested chain 11->12->13, and #99) cleanly
+		assert.equal(view.stackGroups.length, 1);
+		assert.equal(view.stackGroups[0]!.baseBranch, "main");
+		assert.equal(view.stackGroups[0]!.totalPrs, 5);
+		assert.deepEqual(
+			view.stackGroups[0]!.roots.map((r) => r.pr.number),
+			[10, 99]
+		);
+		assert.equal(view.stackGroups[0]!.roots[0]!.children[0]!.pr.number, 11);
+		assert.equal(view.stackGroups[0]!.roots[0]!.children[0]!.children[0]!.pr.number, 12);
+		assert.equal(view.stackGroups[0]!.roots[0]!.children[0]!.children[0]!.children[0]!.pr.number, 13);
+	});
+
+	it("groups cross-issue stacks by integration base branch and sorts epic PRs by global stack depth", () => {
+		const cfg = { root: "/tmp/proj", label: "Demo", repo: "org/repo", epic: 1, trackedPrs: [] };
+		const store = createEmptyStore("/tmp/proj", "org/repo");
+		const pr = (num: number, head: string, base: string, isDraft = false) => ({
+			repo: "org/repo",
+			number: num,
+			title: `PR ${num}`,
+			url: `https://github.com/org/repo/pull/${num}`,
+			headRefName: head,
+			baseRefName: base,
+			isDraft,
+			checkState: "green" as const,
+			reviewDecision: null,
+			authorLogin: "alice",
+		});
+
+		// Cross-issue chain on `integ/wave2`: #300 (Issue 14) -> #200 (Issue 13) -> #250 (Issue 14)
+		// Plus standalone `main` PR #101 (ready) and #102 (draft) + child #103 -> #101
+		const discovered = [
+			pr(101, "feat/standalone", "main", false),
+			pr(102, "feat/draft", "main", true),
+			pr(103, "feat/child-of-101", "feat/standalone", false),
+			pr(300, "feat/root-wave2", "integ/wave2", false),
+			pr(200, "feat/mid-wave2", "feat/root-wave2", false),
+			pr(250, "feat/top-wave2", "feat/mid-wave2", false),
+		];
+		store.epic = {
+			fetchedAt: 1000,
+			repo: "org/repo",
+			epicNumber: 1,
+			epicTitle: "Epic",
+			epicUrl: "https://github.com/org/repo/issues/1",
+			epicStatus: "In progress",
+			epicStatusCategory: "started",
+			viewerLogin: "alice",
+			totalOpenIssues: 3,
+			tree: [
+				{
+					number: 10,
+					title: "Feature",
+					state: "OPEN",
+					url: "https://github.com/org/repo/issues/10",
+					milestone: "alpha3",
+					milestoneDueOn: null,
+					status: "In review",
+					statusCategory: "started",
+					blocked: false,
+					prNumbers: [],
+					children: [
+						{
+							number: 13,
+							title: "Task 13",
+							state: "OPEN",
+							url: "https://github.com/org/repo/issues/13",
+							milestone: "alpha3",
+							milestoneDueOn: null,
+							status: "In review",
+							statusCategory: "started",
+							blocked: false,
+							prNumbers: [200, 103, 101],
+							children: [],
+						},
+						{
+							number: 14,
+							title: "Task 14",
+							state: "OPEN",
+							url: "https://github.com/org/repo/issues/14",
+							milestone: "alpha3",
+							milestoneDueOn: null,
+							status: "In review",
+							statusCategory: "started",
+							blocked: false,
+							prNumbers: [250, 300, 102],
+							children: [],
+						},
+					],
+				},
+			],
+			unassignedPrNumbers: [],
+			discoveredPrs: Object.fromEntries(discovered.map((p) => [prKey("org/repo", p.number), p])),
+		};
+
+		const view = buildWorkspaceView({
+			epicCfg: cfg,
+			store,
+			armed: false,
+			polling: false,
+			epicLoading: false,
+			dispatchedIds: new Set(),
+		});
+
+		// 1. stackGroups: `main` first (ready #101 with child #103, then draft #102), then `integ/wave2` (#300->#200->#250)
+		assert.equal(view.stackGroups.length, 2);
+		assert.equal(view.stackGroups[0]!.baseBranch, "main");
+		assert.equal(view.stackGroups[0]!.totalPrs, 3);
+		assert.deepEqual(
+			view.stackGroups[0]!.roots.map((r) => r.pr.number),
+			[101, 102]
+		);
+		assert.equal(view.stackGroups[0]!.roots[0]!.children[0]!.pr.number, 103);
+
+		assert.equal(view.stackGroups[1]!.baseBranch, "integ/wave2");
+		assert.equal(view.stackGroups[1]!.totalPrs, 3);
+		const wave2Root = view.stackGroups[1]!.roots[0]!;
+		assert.equal(wave2Root.pr.number, 300);
+		assert.equal(wave2Root.pr.ownerIssueNumber, 14);
+		assert.equal(wave2Root.pr.externalBaseBranch, "integ/wave2");
+		assert.equal(wave2Root.children[0]!.pr.number, 200);
+		assert.equal(wave2Root.children[0]!.pr.ownerIssueNumber, 13);
+		assert.equal(wave2Root.children[0]!.children[0]!.pr.number, 250);
+
+		// 2. epic view: default-branch PRs sort first, then ascending global stack depth (#300 depth 0 before #250 depth 2!)
+		const task13Prs = view.milestoneGroups[0]!.features[0]!.children[0]!.prs;
+		assert.deepEqual(
+			task13Prs.map((p) => p.number),
+			[101, 103, 200]
+		);
+		const task14Prs = view.milestoneGroups[0]!.features[0]!.children[1]!.prs;
+		assert.deepEqual(
+			task14Prs.map((p) => p.number),
+			[102, 300, 250]
+		);
+		assert.equal(task14Prs[1]!.externalBaseBranch, "integ/wave2");
 	});
 });

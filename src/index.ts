@@ -67,12 +67,13 @@ import {
 	type WatchStore,
 	type WorktreeInfo,
 } from "./types.ts";
-import { buildWorkspaceView } from "./view.ts";
+import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
 const STATUS_KEY = "shepherd";
 const WIDGET_KEY = "shepherd";
 const MODE_ENTRY_TYPE = "shepherd-mode";
 const LEGACY_MODE_ENTRY_TYPE = "pr-watch-mode";
+const SIDEBAR_VIEW_ENTRY_TYPE = "shepherd-sidebar-view";
 const WAKE_MESSAGE_TYPE = "shepherd";
 
 const POLL_FAST_MS = 15_000;
@@ -85,7 +86,7 @@ const IDLE_WAKE_SYMBOL = Symbol.for("pi.idle-wake.v1");
 const WAKE_PENDING_MS = 10_000;
 
 const WATCH_SUBCOMMANDS = ["on", "off", "epic", "refresh", "show", "hide"] as const;
-const SIDEBAR_SUBCOMMANDS = ["show", "hide", "toggle", "refresh"] as const;
+const SIDEBAR_SUBCOMMANDS = ["stacks", "epic", "show", "hide", "toggle", "refresh"] as const;
 
 interface IdleWakeReservation {
 	sessionId: string;
@@ -189,6 +190,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let cachedWorktrees: WorktreeInfo[] = [];
 
 	let armed = false;
+	let sidebarViewMode: SidebarViewMode = "stacks";
 	let compacting = false;
 	let polling = false;
 	let hasPendingCiBuffer = false;
@@ -215,6 +217,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				epicLoading,
 				dispatchedIds,
 			}),
+		getViewMode: () => sidebarViewMode,
+		onToggleViewMode: () => {
+			sidebarViewMode = sidebarViewMode === "stacks" ? "epic" : "stacks";
+			persistSidebarViewMode();
+			renderUI(activeCtx);
+		},
 		onToggleArmed: () => {
 			armed = !armed;
 			persistArmedMode();
@@ -271,6 +279,27 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		} catch {
 			// Ignore if called before session is bound
 		}
+	}
+
+	function persistSidebarViewMode() {
+		try {
+			pi.appendEntry(SIDEBAR_VIEW_ENTRY_TYPE, { mode: sidebarViewMode });
+		} catch {
+			// Ignore if called before session is bound
+		}
+	}
+
+	function restoreSidebarViewMode(ctx: ExtensionContext): SidebarViewMode {
+		let lastMode: SidebarViewMode = "stacks";
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type === "custom" && entry.customType === SIDEBAR_VIEW_ENTRY_TYPE) {
+				const data = entry.data as { mode?: unknown } | undefined;
+				if (data?.mode === "stacks" || data?.mode === "epic") {
+					lastMode = data.mode;
+				}
+			}
+		}
+		return lastMode;
 	}
 
 	function restoreArmedModeOnReload(ctx: ExtensionContext): boolean {
@@ -727,6 +756,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		// Preserve armed state only on /reload; fresh sessions start calmly in collect mode
 		armed = event.reason === "reload" ? restoreArmedModeOnReload(ctx) : false;
+		sidebarViewMode = restoreSidebarViewMode(ctx);
 		widgetMode = "auto";
 
 		if (ctx.mode === "tui") {
@@ -1181,6 +1211,15 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 			if (ctx.mode !== "tui") {
 				ctx.ui.notify("Sidebar is only available in interactive TUI mode.", "info");
+				return;
+			}
+
+			if (sub === "stacks" || sub === "epic") {
+				sidebarViewMode = sub;
+				persistSidebarViewMode();
+				sidebar.resetScroll();
+				sidebar.setVisible(true, ctx);
+				renderUI(ctx);
 				return;
 			}
 

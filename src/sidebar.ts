@@ -16,7 +16,14 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import type { IssueNodeView, PrRowView, WorkspaceView } from "./view.ts";
+import type {
+	IssueNodeView,
+	PrRowView,
+	SidebarViewMode,
+	StackGroupView,
+	StackNodeView,
+	WorkspaceView,
+} from "./view.ts";
 
 const HOST_WIDGET_KEY = "shepherd-sidebar-host";
 const MIN_TERMINAL_WIDTH = 105;
@@ -24,14 +31,18 @@ const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "S
 
 export interface SidebarCallbacks {
 	getView: () => WorkspaceView;
+	getViewMode: () => SidebarViewMode;
+	onToggleViewMode: () => void;
 	onToggleArmed: () => void;
 	onRefresh: () => void;
 }
 
+type HeaderAction = "toggle-view" | "toggle-auto" | "refresh" | "close";
+
 interface HeaderHitbox {
 	startX: number;
 	endX: number;
-	action: "toggle-auto" | "refresh" | "close";
+	action: HeaderAction;
 }
 
 interface MouseEventLike {
@@ -127,6 +138,17 @@ function paintWithBg(line: string, bgAnsi: string): string {
 	return `${bgAnsi}${restored}\x1b[0m`;
 }
 
+function flattenLinearChain(root: StackNodeView): StackNodeView[] | null {
+	const chain: StackNodeView[] = [];
+	let cur: StackNodeView | undefined = root;
+	while (cur) {
+		chain.push(cur);
+		if (cur.children.length > 1) return null;
+		cur = cur.children[0];
+	}
+	return chain;
+}
+
 export class WorkSidebarPanel implements Component {
 	private tui: TUI;
 	private theme: Theme;
@@ -134,18 +156,25 @@ export class WorkSidebarPanel implements Component {
 	private maxScroll = 0;
 	private headerHitboxes: HeaderHitbox[] = [];
 	private getView: () => WorkspaceView;
-	private onAction: (action: "toggle-auto" | "refresh" | "close") => void;
+	private getViewMode: () => SidebarViewMode;
+	private onAction: (action: HeaderAction) => void;
 
 	constructor(
 		tui: TUI,
 		theme: Theme,
 		getView: () => WorkspaceView,
-		onAction: (action: "toggle-auto" | "refresh" | "close") => void
+		getViewMode: () => SidebarViewMode,
+		onAction: (action: HeaderAction) => void
 	) {
 		this.tui = tui;
 		this.theme = theme;
 		this.getView = getView;
+		this.getViewMode = getViewMode;
 		this.onAction = onAction;
+	}
+
+	resetScroll() {
+		this.scrollOffset = 0;
 	}
 
 	setTheme(theme: Theme) {
@@ -186,27 +215,30 @@ export class WorkSidebarPanel implements Component {
 		treePrefix: string,
 		continuationIndent: string,
 		contentW: number,
-		th: Theme
+		th: Theme,
+		options?: {
+			pillOverride?: string;
+			showIssueTag?: boolean;
+			showStackDetails?: boolean;
+		}
 	): string[] {
 		// Two orthogonal visual channels on line 1 (GitHub color coding):
-		//   1. `PR`/`↳` + `#number` color = review state:
+		//   1. `PR`/`↳`/`1..N` + `#number` color = review state:
 		//      bold green = approved · bold red = changes requested · blue = in review · gray = draft
 		//   2. `✓` / `✗` / `◔` icon = CI state only (never overloaded with review or conflict)
 		const isApproved = pr.reviewDecision === "APPROVED" && !pr.isDraft;
 		const isChangesRequested = pr.reviewDecision === "CHANGES_REQUESTED" && !pr.isDraft;
 
-		const prPill = pr.isStacked
-			? th.fg(
-					isApproved ? "success" : isChangesRequested ? "error" : "dim",
-					isApproved || isChangesRequested ? th.bold("↳ ") : "↳ "
-				)
-			: pr.isDraft
-				? th.fg("dim", "PR")
-				: isApproved
-					? th.fg("success", th.bold("PR"))
-					: isChangesRequested
-						? th.fg("error", th.bold("PR"))
-						: th.fg("muted", "PR");
+		const pillColor = isApproved ? "success" : isChangesRequested ? "error" : pr.isDraft ? "dim" : "muted";
+		const pillText = options?.pillOverride
+			? options.pillOverride
+			: pr.isStacked
+				? "↳ "
+				: "PR";
+		const styledPill =
+			isApproved || isChangesRequested
+				? th.fg(pillColor, th.bold(pillText))
+				: th.fg(pr.isStacked && !options?.pillOverride ? "dim" : pillColor, pillText);
 
 		const ciIcon =
 			pr.checkState === "failing"
@@ -217,8 +249,17 @@ export class WorkSidebarPanel implements Component {
 						? th.fg("warning", "◔")
 						: th.fg("dim", "·");
 
-		const lead = `${treePrefix}${prPill} ${ciIcon} `;
-		const linkBudget = Math.max(8, contentW - visibleWidth(lead));
+		const lead = `${treePrefix}${styledPill} ${ciIcon} `;
+
+		let issueSuffix = "";
+		let issueSuffixW = 0;
+		if (options?.showIssueTag && pr.ownerIssueNumber && contentW >= 46) {
+			const tagText = `#${pr.ownerIssueNumber}`;
+			issueSuffix = safeLink(th.fg("dim", tagText), pr.ownerIssueUrl);
+			issueSuffixW = 1 + tagText.length;
+		}
+
+		const linkBudget = Math.max(8, contentW - visibleWidth(lead) - issueSuffixW);
 
 		const numColor = isChangesRequested
 			? "error"
@@ -233,21 +274,98 @@ export class WorkSidebarPanel implements Component {
 				: th.fg(numColor, `#${pr.number}`);
 		const titleColor = pr.isDraft ? "dim" : isApproved ? "text" : "muted";
 		const prText = `${numPart} ${th.fg(titleColor, pr.title)}`;
-		const linked = safeLink(truncateToWidth(prText, linkBudget, "…", false), pr.url);
-		const lines = [`${lead}${linked}`];
+		const clipped = truncateToWidth(prText, linkBudget, "…", false);
+		const linked = safeLink(clipped, pr.url);
+
+		let line1: string;
+		if (issueSuffix) {
+			const pad = Math.max(1, contentW - visibleWidth(lead) - visibleWidth(clipped) - (issueSuffixW - 1));
+			line1 = `${lead}${linked}${" ".repeat(pad)}${issueSuffix}`;
+		} else {
+			line1 = `${lead}${linked}`;
+		}
+		const lines = [line1];
 
 		// Line 2: reserved strictly for rare operational states not expressible via the 2 line-1 channels
 		const details: string[] = [];
 		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
 		if (pr.inMergeQueue) details.push(th.fg("warning", "in merge queue"));
 		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
-		if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
+		if (options?.showStackDetails !== false) {
+			if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
+			else if (pr.externalBaseBranch) details.push(th.fg("dim", `on ${pr.externalBaseBranch}`));
+		}
 
 		if (details.length > 0) {
-			lines.push(`${continuationIndent}     ${details.join(th.fg("dim", " · "))}`);
+			const pillColPad = " ".repeat(Math.max(2, visibleWidth(pillText)) + 3);
+			lines.push(`${continuationIndent}${pillColPad}${details.join(th.fg("dim", " · "))}`);
 		}
 
 		return lines;
+	}
+
+	private renderStackGroup(
+		group: StackGroupView,
+		contentW: number,
+		th: Theme,
+		pushRow: (text: string) => void
+	) {
+		const countText = group.totalPrs === 1 ? "1 PR" : `${group.totalPrs} PRs`;
+		const headerName = group.isDefaultBase
+			? th.fg("text", th.bold(group.baseBranch))
+			: th.fg("accent", th.bold(group.baseBranch));
+		pushRow(`${headerName} ${th.fg("dim", `(${countText})`)}`);
+
+		// Pure linear chain on a non-default integration base: render flat numbered 1..N (no staircase!)
+		if (!group.isDefaultBase && group.roots.length === 1) {
+			const chain = flattenLinearChain(group.roots[0]!);
+			if (chain && chain.length >= 2) {
+				const numWidth = Math.max(2, String(chain.length).length);
+				for (let i = 0; i < chain.length; i++) {
+					const isLast = i === chain.length - 1;
+					const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
+					const contIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
+					const stepPill = String(i + 1).padEnd(numWidth, " ");
+					for (const line of this.renderPrLines(chain[i]!.pr, branchGlyph, contIndent, contentW, th, {
+						pillOverride: stepPill,
+						showIssueTag: true,
+						showStackDetails: false,
+					})) {
+						pushRow(line);
+					}
+				}
+				return;
+			}
+		}
+
+		// Tree rendering (used for `main` standalone PRs + children, and any branching stack DAG)
+		const renderStackNode = (
+			node: StackNodeView,
+			linePrefix: string,
+			childIndent: string,
+			isRoot: boolean
+		) => {
+			for (const line of this.renderPrLines(node.pr, linePrefix, childIndent, contentW, th, {
+				pillOverride: isRoot && group.isDefaultBase ? "PR" : "↳ ",
+				showIssueTag: true,
+				showStackDetails: false,
+			})) {
+				pushRow(line);
+			}
+			for (let i = 0; i < node.children.length; i++) {
+				const isLast = i === node.children.length - 1;
+				const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
+				const nextIndent = childIndent + th.fg("borderMuted", isLast ? "   " : "│  ");
+				renderStackNode(node.children[i]!, `${childIndent}${branchGlyph}`, nextIndent, false);
+			}
+		};
+
+		for (let i = 0; i < group.roots.length; i++) {
+			const isLast = i === group.roots.length - 1;
+			const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
+			const nextIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
+			renderStackNode(group.roots[i]!, branchGlyph, nextIndent, true);
+		}
 	}
 
 	render(width: number): string[] {
@@ -264,8 +382,21 @@ export class WorkSidebarPanel implements Component {
 		const maxBodyLines = Math.max(4, maxPanelHeight - 4);
 
 		// --- Header + hitboxes (row index 1) ---
+		const requestedMode = this.getViewMode();
+		const canToggleMode = Boolean(view.epic) && view.stackGroups.length > 0;
+		const effectiveMode: SidebarViewMode =
+			view.epic && requestedMode === "epic"
+				? "epic"
+				: view.stackGroups.length > 0
+					? "stacks"
+					: "epic";
+
 		this.headerHitboxes = [];
-		const rightButtons: Array<{ label: string; rawWidth: number; action: HeaderHitbox["action"] }> = [];
+		const rightButtons: Array<{ label: string; rawWidth: number; action: HeaderAction }> = [];
+		if (canToggleMode) {
+			const modeLabel = th.fg("accent", `[${effectiveMode}]`);
+			rightButtons.push({ label: modeLabel, rawWidth: visibleWidth(modeLabel), action: "toggle-view" });
+		}
 		if (view.summary.watchedPrs > 0) {
 			const autoLabel = view.armed ? th.fg("success", "[auto:on]") : th.fg("dim", "[auto:off]");
 			rightButtons.push({ label: autoLabel, rawWidth: visibleWidth(autoLabel), action: "toggle-auto" });
@@ -278,16 +409,20 @@ export class WorkSidebarPanel implements Component {
 		const rightStr = rightButtons.map((b) => b.label).join(" ");
 		const rightW = visibleWidth(rightStr);
 
+		const maxTitleW = Math.max(8, innerW - rightW - 3);
 		let titleStr: string;
 		if (view.epic) {
 			const labelLink = safeLink(th.fg("mdLink", th.bold(`▸ ${view.epic.label}`)), view.epic.url);
+			const baseTitle = `${labelLink}${th.fg("dim", ` #${view.epic.number}`)}`;
 			const stTag = view.epic.status ? ` ${th.fg("dim", `· ${view.epic.status}`)}` : "";
-			titleStr = `${labelLink}${th.fg("dim", ` #${view.epic.number}`)}${stTag}`;
+			// Only append epic status if it fits without chopping mid-word
+			titleStr = stTag && visibleWidth(baseTitle) + visibleWidth(stTag) <= maxTitleW
+				? `${baseTitle}${stTag}`
+				: baseTitle;
 		} else {
 			titleStr = th.fg("accent", th.bold("👁 Shepherd"));
 		}
 
-		const maxTitleW = Math.max(8, innerW - rightW - 3);
 		const clippedTitle = truncateToWidth(titleStr, maxTitleW, "…", false);
 		const gap = Math.max(1, innerW - 2 - visibleWidth(clippedTitle) - rightW);
 		const headerContent = ` ${clippedTitle}${" ".repeat(gap)}${rightStr} `;
@@ -339,7 +474,21 @@ export class WorkSidebarPanel implements Component {
 			pushRow("");
 		}
 
-		if (view.epic) {
+		if (effectiveMode === "stacks" && view.stackGroups.length > 0) {
+			const defaultGroup = view.stackGroups.find((g) => g.isDefaultBase);
+			const baseStackCount = view.stackGroups.filter((g) => !g.isDefaultBase).length;
+			const summaryParts = [`${view.summary.openPrs} PRs`];
+			if (defaultGroup) summaryParts.push(`${defaultGroup.totalPrs} on ${defaultGroup.baseBranch}`);
+			if (baseStackCount > 0) {
+				summaryParts.push(`${baseStackCount} ${baseStackCount === 1 ? "base stack" : "base stacks"}`);
+			}
+			pushRow(th.fg("dim", summaryParts.join(" · ")));
+
+			for (let g = 0; g < view.stackGroups.length; g++) {
+				pushRow("");
+				this.renderStackGroup(view.stackGroups[g]!, contentW, th, pushRow);
+			}
+		} else if (view.epic) {
 			const summaryParts = [
 				`${view.summary.openIssues} issues`,
 				`${view.summary.openPrs} PRs`,
@@ -575,6 +724,10 @@ export class SidebarController {
 		return !this.userHidden;
 	}
 
+	resetScroll() {
+		this.panel?.resetScroll();
+	}
+
 	sync() {
 		if (!this.activeCtx || this.activeCtx.mode !== "tui" || !this.activeTui || !this.activeTheme) {
 			return;
@@ -589,6 +742,7 @@ export class SidebarController {
 				this.activeTui,
 				this.activeTheme,
 				this.callbacks.getView,
+				this.callbacks.getViewMode,
 				(action) => {
 					if (action === "close") {
 						this.userHidden = true;
@@ -603,6 +757,9 @@ export class SidebarController {
 						this.callbacks.onRefresh();
 					} else if (action === "toggle-auto") {
 						this.callbacks.onToggleArmed();
+					} else if (action === "toggle-view") {
+						this.panel?.resetScroll();
+						this.callbacks.onToggleViewMode();
 					}
 				}
 			);
