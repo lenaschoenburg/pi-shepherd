@@ -639,6 +639,11 @@ export class FlowController {
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
 		this.#agentBusy = false;
 		this.#armed = this.#restoreArmed(ctx);
+		if (ctx.hasUI) {
+			// Clear any stale status/widget left behind by the retired standalone `pr-flow` extension
+			ctx.ui.setStatus("pr-flow", undefined);
+			ctx.ui.setWidget("pr-flow", undefined);
+		}
 
 		if (this.#armed) {
 			try {
