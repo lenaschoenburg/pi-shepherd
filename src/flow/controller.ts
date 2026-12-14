@@ -874,11 +874,16 @@ export class FlowController {
 			return this.#ctx.modelRegistry as unknown as PiModelRegistryLike;
 		});
 
+		const cfg = loadProjectFlowConfig(this.#projectRoot);
+		const shellEnv =
+			Object.keys(cfg.env).length > 0 ? { ...process.env, ...cfg.env } : undefined;
+
 		this.#engine = await PrFlowEngine.openSqlite({
 			dbPath: paths.dbPath,
 			lockPath: paths.lockPath,
 			projectRoot: this.#projectRoot,
 			models,
+			...(shellEnv ? { shellEnv } : {}),
 			startScheduling,
 			callbacks: {
 				onLedgerUpdated: (ledger) => {

@@ -87,6 +87,7 @@ export interface ProjectFlowConfig {
 	pr: PrMetadataConfig;
 	ignoreChecks: IgnoreCheckRule[];
 	hooks: FlowHooksConfig;
+	env: Record<string, string>;
 }
 
 export interface FlowStartOverrides {

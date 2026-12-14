@@ -43,6 +43,7 @@ export const DEFAULT_CONFIG: ProjectFlowConfig = {
 	pr: { ...DEFAULT_PR_CONFIG, issueStatus: {} },
 	ignoreChecks: [],
 	hooks: {},
+	env: {},
 };
 
 interface RawPrFlowFile {
@@ -57,6 +58,7 @@ interface RawPrFlowFile {
 	pr?: Partial<PrMetadataConfig>;
 	ignoreChecks?: IgnoreCheckRule[];
 	hooks?: Partial<FlowHooksConfig>;
+	env?: Record<string, unknown>;
 }
 
 interface RawShepherdFile {
@@ -149,6 +151,13 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		...(flow?.hooks?.beforeReady ? { beforeReady: flow.hooks.beforeReady } : {}),
 	};
 
+	const env: Record<string, string> = {};
+	if (flow?.env && typeof flow.env === "object" && !Array.isArray(flow.env)) {
+		for (const [k, v] of Object.entries(flow.env)) {
+			if (typeof v === "string" && k.trim()) env[k.trim()] = v;
+		}
+	}
+
 	return {
 		repo: flow?.repo?.trim() || shepherd?.repo?.trim() || "",
 		defaultBranch: flow?.defaultBranch?.trim() || DEFAULT_CONFIG.defaultBranch,
@@ -161,6 +170,7 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		pr,
 		ignoreChecks,
 		hooks,
+		env,
 	};
 }
 

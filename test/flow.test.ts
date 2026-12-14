@@ -25,6 +25,9 @@ import {
 	type PrSnapshot,
 } from "../src/flow/github.ts";
 import {
+	buildHumanFixPrompt,
+	buildImplementPrompt,
+	buildReviewPrompt,
 	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
 	parseSimplifyVerdict,
@@ -1199,5 +1202,40 @@ describe("shepherd sidebar integration with active flows", () => {
 		assert.equal(view.prePrFlows[0]!.flowId, "3-new-task");
 		assert.equal(view.milestoneGroups[0]!.features[0]!.children[0]!.activeFlows[0]!.flowId, "3-new-task");
 		assert.equal(view.unlinkedPrePrFlows.length, 0);
+	});
+});
+
+describe("prompt & config papercut guards", () => {
+	it("loads custom env variables from .pr-flow.json", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-env-"));
+		try {
+			fs.writeFileSync(
+				path.join(tmpDir, ".pr-flow.json"),
+				JSON.stringify({ repo: "org/repo", env: { JAVA_HOME: "/opt/jdk-25", IGNORED_NUM: 123 } }),
+			);
+			const cfg = loadProjectFlowConfig(tmpDir);
+			assert.deepEqual(cfg.env, { JAVA_HOME: "/opt/jdk-25" });
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("differentiates Draft PR vs active human-review commit rules and ignores upstream warnings", () => {
+		const input = makeInput("/tmp/wt");
+		const impl = buildImplementPrompt(input);
+		assert.match(impl, /pre-existing upstream build/i);
+		assert.match(impl, /do NOT call `ask_coordinator`/i);
+		assert.match(impl, /cwd.*worktree/i);
+
+		const review = buildReviewPrompt(input, 1);
+		assert.match(review, /solely over commit count/i);
+
+		const draftFix = buildHumanFixPrompt({ input, prNumber: 42, reason: "tweak", isDraft: true });
+		assert.match(draftFix, /Draft PR #42/);
+		assert.match(draftFix, /--force-with-lease/);
+		assert.doesNotMatch(draftFix, /do NOT force-push/i);
+
+		const humanFix = buildHumanFixPrompt({ input, prNumber: 42, reason: "review", isDraft: false });
+		assert.match(humanFix, /do NOT force-push\/rewrite reviewed commits/i);
 	});
 });

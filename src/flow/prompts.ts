@@ -17,6 +17,15 @@ export interface TriageVerdict {
 	draftReply: string;
 }
 
+const BUILD_WARNINGS_RULE =
+	"- Ignore pre-existing upstream build, annotation-processor, JVM, or dependency warnings outside your changed files — only fix warnings introduced by your diff, and do NOT call `ask_coordinator` to ask permission over unchanged upstream warnings.";
+
+function toolHygieneRule(baseBranch: string, readOnly: boolean): string {
+	const diffBase = baseBranch.startsWith("origin/") ? baseBranch : `origin/${baseBranch}`;
+	const fileTools = readOnly ? "`read`" : "`read`/`edit`/`write`";
+	return `- Tool hygiene: \`bash\` already runs with \`cwd\` set to the worktree (no need to run \`cd\`/\`pwd\` on every call). Prefer ${fileTools} over \`cat\`/\`sed\`/\`python3\` loops in \`bash\`, and diff against \`${diffBase}...HEAD\` (never local \`${baseBranch}\`).`;
+}
+
 export function buildImplementPrompt(input: PRDeliveryInput, extraNote?: string): string {
 	return [
 		`You are implementing a PR in worktree: ${input.worktree}`,
@@ -31,6 +40,8 @@ export function buildImplementPrompt(input: PRDeliveryInput, extraNote?: string)
 		"- Treat `Task` above as a **problem statement and initial direction**, not an infallible spec. Once you read the actual code, if any requested detail turns out to be over-defensive, awkward, or contradicted by the codebase or threat model, challenge it via `ask_coordinator` instead of blindly implementing it.",
 		"- Implement the smallest complete, clean change that satisfies the problem.",
 		"- Run the relevant build, test, and style/static checks yourself before finishing.",
+		BUILD_WARNINGS_RULE,
+		toolHygieneRule(input.baseBranch, false),
 		"- Commit your changes on this branch in clean, logical Conventional Commits (`<type>: <description>` <= 72 chars with body explaining what/why). Do NOT push or open a PR — the workflow handles that next.",
 		"- If you hit a genuine design ambiguity, missing requirement, or blocking trade-off that you cannot resolve safely from the repo/docs, call `ask_coordinator` with a crisp question and wait for the answer.",
 		"- End with a concise summary (what changed, key tests verified).",
@@ -68,7 +79,9 @@ export function buildSimplifyPrompt(
 	lines.push(
 		"",
 		"## Commit & Output Contract",
-		"- If you made changes, run relevant tests/checks and commit them as clean follow-up Conventional Commit(s) on this branch (do NOT push).",
+		BUILD_WARNINGS_RULE,
+		toolHygieneRule(input.baseBranch, false),
+		"- If you made changes, run relevant tests/checks and commit them cleanly on this branch (do NOT push). Because this is still pre-human-review, prefer folding small fixes/simplifications into the relevant logical feature commit(s) (or a single clean follow-up commit when structurally distinct) rather than accumulating a tail of tiny fixup commits.",
 		"- If you hit a genuine ambiguity, call `ask_coordinator`.",
 		"- End your final message with an explicit verdict line on its own line:",
 		"  `SIMPLIFY_VERDICT: UPDATED`  (if you committed improvements)",
@@ -98,7 +111,8 @@ export function buildReviewPrompt(
 		"2. Did simplification accidentally remove a subtle guard or weaken a test?",
 		"3. **Threat-Model & Asymmetry Check:** Treat `Task Context` as a problem statement, not a rigid spec. Flag any extra validation pass, double-work, defensive guard, or unexplained behavioral asymmetry between sibling paths that lacks a concrete, realistic production failure scenario (even if it looked requested in the task).",
 		"4. Are there still major structural simplifications worth taking (ponytail)?",
-		"5. Cap findings at **at most 5 concrete, high-signal items** — do NOT request cosmetic nits or style churn.",
+		"5. Cap findings at **at most 5 concrete, high-signal items** — do NOT request cosmetic nits or style churn, and do NOT return `REVIEW_VERDICT: NEEDS_CHANGES` solely over commit count or commit-history squashing if the code and tests are clean (you may mention commit tidying as a non-blocking note under `REVIEW_VERDICT: HAPPY`).",
+		toolHygieneRule(input.baseBranch, true),
 		"",
 		"## Verdict Contract",
 		"End your final message with an explicit verdict line on its own line:",
@@ -150,6 +164,8 @@ export function buildBotFixPrompt(params: {
 		"## Instructions",
 		"- Inspect CI logs (`gh run view --job <id> --log-failed` if needed) and evaluate each bot finding critically (apply `ponytail`: fix real bugs/valid points; politely explain & decline false positives or over-engineering).",
 		"- Verify your fixes locally with relevant tests/checks.",
+		BUILD_WARNINGS_RULE,
+		toolHygieneRule(params.input.baseBranch, false),
 		"- Commit in clean Conventional Commit(s) and push (`git push origin " + params.input.branch + "`).",
 		"- For each inline bot review thread (`commentId`), reply via REST (`gh api -X POST repos/" +
 			params.input.repo +
@@ -201,9 +217,11 @@ export function buildHumanFixPrompt(params: {
 	feedback?: readonly HumanFeedbackItem[];
 	failedChecks?: readonly PrCheckItem[];
 	extraGuidance?: string;
+	isDraft?: boolean;
 }): string {
+	const prLabel = params.isDraft ? `Draft PR #${params.prNumber}` : `PR #${params.prNumber}`;
 	const sections = [
-		`You are addressing an update on PR #${params.prNumber} (${params.input.repo}).`,
+		`You are addressing an update on ${prLabel} (${params.input.repo}).`,
 		`Worktree: ${params.input.worktree} | Branch: ${params.input.branch}`,
 		`Trigger: ${params.reason}`,
 	];
@@ -230,13 +248,23 @@ export function buildHumanFixPrompt(params: {
 		sections.push("", "## Coordinator / Author Guidance", params.extraGuidance);
 	}
 
+	const commitRule = params.isDraft
+		? `- Make the fix cleanly, verify with relevant tests/checks, and push. Because this PR is still a **Draft** with no human reviews yet, amending/squashing into clean logical commits and pushing with \`git push --force-with-lease origin ${params.input.branch}\` is authorized whenever helpful or requested.`
+		: "- Make the fix cleanly, verify with relevant tests/checks, commit as a new follow-up Conventional Commit (do NOT force-push/rewrite reviewed commits during active human review unless resolving a merge conflict requires rebase), and push.";
+
 	sections.push(
 		"",
 		"## Instructions",
-		"- Make the fix cleanly, verify with relevant tests/checks, commit as a new follow-up Conventional Commit (do NOT force-push/rewrite reviewed commits during active human review unless resolving a merge conflict requires rebase), and push.",
-		"- Reply to any inline review comment via REST (`pulls/" +
-			params.prNumber +
-			"/comments/<commentId>/replies`) with plain-text commit SHAs (no backticks). Leave human review threads UNRESOLVED so the reviewer can resolve them.",
+		commitRule,
+		BUILD_WARNINGS_RULE,
+		toolHygieneRule(params.input.baseBranch, false),
+		...(!params.isDraft || params.feedback?.length
+			? [
+					"- Reply to any inline review comment via REST (`pulls/" +
+						params.prNumber +
+						"/comments/<commentId>/replies`) with plain-text commit SHAs (no backticks). Leave human review threads UNRESOLVED so the reviewer can resolve them.",
+				]
+			: []),
 		"- Call `ask_coordinator` if anything is unclear.",
 	);
 

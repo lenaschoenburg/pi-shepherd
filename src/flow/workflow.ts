@@ -90,6 +90,8 @@ export interface PrFlowEngineOptions {
 	models: Models | (() => Models);
 	gateway?: GitHubGateway;
 	callbacks?: EngineCallbacks;
+	/** Optional shell environment merged for sub-agent bash tools (e.g. JAVA_HOME from .pr-flow.json). */
+	shellEnv?: NodeJS.ProcessEnv;
 	/** Optional clock override for deterministic tests. */
 	now?: () => number;
 }
@@ -139,7 +141,11 @@ function buildContextSections(projectRoot: string): Extension {
 		const cwd = input.agent.cwd;
 		if (cwd && path.resolve(cwd) !== path.resolve(projectRoot)) {
 			const wtAgents = readOptionalFile(path.join(cwd, "AGENTS.md"), 6_000);
-			if (wtAgents) parts.push(`## Worktree AGENTS.md (${cwd})\n${wtAgents}`);
+			if (wtAgents) {
+				parts.push(
+					`## Worktree AGENTS.md (${cwd})\n> Note: Project AGENTS.md above overrides this Worktree AGENTS.md on any conflict; do not fetch external/remote AGENTS.md URLs via curl.\n\n${wtAgents}`,
+				);
+			}
 		}
 
 		const ponytail = readOptionalFile(
@@ -1511,6 +1517,7 @@ export function createPRDeliveryTask(params: {
 							prNumber: cp.prNumber,
 							reason: "Author requested changes before marking PR ready for human review",
 							extraGuidance: decision.message ?? "Address the requested tweaks.",
+							isDraft: true,
 						}),
 						statusLine: `applying your tweaks on Draft PR #${cp.prNumber}`,
 						returnPhase: "bot_review_loop",
@@ -1808,6 +1815,7 @@ export function createPRDeliveryTask(params: {
 
 				if (decision.decision === "revise") {
 					if (cp.prNumber !== undefined) {
+						const isDraft = retryPhase !== "human_review_loop";
 						await startAgentStep(
 							task.id,
 							task.input,
@@ -1815,7 +1823,7 @@ export function createPRDeliveryTask(params: {
 							runtime,
 							context,
 							{
-								step: retryPhase === "bot_review_loop" ? "revise" : "human_fix",
+								step: isDraft ? "revise" : "human_fix",
 								modelSpec: task.input.models.fix,
 								readOnly: false,
 								prompt: buildHumanFixPrompt({
@@ -1824,9 +1832,10 @@ export function createPRDeliveryTask(params: {
 									reason: "Addressing escalated feedback per Coordinator/Author decision",
 									feedback,
 									extraGuidance: decision.message,
+									isDraft,
 								}),
-								statusLine: `applying decision on PR #${cp.prNumber}`,
-								returnPhase: retryPhase === "bot_review_loop" ? "bot_review_loop" : "human_review_loop",
+								statusLine: `applying decision on ${isDraft ? "Draft " : ""}PR #${cp.prNumber}`,
+								returnPhase: isDraft ? "bot_review_loop" : "human_review_loop",
 							},
 						);
 						return;
@@ -2288,7 +2297,11 @@ export class PrFlowEngine {
 				models: options.models,
 				registry,
 				...(options.now ? { now: options.now } : {}),
-				env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? options.projectRoot }),
+				env: ({ cwd }) =>
+					new NodeExecutionEnv({
+						cwd: cwd ?? options.projectRoot,
+						...(options.shellEnv ? { shellEnv: options.shellEnv } : {}),
+					}),
 				settings: {
 					compaction: {
 						enabled: true,
@@ -2332,6 +2345,7 @@ export class PrFlowEngine {
 		models: Models | (() => Models);
 		gateway?: GitHubGateway;
 		callbacks?: EngineCallbacks;
+		shellEnv?: NodeJS.ProcessEnv;
 		startScheduling?: boolean;
 	}): Promise<PrFlowEngine> {
 		fs.mkdirSync(path.dirname(params.dbPath), { recursive: true });
@@ -2345,6 +2359,7 @@ export class PrFlowEngine {
 				models: params.models,
 				gateway: params.gateway,
 				callbacks: params.callbacks,
+				...(params.shellEnv ? { shellEnv: params.shellEnv } : {}),
 				startScheduling: params.startScheduling,
 			});
 		} catch (err) {
