@@ -11,6 +11,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import type { CiTimingStats } from "../types.ts";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
@@ -72,6 +73,8 @@ export interface FlowHostHooks {
 	reserveWake: (ctx: ExtensionContext) => void;
 	onStateChanged: () => void;
 	onPrOpened: (prNumber: number) => void;
+	getCiStats?: () => CiTimingStats;
+	onCiStatsUpdated?: () => void;
 }
 
 function slugifyFlowId(branch: string, issue?: number): string {
@@ -899,6 +902,8 @@ export class FlowController {
 				onReportError: (msg) => {
 					if (this.#ctx?.hasUI) this.#ctx.ui.notify(`pr-flow: ${msg}`, "warning");
 				},
+				...(this.#hooks.getCiStats ? { getCiStats: this.#hooks.getCiStats } : {}),
+				...(this.#hooks.onCiStatsUpdated ? { onCiStatsUpdated: this.#hooks.onCiStatsUpdated } : {}),
 			},
 		});
 

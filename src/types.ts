@@ -75,6 +75,44 @@ export interface CheckItemSnapshot {
 	detailsUrl?: string;
 	startedAt?: string;
 	completedAt?: string;
+	/** Workflow run or check suite creation time (used to measure runner queue wait & workflow wall-clock). */
+	runCreatedAt?: string;
+}
+
+export interface MergeQueueEntrySnapshot {
+	position: number;
+	state: string;
+	enqueuedAt?: string;
+	estimatedTimeToMergeSec?: number;
+	headCommitOid?: string;
+	checks: CheckItemSnapshot[];
+}
+
+export interface EtaEstimate {
+	/** Absolute epoch ms when CI or merge queue is expected to finish (supports live countdown). */
+	etaAt: number;
+	confidence: "observed" | "fallback";
+	waitingForRunner?: boolean;
+	bottleneck?: string;
+	queuePosition?: number;
+}
+
+export interface DurationStat {
+	emaMs: number;
+	highMs: number;
+	samples: number;
+	updatedAt: number;
+}
+
+export interface CiTimingStats {
+	jobs: Record<string, DurationStat>;
+	jobFamilies: Record<string, DurationStat>;
+	workflows: Record<string, DurationStat>;
+	queueWaits: Record<string, DurationStat>;
+	mergeQueues: Record<string, DurationStat>;
+	mergeQueuePerPosition: Record<string, DurationStat>;
+	seenSamples: string[];
+	queuedSince: Record<string, number>;
 }
 
 export interface PrSnapshot {
@@ -90,6 +128,7 @@ export interface PrSnapshot {
 	mergeStateStatus: string;
 	reviewDecision?: string | null;
 	isInMergeQueue?: boolean;
+	mergeQueueEntry?: MergeQueueEntrySnapshot;
 	reviews: ReviewSnapshot[];
 	reviewThreads: ReviewThreadSnapshot[];
 	issueComments: IssueCommentSnapshot[];
@@ -134,6 +173,11 @@ export interface PrSummary {
 	reviewDecision?: string | null;
 	checkState: CheckState;
 	inMergeQueue?: boolean;
+	mergeQueuePosition?: number;
+	mergeQueueEnqueuedAt?: string;
+	mergeQueueInitialPosition?: number;
+	ciEta?: EtaEstimate;
+	mergeQueueEta?: EtaEstimate;
 	conflicting?: boolean;
 	updatedAt?: string;
 }
@@ -258,6 +302,7 @@ export interface WatchStore {
 	watchedPrs: Record<string, WatchedPr>;
 	items: BacklogItem[];
 	epic?: EpicTopology | null;
+	ciStats?: CiTimingStats;
 }
 
 export interface WorktreeInfo {

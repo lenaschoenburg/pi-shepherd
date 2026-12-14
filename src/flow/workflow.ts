@@ -33,6 +33,13 @@ import {
 } from "@earendil-works/pi-durable/tools";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import {
+	estimateCiEta,
+	estimateMergeQueueEta,
+	formatEtaCountdown,
+	recordCheckObservations,
+} from "../ci-eta.ts";
+import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
+import {
 	classifyPrChecks,
 	composePrBody,
 	createGitHubGateway,
@@ -83,6 +90,8 @@ import {
 export interface EngineCallbacks {
 	onLedgerUpdated?: (ledger: FlowLedgerState) => void;
 	onReportError?: (message: string) => void;
+	getCiStats?: () => CiTimingStats;
+	onCiStatsUpdated?: () => void;
 }
 
 export interface PrFlowEngineOptions {
@@ -518,8 +527,67 @@ export function createPRDeliveryTask(params: {
 	contextExt: Extension;
 	coordExt: Extension;
 	notify: () => void;
+	getCiStats?: () => CiTimingStats;
+	onCiStatsUpdated?: () => void;
 }) {
-	const { gateway, contextExt, coordExt, notify } = params;
+	const { gateway, contextExt, coordExt, notify, getCiStats, onCiStatsUpdated } = params;
+
+	function toCheckSnapshots(items: readonly PrCheckItem[]): CheckItemSnapshot[] {
+		return items.map((c) => ({
+			kind: "check_run",
+			name: c.name,
+			workflowName: c.workflow,
+			status: c.status || "COMPLETED",
+			conclusion: c.conclusion || null,
+			detailsUrl: c.url,
+			startedAt: c.startedAt,
+			completedAt: c.completedAt,
+			runCreatedAt: c.runCreatedAt,
+		}));
+	}
+
+	function computeSnapshotEtas(
+		snapshot: PrSnapshot,
+		repo: string,
+		ignoreChecks: readonly { workflow?: string; name?: string; whenStacked?: boolean }[],
+		now: number,
+	): { ciEtaTag: string; mqTag: string } {
+		if (!getCiStats) return { ciEtaTag: "", mqTag: "" };
+		const stats = getCiStats();
+		const checkSnaps = toCheckSnapshots(snapshot.checks);
+		recordCheckObservations(stats, snapshot.headRefOid, checkSnaps, now);
+		if (snapshot.mergeQueueEntry && snapshot.mergeQueueEntry.checks.length > 0) {
+			recordCheckObservations(
+				stats,
+				snapshot.mergeQueueEntry.headCommitOid ?? `mq-${repo}-${snapshot.number}`,
+				snapshot.mergeQueueEntry.checks,
+				now,
+			);
+		}
+		onCiStatsUpdated?.();
+		const ciEta = estimateCiEta(stats, snapshot.headRefOid, checkSnaps, {
+			now,
+			baseRefName: snapshot.baseRefName,
+			ignoreChecks,
+		});
+		const ciEtaTag = ciEta
+			? ` · ${formatEtaCountdown(ciEta.etaAt, now)}${ciEta.waitingForRunner ? " queued" : ""}`
+			: "";
+		const mqEta = snapshot.inMergeQueue
+			? estimateMergeQueueEta(stats, repo, snapshot.baseRefName, snapshot.mergeQueueEntry, {
+					now,
+					ignoreChecks,
+				})
+			: undefined;
+		const mqPos =
+			snapshot.mergeQueueEntry?.position && snapshot.mergeQueueEntry.position > 1
+				? ` #${snapshot.mergeQueueEntry.position}`
+				: "";
+		const mqTag = snapshot.inMergeQueue
+			? `${mqPos}${mqEta ? ` · ${formatEtaCountdown(mqEta.etaAt, now)}` : ""}`
+			: "";
+		return { ciEtaTag, mqTag };
+	}
 
 	async function startAgentStep(
 		taskId: TaskId<PRDeliveryResult>,
@@ -1429,9 +1497,10 @@ export function createPRDeliveryTask(params: {
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
 				const delayMs = checks.state === "pending" ? task.input.pollActiveMs : task.input.pollQuietMs;
+				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, task.input.ignoreChecks, runtime.now());
 				const statusMsg =
 					checks.state === "pending"
-						? `Draft PR #${snapshot.number}: waiting on CI (${checks.pendingCount} pending)`
+						? `Draft PR #${snapshot.number}: waiting on CI (${checks.pendingCount} pending${ciEtaTag})`
 						: !copilotSatisfied
 							? `Draft PR #${snapshot.number}: CI green, waiting for Copilot review`
 							: `Draft PR #${snapshot.number}: ${unresolvedBotThreads.length} bot thread(s) open`;
@@ -1707,12 +1776,18 @@ export function createPRDeliveryTask(params: {
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
 				const approved = snapshot.reviews.some((r) => r.actorKind === "human" && r.state === "APPROVED");
+				const { ciEtaTag, mqTag } = computeSnapshotEtas(
+					snapshot,
+					task.input.repo,
+					task.input.ignoreChecks,
+					runtime.now(),
+				);
 				const statusMsg = snapshot.inMergeQueue
-					? `PR #${snapshot.number}: in merge queue`
+					? `PR #${snapshot.number}: in merge queue${mqTag}`
 					: approved && checks.state === "success"
 						? `PR #${snapshot.number}: approved & green`
 						: checks.state === "pending"
-							? `PR #${snapshot.number}: in review (${checks.pendingCount} checks pending)`
+							? `PR #${snapshot.number}: in review (${checks.pendingCount} checks pending${ciEtaTag})`
 							: `PR #${snapshot.number}: awaiting human review`;
 
 				await runtime.commit(async (tx) => {
@@ -2278,7 +2353,14 @@ export class PrFlowEngine {
 
 		const contextExt = buildContextSections(options.projectRoot);
 		const coordExt = createAskCoordinatorExtension(notify);
-		const deliveryTask = createPRDeliveryTask({ gateway, contextExt, coordExt, notify });
+		const deliveryTask = createPRDeliveryTask({
+			gateway,
+			contextExt,
+			coordExt,
+			notify,
+			getCiStats: callbacks.getCiStats,
+			onCiStatsUpdated: callbacks.onCiStatsUpdated,
+		});
 		const workflowExt = defineExtension({
 			name: "pr-flow-workflow",
 			tasks: [deliveryTask],

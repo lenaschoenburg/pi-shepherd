@@ -10,6 +10,7 @@ import {
 	type CheckState,
 	type EpicConfig,
 	type EpicIssueNode,
+	type EtaEstimate,
 	type OnGreenTrigger,
 	type PrSummary,
 	type WatchStore,
@@ -26,6 +27,9 @@ export interface PrRowView {
 	reviewDecision: string | null;
 	checkState: CheckState;
 	inMergeQueue: boolean;
+	mergeQueuePosition?: number;
+	ciEta?: EtaEstimate;
+	mergeQueueEta?: EtaEstimate;
 	conflicting: boolean;
 	watched: boolean;
 	onGreen?: OnGreenTrigger;
@@ -304,6 +308,9 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			reviewDecision: pr.reviewDecision ?? null,
 			checkState: pr.checkState,
 			inMergeQueue: Boolean(pr.inMergeQueue),
+			mergeQueuePosition: pr.mergeQueuePosition,
+			ciEta: pr.ciEta,
+			mergeQueueEta: pr.mergeQueueEta,
 			conflicting: Boolean(pr.conflicting),
 			watched: Boolean(watched),
 			onGreen: watched?.onGreen,

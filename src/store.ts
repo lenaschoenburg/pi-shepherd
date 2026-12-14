@@ -191,6 +191,7 @@ export function loadStore(projectRoot: string, defaultRepo: string | null = null
 			watchedPrs: normalizeWatchedPrs(raw.watchedPrs as Record<string, unknown>),
 			items: raw.items,
 			epic: raw.epic && Array.isArray(raw.epic.tree) ? raw.epic : null,
+			...(raw.ciStats && typeof raw.ciStats === "object" ? { ciStats: raw.ciStats } : {}),
 		};
 	} catch {
 		return createEmptyStore(projectRoot, defaultRepo);
@@ -224,5 +225,6 @@ export function reloadStoreFromDisk(current: WatchStore, baseDir = getStoreDir()
 	if (!fresh.defaultRepo && current.defaultRepo) fresh.defaultRepo = current.defaultRepo;
 	if (!fresh.viewerLogin && current.viewerLogin) fresh.viewerLogin = current.viewerLogin;
 	if (!fresh.epic && current.epic) fresh.epic = current.epic;
+	if (!fresh.ciStats && current.ciStats) fresh.ciStats = current.ciStats;
 	return fresh;
 }

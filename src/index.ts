@@ -27,6 +27,12 @@ import {
 import { type AutocompleteItem, Box, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
+	ensureCiTimingStats,
+	estimateCiEta,
+	estimateMergeQueueEta,
+	recordCheckObservations,
+} from "./ci-eta.ts";
+import {
 	applyPollSnapshots,
 	classifyChecks,
 	createInitialWatermark,
@@ -220,6 +226,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			if (activeCtx && epicConfig) {
 				void refreshEpic(activeCtx, false);
 			}
+		},
+		getCiStats: () => {
+			store.ciStats = ensureCiTimingStats(store.ciStats);
+			return store.ciStats;
+		},
+		onCiStatsUpdated: () => {
+			saveStore(store);
 		},
 	});
 	flowController.register();
@@ -664,13 +677,45 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const now = Date.now();
 		const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 		const backfillSnapshots = [];
+		const ciStats = ensureCiTimingStats(store.ciStats);
+		store.ciStats = ciStats;
 
 		for (const snap of fetched.snapshots) {
 			if (snap.state !== "OPEN") continue;
+			recordCheckObservations(ciStats, snap.headRefOid, snap.checks, now);
+			if (snap.mergeQueueEntry && snap.mergeQueueEntry.checks.length > 0) {
+				recordCheckObservations(
+					ciStats,
+					snap.mergeQueueEntry.headCommitOid ?? `mq-${snap.repo}-${snap.number}`,
+					snap.mergeQueueEntry.checks,
+					now
+				);
+			}
 			const key = prKey(snap.repo, snap.number);
 			const existing = store.watchedPrs[key];
 			const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
 			const conflicting = snap.mergeStateStatus === "DIRTY";
+			const inMergeQueue = Boolean(snap.isInMergeQueue);
+			const ciEta =
+				classified.pendingCount > 0
+					? estimateCiEta(ciStats, snap.headRefOid, snap.checks, {
+							now,
+							baseRefName: snap.baseRefName,
+							ignoreChecks,
+						})
+					: undefined;
+			const mqPos = inMergeQueue ? (snap.mergeQueueEntry?.position ?? existing?.mergeQueuePosition ?? 1) : undefined;
+			const mqEnqueuedAt = inMergeQueue
+				? (snap.mergeQueueEntry?.enqueuedAt ?? existing?.mergeQueueEnqueuedAt ?? new Date(now).toISOString())
+				: undefined;
+			const mqInitialPos = inMergeQueue ? (existing?.mergeQueueInitialPosition ?? mqPos) : undefined;
+			const mergeQueueEta = inMergeQueue
+				? estimateMergeQueueEta(ciStats, snap.repo, snap.baseRefName, snap.mergeQueueEntry, {
+						now,
+						enqueuedAtFallback: mqEnqueuedAt,
+						ignoreChecks,
+					})
+				: undefined;
 
 			if (!existing) {
 				store.watchedPrs[key] = {
@@ -685,7 +730,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					lastPolledAt: now,
 					lastRollupPending: classified.pendingCount > 0,
 					checkState: summarizeCheckState(classified),
-					inMergeQueue: Boolean(snap.isInMergeQueue),
+					inMergeQueue,
+					mergeQueuePosition: mqPos,
+					mergeQueueEnqueuedAt: mqEnqueuedAt,
+					mergeQueueInitialPosition: mqInitialPos,
+					ciEta,
+					mergeQueueEta,
 					reviewDecision: snap.reviewDecision ?? null,
 					conflicting,
 					watermark: createInitialWatermark(snap, { backfill: options.backfill, ignoreChecks }),
@@ -703,7 +753,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				existing.lastPolledAt = now;
 				existing.lastRollupPending = classified.pendingCount > 0;
 				existing.checkState = summarizeCheckState(classified);
-				existing.inMergeQueue = Boolean(snap.isInMergeQueue);
+				existing.inMergeQueue = inMergeQueue;
+				existing.mergeQueuePosition = mqPos;
+				existing.mergeQueueEnqueuedAt = mqEnqueuedAt;
+				existing.mergeQueueInitialPosition = mqInitialPos;
+				existing.ciEta = ciEta;
+				existing.mergeQueueEta = mergeQueueEta;
 				existing.reviewDecision = snap.reviewDecision ?? null;
 				existing.conflicting = conflicting;
 				updated.push(snap.number);

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import type { MergeQueueEntrySnapshot } from "../types.ts";
 import type { CopilotEffort, IgnoreCheckRule, PrMetadataConfig } from "./types.ts";
 
 export interface ExecResult {
@@ -48,6 +49,9 @@ export interface PrCheckItem {
 	conclusion: string;
 	url?: string;
 	timestamp?: string;
+	startedAt?: string;
+	completedAt?: string;
+	runCreatedAt?: string;
 }
 
 export interface PrReviewItem {
@@ -99,6 +103,7 @@ export interface PrSnapshot {
 	headRefOid: string;
 	mergeable: string;
 	inMergeQueue: boolean;
+	mergeQueueEntry?: MergeQueueEntrySnapshot;
 	author: string;
 	requestedReviewers: string[];
 	/** GitHub's aggregate rollup state across ALL check contexts (even beyond pagination). */
@@ -353,7 +358,40 @@ query($owner: String!, $name: String!, $number: Int!) {
       baseRefName
       headRefOid
       mergeable
-      mergeQueueEntry { id }
+      mergeQueueEntry {
+        id
+        position
+        state
+        enqueuedAt
+        estimatedTimeToMerge
+        headCommit {
+          oid
+          statusCheckRollup {
+            contexts(first: 100) {
+              nodes {
+                ... on CheckRun {
+                  name
+                  status
+                  conclusion
+                  detailsUrl
+                  startedAt
+                  completedAt
+                  checkSuite {
+                    createdAt
+                    workflowRun { createdAt workflow { name } }
+                  }
+                }
+                ... on StatusContext {
+                  context
+                  state
+                  targetUrl
+                  createdAt
+                }
+              }
+            }
+          }
+        }
+      }
       author { login }
       reviewRequests(first: 25) {
         nodes {
@@ -377,7 +415,10 @@ query($owner: String!, $name: String!, $number: Int!) {
                     detailsUrl
                     startedAt
                     completedAt
-                    checkSuite { workflowRun { workflow { name } } }
+                    checkSuite {
+                      createdAt
+                      workflowRun { createdAt workflow { name } }
+                    }
                   }
                   ... on StatusContext {
                     context
@@ -451,7 +492,10 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
                     detailsUrl
                     startedAt
                     completedAt
-                    checkSuite { workflowRun { workflow { name } } }
+                    checkSuite {
+                      createdAt
+                      workflowRun { createdAt workflow { name } }
+                    }
                   }
                   ... on StatusContext {
                     context
@@ -485,6 +529,14 @@ function parseCheckContextNodes(nodes: readonly any[] | undefined): PrCheckItem[
 				conclusion: String(c.conclusion ?? ""),
 				url: c.detailsUrl,
 				timestamp: String(c.completedAt ?? c.startedAt ?? ""),
+				startedAt: typeof c.startedAt === "string" ? c.startedAt : undefined,
+				completedAt: typeof c.completedAt === "string" ? c.completedAt : undefined,
+				runCreatedAt:
+					typeof c.checkSuite?.workflowRun?.createdAt === "string"
+						? c.checkSuite.workflowRun.createdAt
+						: typeof c.checkSuite?.createdAt === "string"
+							? c.checkSuite.createdAt
+							: undefined,
 			});
 		} else if (typeof c.context === "string") {
 			const st = String(c.state ?? "").toUpperCase();
@@ -814,6 +866,29 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				createdAt: String(c.createdAt ?? ""),
 			}));
 
+			const mqRaw = pr.mergeQueueEntry;
+			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw?.id
+				? {
+						position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
+						state: String(mqRaw.state ?? "QUEUED"),
+						enqueuedAt: typeof mqRaw.enqueuedAt === "string" ? mqRaw.enqueuedAt : undefined,
+						estimatedTimeToMergeSec:
+							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
+						headCommitOid: typeof mqRaw.headCommit?.oid === "string" ? mqRaw.headCommit.oid : undefined,
+						checks: parseCheckContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes).map((item) => ({
+							kind: "check_run" as const,
+							name: item.name,
+							workflowName: item.workflow,
+							status: item.status || "COMPLETED",
+							conclusion: item.conclusion || null,
+							detailsUrl: item.url,
+							startedAt: item.startedAt,
+							completedAt: item.completedAt,
+							runCreatedAt: item.runCreatedAt,
+						})),
+					}
+				: undefined;
+
 			return {
 				number: Number(pr.number),
 				id: String(pr.id),
@@ -826,6 +901,7 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				headRefOid: String(pr.headRefOid ?? ""),
 				mergeable: String(pr.mergeable ?? "UNKNOWN"),
 				inMergeQueue: Boolean(pr.mergeQueueEntry?.id),
+				...(mergeQueueEntry ? { mergeQueueEntry } : {}),
 				author: prAuthor,
 				requestedReviewers,
 				rollupState,

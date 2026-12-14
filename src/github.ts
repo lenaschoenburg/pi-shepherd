@@ -7,6 +7,7 @@ import path from "node:path";
 import type {
 	CheckItemSnapshot,
 	IssueCommentSnapshot,
+	MergeQueueEntrySnapshot,
 	PrSnapshot,
 	ReviewSnapshot,
 	ReviewThreadSnapshot,
@@ -42,6 +43,40 @@ fragment PrFields on PullRequest {
   mergeStateStatus
   reviewDecision
   isInMergeQueue
+  mergeQueueEntry {
+    position
+    state
+    enqueuedAt
+    estimatedTimeToMerge
+    headCommit {
+      oid
+      statusCheckRollup {
+        contexts(first: 100) {
+          nodes {
+            __typename
+            ... on CheckRun {
+              name
+              status
+              conclusion
+              detailsUrl
+              startedAt
+              completedAt
+              checkSuite {
+                createdAt
+                workflowRun { createdAt workflow { name } }
+              }
+            }
+            ... on StatusContext {
+              context
+              state
+              targetUrl
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
   reviews(last: 50) {
     nodes {
       id
@@ -97,7 +132,10 @@ fragment PrFields on PullRequest {
                 detailsUrl
                 startedAt
                 completedAt
-                checkSuite { workflowRun { workflow { name } } }
+                checkSuite {
+                  createdAt
+                  workflowRun { createdAt workflow { name } }
+                }
               }
               ... on StatusContext {
                 context
@@ -144,11 +182,29 @@ interface RawContextNode {
 	detailsUrl?: string;
 	startedAt?: string;
 	completedAt?: string;
-	checkSuite?: { workflowRun?: { workflow?: { name?: string } | null } | null } | null;
+	checkSuite?: {
+		createdAt?: string;
+		workflowRun?: { createdAt?: string; workflow?: { name?: string } | null } | null;
+	} | null;
 	context?: string;
 	state?: string;
 	targetUrl?: string;
 	createdAt?: string;
+}
+
+interface RawMergeQueueEntry {
+	position?: number;
+	state?: string;
+	enqueuedAt?: string;
+	estimatedTimeToMerge?: number | null;
+	headCommit?: {
+		oid?: string;
+		statusCheckRollup?: {
+			contexts?: {
+				nodes?: RawContextNode[];
+			};
+		} | null;
+	} | null;
 }
 
 interface RawPrNode {
@@ -163,6 +219,7 @@ interface RawPrNode {
 	mergeStateStatus?: string;
 	reviewDecision?: string | null;
 	isInMergeQueue?: boolean;
+	mergeQueueEntry?: RawMergeQueueEntry | null;
 	reviews?: {
 		nodes?: Array<{
 			id?: string;
@@ -241,6 +298,7 @@ function parseContextNodes(nodes: RawContextNode[] | undefined): CheckItemSnapsh
 				detailsUrl: n.detailsUrl ?? undefined,
 				startedAt: n.startedAt ?? undefined,
 				completedAt: n.completedAt ?? undefined,
+				runCreatedAt: n.checkSuite?.workflowRun?.createdAt ?? n.checkSuite?.createdAt ?? undefined,
 			});
 		} else if (n.__typename === "StatusContext" && n.context) {
 			out.push({
@@ -340,7 +398,7 @@ async function fetchRemainingChecks(
 											__typename
 											... on CheckRun {
 												name status conclusion detailsUrl startedAt completedAt
-												checkSuite { workflowRun { workflow { name } } }
+												checkSuite { createdAt workflowRun { createdAt workflow { name } } }
 											}
 											... on StatusContext { context state targetUrl createdAt }
 										}
@@ -485,6 +543,19 @@ ${PR_FIELDS_FRAGMENT}`;
 			const state =
 				raw.state === "MERGED" ? "MERGED" : raw.state === "CLOSED" ? "CLOSED" : "OPEN";
 
+			const mqRaw = raw.mergeQueueEntry;
+			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw
+				? {
+						position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
+						state: mqRaw.state ?? "QUEUED",
+						enqueuedAt: mqRaw.enqueuedAt ?? undefined,
+						estimatedTimeToMergeSec:
+							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
+						headCommitOid: mqRaw.headCommit?.oid ?? undefined,
+						checks: parseContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
+					}
+				: undefined;
+
 			snapshots.push({
 				repo,
 				number: raw.number,
@@ -497,7 +568,8 @@ ${PR_FIELDS_FRAGMENT}`;
 				headRefOid: raw.headRefOid ?? raw.commits?.nodes?.[0]?.commit?.oid ?? "",
 				mergeStateStatus: raw.mergeStateStatus ?? "UNKNOWN",
 				reviewDecision: raw.reviewDecision ?? null,
-				isInMergeQueue: Boolean(raw.isInMergeQueue),
+				isInMergeQueue: Boolean(raw.isInMergeQueue || mergeQueueEntry),
+				...(mergeQueueEntry ? { mergeQueueEntry } : {}),
 				reviews,
 				reviewThreads: threads,
 				issueComments,

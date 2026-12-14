@@ -3,6 +3,7 @@
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
+import { formatEtaCountdown } from "./ci-eta.ts";
 import { resolveWorktreeForBranch } from "./diff.ts";
 import type { BacklogItem, WatchStore, WorktreeInfo, WorktreeResolution } from "./types.ts";
 
@@ -196,8 +197,13 @@ export function formatStatusReport(
 				? ` [onGreen${typeof pr.onGreen === "string" ? `: ${pr.onGreen}` : ""}]`
 				: "";
 			const draftTag = pr.isDraft ? " [draft]" : "";
-			const queueTag = pr.inMergeQueue ? " [merge queue]" : "";
-			const pendingTag = pr.lastRollupPending ? " [CI running]" : "";
+			const mqPos = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
+			const mqEta = pr.mergeQueueEta ? ` ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
+			const queueTag = pr.inMergeQueue ? ` [merge queue${mqPos}${mqEta}]` : "";
+			const ciEtaPart = pr.ciEta
+				? ` ${formatEtaCountdown(pr.ciEta.etaAt)}${pr.ciEta.waitingForRunner ? " queued" : ""}${pr.ciEta.bottleneck ? ` · ${pr.ciEta.bottleneck}` : ""}`
+				: "";
+			const pendingTag = pr.lastRollupPending && !pr.inMergeQueue ? ` [CI running${ciEtaPart}]` : "";
 			lines.push(
 				`- ${pr.repo}#${pr.number}${draftTag}${queueTag}${pendingTag}${greenTag} (${pr.headRefName} -> ${pr.baseRefName})${wtTag} — ${pr.title}`
 			);

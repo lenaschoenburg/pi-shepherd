@@ -6,6 +6,13 @@
  */
 
 import {
+	ensureCiTimingStats,
+	estimateCiEta,
+	estimateMergeQueueEta,
+	recordCheckObservations,
+	recordMergeQueueCompletion,
+} from "./ci-eta.ts";
+import {
 	prKey,
 	type ActorKind,
 	type BacklogItem,
@@ -430,6 +437,9 @@ export function applyPollSnapshots(
 		previousBaseByKey.set(k, w.baseRefName);
 	}
 
+	const ciStats = ensureCiTimingStats(store.ciStats);
+	store.ciStats = ciStats;
+
 	const mergedPrs: Array<{
 		snapshot: PrSnapshot;
 		wasInMergeQueue: boolean;
@@ -439,6 +449,17 @@ export function applyPollSnapshots(
 		const key = prKey(snap.repo, snap.number);
 		const watched = store.watchedPrs[key];
 		if (!watched) continue;
+
+		// Continuously learn job runtimes, runner queue waits, and workflow wall-clock totals from every poll
+		recordCheckObservations(ciStats, snap.headRefOid, snap.checks, now);
+		if (snap.mergeQueueEntry && snap.mergeQueueEntry.checks.length > 0) {
+			recordCheckObservations(
+				ciStats,
+				snap.mergeQueueEntry.headCommitOid ?? `mq-${snap.repo}-${snap.number}`,
+				snap.mergeQueueEntry.checks,
+				now
+			);
+		}
 
 		const wasInMergeQueue = Boolean(watched.inMergeQueue || watched.watermark?.isInMergeQueue);
 
@@ -454,6 +475,16 @@ export function applyPollSnapshots(
 
 		// 1. Handle MERGED / CLOSED PRs: auto-close old open items and unwatch
 		if (snap.state !== "OPEN") {
+			if (snap.state === "MERGED" && wasInMergeQueue) {
+				recordMergeQueueCompletion(
+					ciStats,
+					snap.repo,
+					snap.baseRefName,
+					watched.mergeQueueEnqueuedAt,
+					watched.mergeQueueInitialPosition ?? watched.mergeQueuePosition,
+					now
+				);
+			}
 			for (const item of store.items) {
 				if (item.repo === snap.repo && item.prNumber === snap.number && item.status !== "done") {
 					item.status = "done";
@@ -479,6 +510,31 @@ export function applyPollSnapshots(
 			watched.lastRollupPending = classified.pendingCount > 0;
 			watched.checkState = summarizeCheckState(classified);
 			watched.inMergeQueue = Boolean(snap.isInMergeQueue);
+			watched.ciEta =
+				classified.pendingCount > 0
+					? estimateCiEta(ciStats, snap.headRefOid, snap.checks, {
+							now,
+							baseRefName: snap.baseRefName,
+							ignoreChecks,
+						})
+					: undefined;
+			if (watched.inMergeQueue) {
+				watched.mergeQueuePosition = snap.mergeQueueEntry?.position ?? 1;
+				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry?.enqueuedAt ?? new Date(now).toISOString();
+				watched.mergeQueueInitialPosition = watched.mergeQueuePosition;
+				watched.mergeQueueEta = estimateMergeQueueEta(
+					ciStats,
+					snap.repo,
+					snap.baseRefName,
+					snap.mergeQueueEntry,
+					{ now, enqueuedAtFallback: watched.mergeQueueEnqueuedAt, ignoreChecks }
+				);
+			} else {
+				watched.mergeQueuePosition = undefined;
+				watched.mergeQueueEnqueuedAt = undefined;
+				watched.mergeQueueInitialPosition = undefined;
+				watched.mergeQueueEta = undefined;
+			}
 			continue;
 		}
 
@@ -768,11 +824,43 @@ export function applyPollSnapshots(
 			}
 		}
 		wm.isInMergeQueue = nowInQueue;
+		if (nowInQueue) {
+			const pos = snap.mergeQueueEntry?.position ?? watched.mergeQueuePosition ?? 1;
+			watched.mergeQueuePosition = pos;
+			if (!watched.mergeQueueEnqueuedAt) {
+				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry?.enqueuedAt ?? new Date(now).toISOString();
+			} else if (snap.mergeQueueEntry?.enqueuedAt) {
+				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry.enqueuedAt;
+			}
+			if (watched.mergeQueueInitialPosition === undefined) {
+				watched.mergeQueueInitialPosition = pos;
+			}
+			watched.mergeQueueEta = estimateMergeQueueEta(
+				ciStats,
+				snap.repo,
+				snap.baseRefName,
+				snap.mergeQueueEntry,
+				{ now, enqueuedAtFallback: watched.mergeQueueEnqueuedAt, ignoreChecks }
+			);
+		} else {
+			watched.mergeQueuePosition = undefined;
+			watched.mergeQueueEnqueuedAt = undefined;
+			watched.mergeQueueInitialPosition = undefined;
+			watched.mergeQueueEta = undefined;
+		}
 
 		// 6. CI checks: deduplicate, ignore CANCELLED-only & configured ignoreChecks, debounce failures while pending
 		const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
 		watched.lastRollupPending = classified.pendingCount > 0;
 		watched.checkState = summarizeCheckState(classified);
+		watched.ciEta =
+			classified.pendingCount > 0
+				? estimateCiEta(ciStats, snap.headRefOid, snap.checks, {
+						now,
+						baseRefName: snap.baseRefName,
+						ignoreChecks,
+					})
+				: undefined;
 
 		if (wm.seenFailedChecksSha !== snap.headRefOid) {
 			wm.seenFailedChecksSha = snap.headRefOid;

@@ -16,6 +16,7 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { formatEtaCountdown } from "./ci-eta.ts";
 import type {
 	ActiveFlowView,
 	IssueNodeView,
@@ -300,7 +301,14 @@ export class WorkSidebarPanel implements Component {
 			}
 		}
 		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
-		if (pr.inMergeQueue) details.push(th.fg("warning", "in merge queue"));
+		if (pr.inMergeQueue) {
+			const posPart = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
+			const etaPart = pr.mergeQueueEta ? ` · ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
+			details.push(th.fg("warning", `in merge queue${posPart}${etaPart}`));
+		} else if (pr.checkState === "pending" && pr.ciEta) {
+			const qPart = pr.ciEta.waitingForRunner ? " (queued)" : "";
+			details.push(th.fg("dim", `CI ${formatEtaCountdown(pr.ciEta.etaAt)}${qPart}`));
+		}
 		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
 		if (options?.showStackDetails !== false) {
 			if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
