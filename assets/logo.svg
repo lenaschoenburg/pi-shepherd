@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="pi-shepherd logo — a cozy shepherd's pie">
+  <defs>
+    <!-- Warm cream circular badge that reads cleanly on both GitHub light & dark themes -->
+    <radialGradient id="bgGlow" cx="50%" cy="44%" r="54%">
+      <stop offset="0%" stop-color="#FFF9EE" />
+      <stop offset="100%" stop-color="#F5E4C6" />
+    </radialGradient>
+
+    <!-- Ceramic terracotta baking dish -->
+    <linearGradient id="dishBody" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#DC6D44" />
+      <stop offset="62%" stop-color="#BF502F" />
+      <stop offset="100%" stop-color="#96381F" />
+    </linearGradient>
+
+    <!-- Dish rim -->
+    <linearGradient id="dishRim" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F49A70" />
+      <stop offset="100%" stop-color="#D4643D" />
+    </linearGradient>
+
+    <!-- Golden baked mashed potato topping -->
+    <linearGradient id="mashBase" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#FFF3C8" />
+      <stop offset="52%" stop-color="#F7D580" />
+      <stop offset="100%" stop-color="#E1A64B" />
+    </linearGradient>
+
+    <!-- Broiled caramelized golden-brown peak shading -->
+    <linearGradient id="broilTop" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#CC6F22" stop-opacity="0.88" />
+      <stop offset="100%" stop-color="#EBAA4F" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- Rich savory filling / gravy -->
+    <linearGradient id="gravy" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#874323" />
+      <stop offset="100%" stop-color="#4F220F" />
+    </linearGradient>
+
+    <!-- Table drop shadow -->
+    <radialGradient id="tableShadow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6B4022" stop-opacity="0.28" />
+      <stop offset="70%" stop-color="#6B4022" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#6B4022" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Cozy circular badge -->
+  <circle cx="128" cy="128" r="118" fill="url(#bgGlow)" stroke="#E3C9A0" stroke-width="4" />
+
+  <!-- Soft table shadow -->
+  <ellipse cx="128" cy="206" rx="84" ry="14" fill="url(#tableShadow)" />
+
+  <!-- Gentle rising steam wisps (with clean breathing room above crust & garnish) -->
+  <g fill="none" stroke="#D8A774" stroke-width="5" stroke-linecap="round" opacity="0.68">
+    <path d="M96 58 C90 48, 102 40, 95 30" />
+    <path d="M126 52 C119 41, 134 33, 126 22" />
+    <path d="M154 57 C148 48, 159 40, 153 31" />
+  </g>
+
+  <!-- Ceramic dish side handles -->
+  <path d="M44 136 C25 134, 24 156, 46 158" fill="#CA5935" stroke="#3D2216" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M212 136 C231 134, 232 156, 210 158" fill="#CA5935" stroke="#3D2216" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Fluted ceramic baking dish body -->
+  <path
+    d="M44 138 C46 187, 73 203, 128 203 C183 203, 210 187, 212 138 Z"
+    fill="url(#dishBody)"
+    stroke="#3D2216"
+    stroke-width="5"
+    stroke-linejoin="round"
+  />
+
+  <!-- Ramekin fluting -->
+  <g stroke="#8C331B" stroke-width="3" stroke-linecap="round" opacity="0.45">
+    <path d="M68 160 C69 175, 74 187, 80 193" />
+    <path d="M90 164 C91 180, 94 191, 98 198" />
+    <path d="M115 166 C115 183, 116 194, 117 200" />
+    <path d="M141 166 C141 183, 140 194, 139 200" />
+    <path d="M166 164 C165 180, 162 191, 158 198" />
+    <path d="M188 160 C187 175, 182 187, 176 193" />
+  </g>
+
+  <!-- Ceramic glaze highlight -->
+  <path d="M57 156 C59 171, 65 183, 74 190" fill="none" stroke="#F8BCA0" stroke-width="4.5" stroke-linecap="round" opacity="0.58" />
+
+  <!-- Dish outer rim -->
+  <ellipse cx="128" cy="138" rx="88" ry="28" fill="url(#dishRim)" stroke="#3D2216" stroke-width="5" />
+
+  <!-- Savory bubbling meat & gravy filling clearly visible around the front rim -->
+  <ellipse cx="128" cy="137" rx="77" ry="22" fill="url(#gravy)" stroke="#3D2216" stroke-width="3.5" />
+
+  <!-- Savory braised chunks, bright green peas & diced carrots along the bubbling front rim -->
+  <g stroke="#3D2216" stroke-width="2.4" stroke-linejoin="round">
+    <!-- Rich savory meat crumbles -->
+    <ellipse cx="97" cy="147" rx="7.5" ry="5" fill="#6E351B" />
+    <ellipse cx="136" cy="150" rx="8.5" ry="5" fill="#6B3319" />
+    <ellipse cx="163" cy="147" rx="7" ry="4.6" fill="#6E351B" />
+    <!-- Bright green peas -->
+    <circle cx="72" cy="143" r="5.5" fill="#64AB45" />
+    <circle cx="84" cy="149" r="5.3" fill="#7AC257" />
+    <circle cx="121" cy="152" r="5.2" fill="#64AB45" />
+    <circle cx="174" cy="148" r="5.4" fill="#7AC257" />
+    <circle cx="186" cy="142" r="4.8" fill="#64AB45" />
+    <!-- Diced orange carrots -->
+    <rect x="103" y="147" width="10" height="7.5" rx="2.2" transform="rotate(-10 108 150)" fill="#F0802A" />
+    <rect x="147" y="147" width="10" height="7.5" rx="2.2" transform="rotate(12 152 150)" fill="#F59436" />
+  </g>
+  <!-- Appetizing glossy highlights on peas, carrots & gravy -->
+  <g fill="#D2F4B8">
+    <circle cx="70.5" cy="141.3" r="1.5" />
+    <circle cx="82.5" cy="147.2" r="1.4" />
+    <circle cx="119.5" cy="150.3" r="1.4" />
+    <circle cx="172.5" cy="146.2" r="1.4" />
+  </g>
+  <g fill="#B3653B" opacity="0.85">
+    <circle cx="133" cy="148.5" r="2.2" />
+    <circle cx="161" cy="145.5" r="1.8" />
+  </g>
+
+  <!-- Fluffy golden mashed-potato topping (raised slightly so savory filling peeks appetizingly!) -->
+  <path
+    d="M55 126
+       C53 108, 66 95, 81 93
+       C88 79, 104 74, 117 79
+       C124 70, 136 70, 143 79
+       C158 75, 174 82, 179 94
+       C193 97, 203 109, 201 126
+       C194 135, 181 138, 169 135
+       C157 141, 142 142, 128 138
+       C114 142, 99 141, 87 135
+       C75 138, 62 135, 55 126 Z"
+    fill="url(#mashBase)"
+    stroke="#3D2216"
+    stroke-width="4.8"
+    stroke-linejoin="round"
+  />
+
+  <!-- Soft golden-brown broiled top crest shading -->
+  <path
+    d="M84 96 C92 83, 106 80, 118 85 C124 77, 136 77, 142 85 C154 81, 168 86, 174 97 C160 95, 145 94, 128 94 C111 94, 96 95, 84 96 Z"
+    fill="url(#broilTop)"
+  />
+
+  <!-- Classic baked mashed-potato fork-tine ridges flowing across the golden crust -->
+  <g fill="none" stroke="#C7792A" stroke-width="2.8" stroke-linecap="round" opacity="0.56">
+    <!-- Left diagonal fork tracks -->
+    <path d="M68 122 C73 112, 81 105, 90 100" />
+    <path d="M77 127 C82 117, 89 110, 97 104" />
+    <path d="M87 129 C92 119, 98 112, 106 106" />
+    <!-- Center gentle fork tracks -->
+    <path d="M110 128 C113 117, 117 108, 122 102" />
+    <path d="M122 129 C125 118, 127 109, 130 102" />
+    <path d="M134 129 C137 118, 139 109, 141 103" />
+    <!-- Right diagonal fork tracks -->
+    <path d="M169 129 C164 119, 158 112, 150 106" />
+    <path d="M179 127 C174 117, 167 110, 159 104" />
+    <path d="M188 122 C183 112, 175 105, 166 100" />
+  </g>
+
+  <!-- Warm melted-butter shine highlights on the fluffy potato peaks -->
+  <g fill="#FFFBE8" opacity="0.88">
+    <ellipse cx="101" cy="89" rx="5.5" ry="2.6" transform="rotate(-14 101 89)" />
+    <ellipse cx="130" cy="82" rx="6" ry="2.8" />
+    <ellipse cx="157" cy="91" rx="4.5" ry="2.3" transform="rotate(14 157 91)" />
+  </g>
+
+  <!-- Fresh green parsley garnish sprig tucked on top right -->
+  <g stroke="#3D2216" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M155 83 C162 77, 170 74, 178 74" fill="none" />
+    <path d="M159 80 C157 69, 167 62, 173 71 C168 75, 164 78, 159 80 Z" fill="#5FA642" />
+    <path d="M167 77 C172 67, 184 69, 183 79 C177 80, 172 79, 167 77 Z" fill="#77BF55" />
+    <path d="M157 82 C148 77, 151 66, 160 71 C161 75, 159 79, 157 82 Z" fill="#4D8E34" />
+  </g>
+</svg>

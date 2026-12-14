@@ -1,6 +1,12 @@
-# pi-shepherd
+<p align="center">
+  <img src="assets/logo.svg" alt="pi-shepherd logo" width="140" height="140" />
+</p>
 
-A self-contained [Pi](https://pi.dev/) extension for shepherding GitHub epics and stacked PRs through CI, reviews, and merge queues up to each milestone deadline.
+<h1 align="center">pi-shepherd</h1>
+
+<p align="center">
+  A self-contained <a href="https://pi.dev/">Pi</a> extension for shepherding GitHub epics and stacked PRs through CI, reviews, and merge queues up to each milestone deadline.
+</p>
 
 ## Features
 
