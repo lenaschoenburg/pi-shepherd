@@ -45,6 +45,7 @@ import {
 	PrFlowEngine,
 	assertNoBlockingWaitCommand,
 	deriveLiveActivity,
+	formatErrorMessage,
 	formatStepCostBreakdown,
 } from "../src/flow/workflow.ts";
 import { buildWorkspaceView } from "../src/view.ts";
@@ -2142,6 +2143,96 @@ describe("prompt & config papercut guards", () => {
 			assert.equal(after.flows["zombie1"]?.phase, "faulted");
 			assert.match(after.flows["zombie1"]?.statusLine ?? "", /faulted in bot_review_loop/i);
 			assert.ok(after.pendingNotifications.some((n) => n.flowId === "zombie1" && n.kind === "error"));
+
+			// Verify formatErrorMessage handles serialized { message } objects cleanly (no "[object Object]")
+			assert.equal(formatErrorMessage({ message: "connect: no route to host" }), "connect: no route to host");
+			assert.equal(formatErrorMessage({ code: 502 }), '{"code":502}');
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("resets botFixRound to 0 on explicit decision: retry from awaiting_human_decision", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-retry-reset-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		let failSha = "sha-cap-1";
+		let failCount = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return failSha;
+			},
+			async getDiffStat() {
+				return "1 file";
+			},
+			async getCommitLog() {
+				return "- sha feat: cap";
+			},
+			async openDraftPr() {
+				return { number: 808, url: "https://github.com/org/repo/pull/808", nodeId: "PR_808", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				if (failCount < 2) {
+					return baseSnapshot({
+						number: 808,
+						headRefOid: failSha,
+						checks: [{ name: "CI", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+					});
+				}
+				return baseSnapshot({ number: 808, headRefOid: failSha });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		faux.setResponses([
+			async () => {
+				failCount++;
+				failSha = "sha-cap-2";
+				return fauxAssistantMessage("Fix round 1.\nBOT_FIX_VERDICT: FIXED");
+			},
+			async () => {
+				failCount++;
+				failSha = "sha-cap-3";
+				return fauxAssistantMessage("Fix after retry.\nBOT_FIX_VERDICT: FIXED");
+			},
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "retrycap",
+					startPhase: "bot_review_loop",
+					prNumber: 808,
+					maxBotFixRounds: 1,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			// Round 1 runs -> sha-cap-2 fails -> exceeds maxBotFixRounds=1 -> parks in awaiting_human_decision!
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["retrycap"]?.phase === "awaiting_human_decision");
+			assert.equal((await eng.snapshotLedger()).flows["retrycap"]!.botFixRound, 1);
+
+			// Explicit retry resets botFixRound to 0 so round 2 runs cleanly instead of re-parking immediately!
+			await eng.replyFlow({ flowId: "retrycap", decision: "retry" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["retrycap"]?.phase === "awaiting_ready_ack");
+			assert.equal(failCount, 2);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

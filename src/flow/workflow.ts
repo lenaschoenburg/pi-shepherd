@@ -136,8 +136,20 @@ const MAX_CONSECUTIVE_POLL_ERRORS = 12;
 const MAX_POLL_BACKOFF_MS = 5 * 60_000;
 const TERMINAL_FLOW_PHASES = new Set<string>(["done", "aborted", "faulted"]);
 
-function formatErrorMessage(err: unknown): string {
-	return err instanceof Error ? err.message : String(err);
+export function formatErrorMessage(err: unknown): string {
+	if (err instanceof Error) return err.message;
+	if (typeof err === "string") return err;
+	if (err && typeof err === "object") {
+		const rec = err as Record<string, unknown>;
+		if (typeof rec.message === "string" && rec.message.trim()) return rec.message;
+		if (typeof rec.error === "string" && rec.error.trim()) return rec.error;
+		try {
+			return JSON.stringify(err);
+		} catch {
+			// fall through
+		}
+	}
+	return String(err);
 }
 
 const BLOCKING_WAIT_CMD_RE =
@@ -2579,21 +2591,33 @@ export function createPRDeliveryTask(params: {
 				}
 
 				if (decision.decision === "retry") {
-					await clearAttention(`retrying ${retryPhase}`, retryPhase);
-					await runtime.commit(
-						() => ({
+					const resetBotFix = retryPhase === "bot_review_loop";
+					await runtime.commit(async (tx) => {
+						const ledger = await tx.doc(FlowLedgerDoc);
+						upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+							phase: retryPhase,
+							statusLine: `retrying ${retryPhase}`,
+							...(resetBotFix ? { botFixRound: 0 } : {}),
+							pendingAttention: undefined,
+							gateKey: undefined,
+						});
+						return {
 							status: "running",
 							checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 								...cp,
 								phase: retryPhase,
+								...(resetBotFix ? { botFixRound: 0 } : {}),
 								consecutivePollErrors: undefined,
-								watermark: { ...cp.watermark, seenFailedSha: undefined },
+								watermark: {
+									...cp.watermark,
+									seenFailedSha: undefined,
+									...(resetBotFix ? { flakeRerunSha: undefined, flakeRerunCount: undefined } : {}),
+								},
 								revisionNote: decision.message,
 								pendingError: undefined,
 							}),
-						}),
-						context,
-					);
+						};
+					}, context);
 					notify();
 					return;
 				}
