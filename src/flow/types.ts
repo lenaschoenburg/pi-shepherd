@@ -183,6 +183,8 @@ export type FlowSummaryRecord = {
 	botFixRound: number;
 	activeConversationId?: number;
 	lastConversationId?: number;
+	/** True while an `ask_coordinator` reply has been received and the step is waiting to re-acquire a local build slot. */
+	waitingForLocalSlot?: boolean;
 	stepStartedAt?: number;
 	controlKey?: string;
 	gateKey?: string;

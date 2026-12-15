@@ -120,6 +120,15 @@ const LOCAL_BUILD_STEPS = new Set<string>([
 	"human_fix",
 ]);
 
+function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
+	return (
+		f.activeConversationId !== undefined &&
+		LOCAL_BUILD_STEPS.has(f.phase) &&
+		!f.pendingAttention &&
+		!f.waitingForLocalSlot
+	);
+}
+
 const INFRA_FLAKE_CONCLUSIONS = new Set<string>(["TIMED_OUT", "STARTUP_FAILURE"]);
 const MAX_FLAKE_RERUNS_PER_SHA = 2;
 
@@ -190,13 +199,29 @@ function buildContextSections(projectRoot: string): Extension {
 	});
 }
 
-function createAskCoordinatorExtension(notify: () => void): Extension {
+type AskCoordinatorCheckpoint = {
+	flowId: string;
+	phase: string;
+	answer?: string;
+};
+
+function createAskCoordinatorExtension(
+	notify: () => void,
+	maxConcurrentLocalSteps = 0,
+	localSlotPollMs = 5_000,
+): Extension {
 	const AskParams = obj({
 		question: str({ description: "Crisp blocking question for the Coordinator." }),
 		context: opt(str({ description: "Short summary of what you tried and the options." })),
 	});
+	const limit = Math.max(0, maxConcurrentLocalSteps);
+	const pollMs = Math.max(20, localSlotPollMs);
 
-	const askCoordinator = defineTool({
+	const askCoordinator = defineTool<
+		{ question: string; context?: string | undefined },
+		Record<string, never>,
+		AskCoordinatorCheckpoint
+	>({
 		name: "ask_coordinator",
 		description:
 			"Park this step durably and ask the Coordinator for guidance on a blocking design decision, ambiguity, or unresolvable issue. Execution resumes seamlessly when the Coordinator replies.",
@@ -204,21 +229,61 @@ function createAskCoordinatorExtension(notify: () => void): Extension {
 		replay: "safe",
 		async execute(args, api, context) {
 			const sig = await api.readSignal(HelpAnswerSignal, "answer", context);
-			if (sig?.kind === "value") {
-				// Clear pending attention on wake
+			const savedCp = api.checkpoint;
+			const answer = sig?.kind === "value" ? sig.value.answer : savedCp?.answer;
+
+			if (answer !== undefined) {
+				let flowId = savedCp?.flowId ?? "unknown";
+				let phase = savedCp?.phase ?? "agent";
+				let slotBlocked = false;
+
+				// Atomically clear pendingAttention and re-acquire a local build slot before returning
 				await api.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
-					for (const flow of Object.values(ledger.flows)) {
-						if (flow.pendingAttention?.targetTaskId === Number(api.taskId)) {
-							delete flow.pendingAttention;
-							flow.statusLine = `${flow.phase}: resumed after coordinator reply`;
-							flow.updatedAt = api.now();
+					const myFlow =
+						Object.values(ledger.flows).find(
+							(f) => f.pendingAttention?.targetTaskId === Number(api.taskId),
+						) ?? ledger.flows[flowId];
+
+					if (myFlow) {
+						flowId = myFlow.flowId;
+						phase = myFlow.phase;
+						delete myFlow.pendingAttention;
+
+						if (limit > 0 && LOCAL_BUILD_STEPS.has(myFlow.phase)) {
+							const holders = Object.values(ledger.flows).filter(
+								(other) => other.flowId !== myFlow.flowId && isFlowHoldingLocalSlot(other),
+							);
+							if (holders.length >= limit) {
+								slotBlocked = true;
+								const holderTags = holders
+									.map((h) => (h.prNumber ? `#${h.prNumber}` : h.flowId))
+									.slice(0, 2)
+									.join(", ");
+								myFlow.waitingForLocalSlot = true;
+								myFlow.statusLine = `reply received — queued for local build slot (busy: ${holderTags}) → ${myFlow.phase}`;
+								myFlow.updatedAt = api.now();
+								return;
+							}
 						}
+
+						delete myFlow.waitingForLocalSlot;
+						myFlow.statusLine = `${myFlow.phase}: resumed after coordinator reply`;
+						myFlow.updatedAt = api.now();
 					}
 				}, context);
 				notify();
+
+				if (slotBlocked) {
+					return {
+						kind: "sleep",
+						until: api.now() + pollMs,
+						checkpoint: { flowId, phase, answer },
+					};
+				}
+
 				return {
-					output: [{ type: "text", text: `Coordinator reply:\n${sig.value.answer}` }],
+					output: [{ type: "text", text: `Coordinator reply:\n${answer}` }],
 				};
 			}
 
@@ -244,6 +309,7 @@ function createAskCoordinatorExtension(notify: () => void): Extension {
 				};
 				if (flow) {
 					flow.pendingAttention = attention;
+					delete flow.waitingForLocalSlot;
 					flow.statusLine = `parked (${phase}): awaiting coordinator reply`;
 					flow.updatedAt = api.now();
 				}
@@ -380,7 +446,11 @@ function upsertFlowInLedger(
 		updatedAt: now,
 		totalCostUsd: 0,
 	};
-	const merged = stripUndefined({ ...base, ...patch, updatedAt: now });
+	const clearSlotWait =
+		"activeConversationId" in patch && patch.activeConversationId === undefined
+			? { waitingForLocalSlot: undefined }
+			: {};
+	const merged = stripUndefined({ ...base, ...clearSlotWait, ...patch, updatedAt: now });
 	ledger.flows[input.flowId] = merged;
 	return merged;
 }
@@ -647,11 +717,7 @@ export function createPRDeliveryTask(params: {
 				const ledger = await tx.doc(FlowLedgerDoc);
 				if (needsLocalSlot) {
 					const holders = Object.values(ledger.flows).filter(
-						(f) =>
-							f.flowId !== input.flowId &&
-							f.activeConversationId !== undefined &&
-							LOCAL_BUILD_STEPS.has(f.phase) &&
-							!f.pendingAttention,
+						(f) => f.flowId !== input.flowId && isFlowHoldingLocalSlot(f),
 					);
 					if (holders.length >= maxConcurrentLocalSteps) {
 						slotBlocked = true;
@@ -1168,6 +1234,7 @@ export function createPRDeliveryTask(params: {
 								existing.stepCosts = [...recorded, stepCostRecord];
 							}
 							delete existing.activeConversationId;
+							delete existing.waitingForLocalSlot;
 							existing.updatedAt = completedAt;
 						}
 						answerEntry = await tx.entry(AssistantEntry, settled.answer);
@@ -1192,7 +1259,7 @@ export function createPRDeliveryTask(params: {
 					await runtime.commit(
 						() => ({
 							status: "running",
-							checkpoint: { ...baseNext, phase: nextPhase, lastSummary: answerText.slice(0, 2000) },
+							checkpoint: { ...baseNext, phase: nextPhase, lastSummary: answerText.slice(0, 16_000) },
 						}),
 						context,
 					);
@@ -1250,7 +1317,7 @@ export function createPRDeliveryTask(params: {
 						notificationText: [
 							`[pr-flow:${task.input.flowId}] Pre-PR review still has findings after ${cp.reviewRound} rounds:`,
 							"",
-							parsed.summary.slice(0, 1200),
+							parsed.summary.slice(0, 4_000),
 							"",
 							`Options: \`decision: "approve"\` (proceed to open Draft PR as-is) or \`decision: "revise"\` (with guidance to fix).`,
 						].join("\n"),
@@ -1353,7 +1420,7 @@ export function createPRDeliveryTask(params: {
 										phase: target,
 										botFixRound: refundedRound,
 										watermark: nextWm,
-										lastSummary: answerText.slice(0, 2000),
+										lastSummary: answerText.slice(0, 16_000),
 									},
 								};
 							}, context);
@@ -1367,7 +1434,7 @@ export function createPRDeliveryTask(params: {
 						await parkForAttention(
 							task.id,
 							task.input,
-							{ ...baseNext, lastSummary: answerText.slice(0, 2000) },
+							{ ...baseNext, lastSummary: answerText.slice(0, 16_000) },
 							runtime,
 							context,
 							{
@@ -1379,7 +1446,7 @@ export function createPRDeliveryTask(params: {
 								notificationText: [
 									`[pr-flow:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) hit an unrelated CI flake:`,
 									"",
-									answerText.slice(0, 1200),
+									answerText.slice(0, 4_000),
 									"",
 									`Reply with \`decision: "retry"\` (after rerun/main fix), \`decision: "approve"\` (proceed to Ready gate anyway), or \`decision: "revise"\` (custom guidance).`,
 								].join("\n"),
@@ -1391,7 +1458,7 @@ export function createPRDeliveryTask(params: {
 					await runtime.commit(
 						() => ({
 							status: "running",
-							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 2000) },
+							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 16_000) },
 						}),
 						context,
 					);
@@ -1403,7 +1470,7 @@ export function createPRDeliveryTask(params: {
 					await runtime.commit(
 						() => ({
 							status: "running",
-							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 2000) },
+							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 16_000) },
 						}),
 						context,
 					);
@@ -1414,7 +1481,7 @@ export function createPRDeliveryTask(params: {
 					await runtime.commit(
 						() => ({
 							status: "running",
-							checkpoint: { ...baseNext, phase: "human_review_loop", lastSummary: answerText.slice(0, 2000) },
+							checkpoint: { ...baseNext, phase: "human_review_loop", lastSummary: answerText.slice(0, 16_000) },
 						}),
 						context,
 					);
@@ -2685,7 +2752,11 @@ export class PrFlowEngine {
 		};
 
 		const contextExt = buildContextSections(options.projectRoot);
-		const coordExt = createAskCoordinatorExtension(notify);
+		const coordExt = createAskCoordinatorExtension(
+			notify,
+			options.maxConcurrentLocalSteps,
+			options.localSlotPollMs,
+		);
 		const deliveryTask = createPRDeliveryTask({
 			gateway,
 			contextExt,

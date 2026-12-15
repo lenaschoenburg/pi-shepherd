@@ -62,8 +62,11 @@ export function buildSimplifyPrompt(
 		`You are the SIMPLIFIER in round ${round}/${input.maxReviewRounds} of a local pre-PR simplification & review pass.`,
 		`Worktree: ${input.worktree} | Branch: ${input.branch} | Base: ${input.baseBranch}`,
 		"",
+		"## Task Context",
+		input.task,
+		"",
 		"## Goal",
-		"Apply `ponytail` discipline to the branch diff (`git diff " + `${diffBase}...HEAD` + "` — fall back to `" + `${input.baseBranch}...HEAD` + "` only if remote ref is absent):",
+		"Treat `Task Context` above as the **problem statement and invariants** (challenge any over-defensive or codebase-contradicted detail via `ask_coordinator` rather than blindly preserving it). Apply `ponytail` discipline to the branch diff (`git diff " + `${diffBase}...HEAD` + "` — fall back to `" + `${input.baseBranch}...HEAD` + "` only if remote ref is absent):",
 		"- Cut unnecessary abstractions, wrappers, speculative flexibility, duplicated code, and dead branches.",
 		"- **Threat-Model & Asymmetry Check:** Every extra validation pass, defensive guard, or behavioral asymmetry between sibling paths (e.g. path A accepting trailing bytes while path B double-parses to reject them) must be justified by a **concrete, realistic production failure scenario** under the project's threat model — never just 'defensive' or 'mentioned in task'. Cut unjustified double-work or challenge questionable task assumptions via `ask_coordinator`.",
 		"- Never weaken genuine trust-boundary validation, concurrency/durability invariants, error handling, or high-value tests.",
@@ -157,7 +160,7 @@ export function buildBotFixPrompt(params: {
 			]
 				.filter(Boolean)
 				.join(" ");
-			sections.push(`- [${item.kind}] @${item.author}${loc}${ids ? ` [${ids}]` : ""}:\n  ${item.body.slice(0, 1400)}`);
+			sections.push(`- [${item.kind}] @${item.author}${loc}${ids ? ` [${ids}]` : ""}:\n  ${item.body.slice(0, 6_000)}`);
 		}
 	}
 
@@ -249,7 +252,7 @@ export function buildHumanFixPrompt(params: {
 		for (const item of params.feedback) {
 			const loc = item.path ? ` (${item.path}${item.line ? `:${item.line}` : ""})` : "";
 			sections.push(
-				`- @${item.author}${loc}${item.commentId ? ` [commentId=${item.commentId}]` : ""}:\n  ${item.body.slice(0, 1400)}`,
+				`- @${item.author}${loc}${item.commentId ? ` [commentId=${item.commentId}]` : ""}:\n  ${item.body.slice(0, 6_000)}`,
 			);
 		}
 	}
@@ -390,14 +393,14 @@ export function parseRefreshDescriptionVerdict(raw: string): DescribeRefreshVerd
 export function parseSimplifyVerdict(text: string): SimplifyVerdict {
 	const match = text.match(/SIMPLIFY_VERDICT:\s*(UPDATED|NO_CUTS)/i);
 	const verdict = match && match[1]!.toUpperCase() === "NO_CUTS" ? "NO_CUTS" : "UPDATED";
-	return { verdict, summary: text.trim().slice(0, 2000) };
+	return { verdict, summary: text.trim().slice(0, 24_000) };
 }
 
 export function parseReviewVerdict(text: string): ReviewVerdict {
 	const match = text.match(/REVIEW_VERDICT:\s*(HAPPY|NEEDS_CHANGES)/i);
 	// Default conservatively to NEEDS_CHANGES if marker is missing so silent failures can't slip through
 	const verdict = match && match[1]!.toUpperCase() === "HAPPY" ? "HAPPY" : "NEEDS_CHANGES";
-	return { verdict, summary: text.trim().slice(0, 2400) };
+	return { verdict, summary: text.trim().slice(0, 32_000) };
 }
 
 export function parseBotFixVerdict(text: string): BotFixOutcome {
@@ -418,7 +421,7 @@ export function parseTriageVerdict(text: string): TriageVerdict {
 
 	return {
 		classification,
-		summary: (summaryMatch?.[1] ?? text).trim().slice(0, 1600),
-		draftReply: (draftMatch?.[1] ?? "").trim().slice(0, 1600),
+		summary: (summaryMatch?.[1] ?? text).trim().slice(0, 8_000),
+		draftReply: (draftMatch?.[1] ?? "").trim().slice(0, 8_000),
 	};
 }

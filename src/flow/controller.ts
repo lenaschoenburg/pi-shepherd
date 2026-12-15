@@ -169,6 +169,10 @@ export function buildActiveFlowViews(
 		} else if (f.phase === "paused") {
 			state = "paused";
 			badgeText = "paused";
+		} else if (f.waitingForLocalSlot) {
+			state = "waiting";
+			badgeText = "queued for build";
+			detail = f.statusLine;
 		} else if (f.activeConversationId !== undefined) {
 			state = "working";
 			const label = humanPhaseLabel(f.phase);
@@ -776,7 +780,7 @@ export class FlowController {
 			const live = this.#live.get(f.flowId);
 			const warn = f.pendingAttention ? theme.fg("warning", ` ⚠ ${f.pendingAttention.kind}`) : "";
 
-			if (live && f.activeConversationId !== undefined) {
+			if (live && f.activeConversationId !== undefined && !f.waitingForLocalSlot) {
 				const elapsed = formatDuration(Date.now() - (f.stepStartedAt ?? f.updatedAt));
 				const cost = f.totalCostUsd + live.liveCostUsd;
 				const costTag = cost > 0 ? ` · $${cost.toFixed(2)}` : "";

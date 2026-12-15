@@ -30,6 +30,7 @@ import {
 	buildHumanFixPrompt,
 	buildImplementPrompt,
 	buildReviewPrompt,
+	buildSimplifyPrompt,
 	parseBotFixVerdict,
 	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
@@ -1575,6 +1576,168 @@ describe("prompt & config papercut guards", () => {
 			assert.equal(peakConcurrent, 1);
 			assert.equal(implCount, 2);
 			void firstStarted;
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves full long review findings (>4KB) into simplify and includes Task Context in simplify prompt", () => {
+		const input = makeInput("/tmp/wt", { task: "Must redact SSE-C customer keys in logs." });
+		const longReview =
+			"Finding 1: " + "a".repeat(1800) + "\nFinding 2: " + "b".repeat(1800) + "\nFinding 3: keep redaction!\nREVIEW_VERDICT: NEEDS_CHANGES";
+		const parsed = parseReviewVerdict(longReview);
+		assert.equal(parsed.verdict, "NEEDS_CHANGES");
+		assert.match(parsed.summary, /Finding 3: keep redaction!/);
+
+		const simplifyPrompt = buildSimplifyPrompt(input, 2, parsed.summary);
+		assert.match(simplifyPrompt, /## Task Context/);
+		assert.match(simplifyPrompt, /Must redact SSE-C customer keys in logs/);
+		assert.match(simplifyPrompt, /Finding 3: keep redaction!/);
+	});
+
+	it("re-acquires local build slot before resuming from ask_coordinator when another flow holds the slot", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-ask-slot-"));
+		const wt1 = path.join(tmpDir, "wt1");
+		const wt2 = path.join(tmpDir, "wt2");
+		fs.mkdirSync(wt1, { recursive: true });
+		fs.mkdirSync(wt2, { recursive: true });
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+
+		let activeRunning = 0;
+		let peakRunning = 0;
+		let releaseFlow2: (() => void) | undefined;
+		let notifyFlow2Started: (() => void) | undefined;
+		const flow2Started = new Promise<void>((r) => {
+			notifyFlow2Started = r;
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-ask";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async getCommitLog() {
+				return "- sha feat: ask";
+			},
+			async openDraftPr(p) {
+				const num = p.branch === "b1" ? 301 : 302;
+				return { number: num, url: `https://github.com/org/repo/pull/${num}`, nodeId: `PR_${num}`, reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot(_repo, prNumber) {
+				return baseSnapshot({ number: prNumber, headRefOid: "sha-ask" });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		// Sequence:
+		// 1. Flow 1 implement calls ask_coordinator -> releases slot!
+		// 2. Flow 2 implement acquires slot and holds it open!
+		// 3. Coordinator replies to Flow 1 while Flow 2 holds slot -> Flow 1 MUST wait (waitingForLocalSlot=true)!
+		// 4. Flow 2 finishes implement -> Flow 1 re-acquires slot and finishes implement (peakRunning === 1)!
+		faux.setResponses([
+			// Flow 1 turn 1: call ask_coordinator
+			async () =>
+				fauxAssistantMessage(
+					[fauxToolCall("ask_coordinator", { question: "Need guidance?" })],
+					{ stopReason: "toolUse" },
+				),
+			// Flow 2 implement (runs while Flow 1 is parked on ask_coordinator)
+			async () => {
+				activeRunning++;
+				peakRunning = Math.max(peakRunning, activeRunning);
+				notifyFlow2Started?.();
+				await new Promise<void>((r) => {
+					releaseFlow2 = r;
+				});
+				activeRunning--;
+				return fauxAssistantMessage("Flow 2 done");
+			},
+			// Flow 2 describe_draft (read-only) + Flow 1 resumed turn 2 (order may interleave with read-only describe)
+			async (ctx) => {
+				const lastMsg = JSON.stringify(ctx.messages.at(-1) ?? "");
+				if (lastMsg.includes("Coordinator reply")) {
+					activeRunning++;
+					peakRunning = Math.max(peakRunning, activeRunning);
+					await new Promise((r) => setTimeout(r, 20));
+					activeRunning--;
+					return fauxAssistantMessage("Flow 1 resumed and done");
+				}
+				return fauxAssistantMessage("PR description");
+			},
+			async (ctx) => {
+				const lastMsg = JSON.stringify(ctx.messages.at(-1) ?? "");
+				if (lastMsg.includes("Coordinator reply")) {
+					activeRunning++;
+					peakRunning = Math.max(peakRunning, activeRunning);
+					await new Promise((r) => setTimeout(r, 20));
+					activeRunning--;
+					return fauxAssistantMessage("Flow 1 resumed and done");
+				}
+				return fauxAssistantMessage("PR description");
+			},
+			async () => fauxAssistantMessage("PR description"),
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				maxConcurrentLocalSteps: 1,
+				localSlotPollMs: 30,
+				startScheduling: true,
+			});
+
+			await eng.startFlow(
+				makeInput(wt1, {
+					flowId: "ask1",
+					branch: "b1",
+					simplify: false,
+					prConfig: { ...makeInput(wt1).prConfig, copilotReview: false },
+				}),
+			);
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["ask1"]?.pendingAttention?.kind === "ask_coordinator");
+
+			// Flow 2 starts and acquires the slot released by parked Flow 1
+			await eng.startFlow(
+				makeInput(wt2, {
+					flowId: "ask2",
+					branch: "b2",
+					simplify: false,
+					prConfig: { ...makeInput(wt2).prConfig, copilotReview: false },
+				}),
+			);
+			await flow2Started;
+
+			// Reply to Flow 1 while Flow 2 holds the slot -> Flow 1 MUST queue via waitingForLocalSlot!
+			await eng.replyFlow({ flowId: "ask1", message: "Keep redaction." });
+			await waitForCondition(async () => Boolean((await eng!.snapshotLedger()).flows["ask1"]?.waitingForLocalSlot));
+			assert.equal(peakRunning, 1);
+
+			// Release Flow 2 -> Flow 1 re-acquires slot and both reach awaiting_ready_ack with peakRunning === 1
+			releaseFlow2?.();
+			await waitForCondition(async () => {
+				const l = await eng!.snapshotLedger();
+				return l.flows["ask1"]?.phase === "awaiting_ready_ack" && l.flows["ask2"]?.phase === "awaiting_ready_ack";
+			});
+			assert.equal(peakRunning, 1);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });
