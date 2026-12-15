@@ -16,6 +16,7 @@ import {
 	classifyActorKind,
 	classifyPrChecks,
 	composePrBody,
+	countActiveSiblingsInFailedWorkflows,
 	createGitHubGateway,
 	extractWorkflowRunId,
 	formatGitHubReply,
@@ -39,7 +40,12 @@ import {
 	sanitizePrDescription,
 } from "../src/flow/prompts.ts";
 import { parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
-import { PrFlowEngine, deriveLiveActivity, formatStepCostBreakdown } from "../src/flow/workflow.ts";
+import {
+	PrFlowEngine,
+	assertNoBlockingWaitCommand,
+	deriveLiveActivity,
+	formatStepCostBreakdown,
+} from "../src/flow/workflow.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 
 function makeModelsWithFaux() {
@@ -1738,6 +1744,129 @@ describe("prompt & config papercut guards", () => {
 				return l.flows["ask1"]?.phase === "awaiting_ready_ack" && l.flows["ask2"]?.phase === "awaiting_ready_ack";
 			});
 			assert.equal(peakRunning, 1);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("waits for failed GHA workflow run siblings to finish before bot_fix and blocks gh event listen / run watch", async () => {
+		// 1. Guardrail against blocking bash wait commands
+		assert.throws(() => assertNoBlockingWaitCommand("gh event listen --resource https://github.com/o/r/pull/1"));
+		assert.throws(() => assertNoBlockingWaitCommand("gh run watch 49427342330 --repo o/r"));
+		assert.throws(() => assertNoBlockingWaitCommand("gh pr checks 73490 --watch"));
+		assert.doesNotThrow(() => assertNoBlockingWaitCommand("gh run rerun 49427342330 --failed --repo o/r"));
+		assert.doesNotThrow(() => assertNoBlockingWaitCommand("gh run view --job 123 --log-failed"));
+		assert.equal(parseBotFixVerdict("Workflow still running.\nBOT_FIX_VERDICT: WAIT_CI"), "WAIT_CI");
+
+		// 2. Unit test sibling detection by runId (same run blocks; different workflow run does not)
+		const failed = {
+			name: "QA / Integration / Root Acceptance Tests ITs (1)",
+			workflow: "CI",
+			status: "COMPLETED",
+			conclusion: "FAILURE",
+			url: "https://github.com/camunda/camunda/actions/runs/49427342330/job/111",
+		};
+		const siblingPending = {
+			name: "detect new flaky tests",
+			workflow: "CI",
+			status: "IN_PROGRESS",
+			conclusion: "",
+			url: "https://github.com/camunda/camunda/actions/runs/49427342330/job/222",
+		};
+		const unrelatedPending = {
+			name: "E2E / Self-Managed",
+			workflow: "Optimize E2E",
+			status: "IN_PROGRESS",
+			conclusion: "",
+			url: "https://github.com/camunda/camunda/actions/runs/99999999999/job/333",
+		};
+		assert.equal(countActiveSiblingsInFailedWorkflows([failed, siblingPending, unrelatedPending], [failed]), 1);
+		assert.equal(countActiveSiblingsInFailedWorkflows([failed, unrelatedPending], [failed]), 0);
+
+		// 3. End-to-end bot_review_loop waits until sibling finishes before spawning bot_fix
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-wf-wait-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		let pollCount = 0;
+		let botFixRanOnPoll = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-wf";
+			},
+			async getDiffStat() {
+				return "1 file";
+			},
+			async getCommitLog() {
+				return "- sha-wf feat: x";
+			},
+			async openDraftPr() {
+				return { number: 404, url: "https://github.com/org/repo/pull/404", nodeId: "PR_404", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollCount++;
+				if (pollCount <= 2) {
+					return baseSnapshot({
+						number: 404,
+						headRefOid: "sha-wf",
+						checks: [failed, siblingPending],
+					});
+				}
+				if (pollCount === 3) {
+					// Sibling completed -> workflow finished, NOW bot_fix should fire!
+					return baseSnapshot({
+						number: 404,
+						headRefOid: "sha-wf",
+						checks: [
+							failed,
+							{ ...siblingPending, status: "COMPLETED", conclusion: "SUCCESS" },
+						],
+					});
+				}
+				// After bot_fix reran flake, CI is green
+				return baseSnapshot({ number: 404, headRefOid: "sha-wf" });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		faux.setResponses([
+			async () => {
+				botFixRanOnPoll = pollCount;
+				return fauxAssistantMessage("Reran flake.\nBOT_FIX_VERDICT: RERAN_FLAKE");
+			},
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "wfwait",
+					startPhase: "bot_review_loop",
+					prNumber: 404,
+					pollActiveMs: 30,
+					pollQuietMs: 30,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["wfwait"]?.phase === "awaiting_ready_ack");
+			// Must NOT have run bot_fix while siblingPending was IN_PROGRESS on polls 1 & 2!
+			assert.equal(botFixRanOnPoll, 3);
+			// RERAN_FLAKE refunded botFixRound cleanly back to 0!
+			assert.equal((await eng.snapshotLedger()).flows["wfwait"]!.botFixRound, 0);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

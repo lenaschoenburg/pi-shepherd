@@ -17,7 +17,7 @@ export interface TriageVerdict {
 	draftReply: string;
 }
 
-export type BotFixOutcome = "FIXED" | "RERAN_FLAKE" | "UNRELATED_FLAKE";
+export type BotFixOutcome = "FIXED" | "RERAN_FLAKE" | "UNRELATED_FLAKE" | "WAIT_CI";
 
 const BUILD_WARNINGS_RULE =
 	"- Ignore pre-existing upstream build, annotation-processor, JVM, or dependency warnings outside your changed files — only fix warnings introduced by your diff, and do NOT call `ask_coordinator` to ask permission over unchanged upstream warnings.";
@@ -172,7 +172,9 @@ export function buildBotFixPrompt(params: {
 		"  - Re-run the failed workflow jobs once (`gh run rerun <run-id> --failed --repo " +
 			params.input.repo +
 			"`) so CI can turn green, and end with `BOT_FIX_VERDICT: RERAN_FLAKE`.",
+		"  - If `gh run rerun` says the workflow is still running, do NOT wait — exit immediately with `BOT_FIX_VERDICT: WAIT_CI` so the workflow poller waits for it cleanly.",
 		"  - If it is a persistent upstream flake that cannot be resolved from this branch (e.g. already failed on rerun or broken on `main`), do NOT push workaround commits — summarize the evidence and end with `BOT_FIX_VERDICT: UNRELATED_FLAKE` so the workflow escalates cleanly.",
+		"- **NEVER block waiting on CI or GitHub events inside this step** (do NOT run `gh event listen`, `gh run watch`, `gh pr checks --watch`, or `sleep` polling loops — `bot_review_loop` polls CI automatically after you return, and holding this step blocks the local build slot for all other PRs!).",
 		"- Verify your fixes locally with relevant tests/checks.",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
@@ -185,7 +187,7 @@ export function buildBotFixPrompt(params: {
 			params.prNumber +
 			"/comments/<commentId>/replies -f body='...'`) using plain-text commit SHAs WITHOUT backticks (e.g. `Fixed in abc1234`), and resolve the bot thread (`gh api graphql` `resolveReviewThread`).",
 		"- If you are genuinely stuck or a failure needs architectural guidance, call `ask_coordinator`.",
-		"- End your final message with an explicit verdict line on its own line: `BOT_FIX_VERDICT: FIXED` | `BOT_FIX_VERDICT: RERAN_FLAKE` | `BOT_FIX_VERDICT: UNRELATED_FLAKE`.",
+		"- End your final message with an explicit verdict line on its own line: `BOT_FIX_VERDICT: FIXED` | `BOT_FIX_VERDICT: RERAN_FLAKE` | `BOT_FIX_VERDICT: WAIT_CI` | `BOT_FIX_VERDICT: UNRELATED_FLAKE`.",
 	);
 
 	return sections.join("\n");
@@ -276,6 +278,7 @@ export function buildHumanFixPrompt(params: {
 						"`) so CI can turn green.",
 				]
 			: []),
+		"- **NEVER block waiting on CI or GitHub events inside this step** (do NOT run `gh event listen`, `gh run watch`, `gh pr checks --watch`, or `sleep` polling loops — the workflow poller watches CI after you finish).",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
 		...(!params.isDraft || params.feedback?.length
@@ -404,10 +407,10 @@ export function parseReviewVerdict(text: string): ReviewVerdict {
 }
 
 export function parseBotFixVerdict(text: string): BotFixOutcome {
-	const match = text.match(/BOT_FIX_VERDICT:\s*(FIXED|RERAN_FLAKE|UNRELATED_FLAKE)/i);
+	const match = text.match(/BOT_FIX_VERDICT:\s*(FIXED|RERAN_FLAKE|UNRELATED_FLAKE|WAIT_CI)/i);
 	if (!match) return "FIXED";
 	const raw = match[1]!.toUpperCase();
-	if (raw === "RERAN_FLAKE" || raw === "UNRELATED_FLAKE") return raw;
+	if (raw === "RERAN_FLAKE" || raw === "UNRELATED_FLAKE" || raw === "WAIT_CI") return raw;
 	return "FIXED";
 }
 

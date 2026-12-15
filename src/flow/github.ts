@@ -235,17 +235,10 @@ function matchesIgnoreRule(check: PrCheckItem, isStacked: boolean, rule: IgnoreC
 const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"]);
 const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"]);
 
-export function classifyPrChecks(
-	checks: readonly PrCheckItem[],
-	isStacked: boolean,
-	ignoreChecks: readonly IgnoreCheckRule[],
-	options?: { rollupState?: string; checksTruncated?: boolean },
-): CheckSummary {
-	const filtered = checks.filter((c) => !ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r)));
-
+function deduplicatePrChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
 	// Deduplicate re-runs by (workflow, name), keeping the latest timestamp (preferring active runs on ties)
 	const latestByKey = new Map<string, PrCheckItem>();
-	for (const check of filtered) {
+	for (const check of checks) {
 		const key = `${(check.workflow ?? "").toLowerCase()}\0${check.name.toLowerCase()}`;
 		const prev = latestByKey.get(key);
 		if (!prev) {
@@ -257,12 +250,83 @@ export function classifyPrChecks(
 		if (curTs > prevTs) {
 			latestByKey.set(key, check);
 		} else if (curTs === prevTs) {
-			const curPending = PENDING_STATUSES.has(check.status.toUpperCase()) || (!check.conclusion && check.status.toUpperCase() !== "COMPLETED");
+			const curPending =
+				PENDING_STATUSES.has(check.status.toUpperCase()) ||
+				(!check.conclusion && check.status.toUpperCase() !== "COMPLETED");
 			if (curPending) latestByKey.set(key, check);
 		}
 	}
+	return [...latestByKey.values()];
+}
 
-	const relevant = [...latestByKey.values()];
+function isPrCheckPending(check: PrCheckItem): boolean {
+	const status = check.status.toUpperCase();
+	return PENDING_STATUSES.has(status) || (!check.conclusion && status !== "COMPLETED");
+}
+
+/**
+ * Count how many checks belonging to the SAME workflow run (matching run ID from `url`,
+ * or workflow name when run ID is absent) as any failed check are still pending/in-progress.
+ *
+ * Inspects ALL raw checks (including ignored checks) because even an ignored sibling job
+ * inside the same GitHub Actions run keeps the run `in_progress` and causes
+ * `gh run rerun <id> --failed` to fail with "This workflow is already running".
+ */
+export function countActiveSiblingsInFailedWorkflows(
+	allChecks: readonly PrCheckItem[],
+	failedChecks: readonly PrCheckItem[],
+	options?: { rollupState?: string; checksTruncated?: boolean },
+): number {
+	if (failedChecks.length === 0) return 0;
+
+	const failedRunIds = new Set<string>();
+	const failedWorkflows = new Set<string>();
+	for (const fc of failedChecks) {
+		const runId = extractWorkflowRunId(fc.url);
+		if (runId) {
+			failedRunIds.add(runId);
+		} else if (fc.workflow) {
+			failedWorkflows.add(fc.workflow.toLowerCase());
+		}
+	}
+
+	let active = 0;
+	for (const check of deduplicatePrChecks(allChecks)) {
+		if (!isPrCheckPending(check)) continue;
+		const runId = extractWorkflowRunId(check.url);
+		if (runId && failedRunIds.has(runId)) {
+			active++;
+			continue;
+		}
+		if (!runId && check.workflow && failedWorkflows.has(check.workflow.toLowerCase())) {
+			active++;
+			continue;
+		}
+		// Fallback: if failed check had a runId but sibling check lacked URL, match by workflow name
+		if (
+			!runId &&
+			check.workflow &&
+			failedChecks.some((fc) => fc.workflow?.toLowerCase() === check.workflow?.toLowerCase())
+		) {
+			active++;
+		}
+	}
+
+	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
+	if (active === 0 && options?.checksTruncated && (rollupUpper === "PENDING" || rollupUpper === "EXPECTED")) {
+		return 1;
+	}
+	return active;
+}
+
+export function classifyPrChecks(
+	checks: readonly PrCheckItem[],
+	isStacked: boolean,
+	ignoreChecks: readonly IgnoreCheckRule[],
+	options?: { rollupState?: string; checksTruncated?: boolean },
+): CheckSummary {
+	const filtered = checks.filter((c) => !ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r)));
+	const relevant = deduplicatePrChecks(filtered);
 	if (relevant.length === 0) {
 		return { state: "pending", failedChecks: [], pendingCount: 0, totalChecks: 0 };
 	}
@@ -271,12 +335,11 @@ export function classifyPrChecks(
 	let pendingCount = 0;
 
 	for (const check of relevant) {
-		const status = check.status.toUpperCase();
-		const conclusion = check.conclusion.toUpperCase();
-		if (PENDING_STATUSES.has(status) || (!conclusion && status !== "COMPLETED")) {
+		if (isPrCheckPending(check)) {
 			pendingCount++;
 			continue;
 		}
+		const conclusion = check.conclusion.toUpperCase();
 		if (FAILED_CONCLUSIONS.has(conclusion)) {
 			failedChecks.push(check);
 		}

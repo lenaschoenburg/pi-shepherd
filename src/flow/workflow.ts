@@ -42,6 +42,7 @@ import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
 import {
 	classifyPrChecks,
 	composePrBody,
+	countActiveSiblingsInFailedWorkflows,
 	createGitHubGateway,
 	extractWorkflowRunId,
 	isCopilotLogin,
@@ -132,10 +133,25 @@ function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
 const INFRA_FLAKE_CONCLUSIONS = new Set<string>(["TIMED_OUT", "STARTUP_FAILURE"]);
 const MAX_FLAKE_RERUNS_PER_SHA = 2;
 
+const BLOCKING_WAIT_CMD_RE =
+	/\bgh\s+(?:event\s+listen|run\s+watch|pr\s+checks\b[^\n;|&]*--watch)\b/i;
+
+export function assertNoBlockingWaitCommand(command: string): void {
+	if (BLOCKING_WAIT_CMD_RE.test(command)) {
+		throw new Error(
+			"Blocking CI/GitHub wait commands (gh event listen / gh run watch / gh pr checks --watch) are disallowed in pr_flow sub-agents. Finish the step (use BOT_FIX_VERDICT: WAIT_CI if a workflow is still running) so bot_review_loop polls CI without holding the local build slot.",
+		);
+	}
+}
+
 const READ_TOOL = createReadTool();
 const WRITE_TOOL = createWriteTool();
 const EDIT_TOOL = createEditTool();
-const BASH_TOOL = createBashTool();
+const BASH_TOOL = createBashTool({
+	prepare(execution) {
+		assertNoBlockingWaitCommand(execution.command);
+	},
+});
 
 const WriterToolsExt = defineExtension({
 	name: "pr-flow-writer-tools",
@@ -1395,6 +1411,40 @@ export function createPRDeliveryTask(params: {
 					const outcome = parseBotFixVerdict(answerText);
 					const sha = cp.watermark.lastSha ?? "";
 
+					if (outcome === "WAIT_CI") {
+						const refundedRound = Math.max(0, cp.botFixRound - 1);
+						const nextSeq = cp.seq + 1;
+						const nextCtl = `ctl-${nextSeq}`;
+						const nextWm = stripUndefined<BotWatermark>({
+							...cp.watermark,
+							seenFailedSha: undefined,
+						});
+						await runtime.commit(async (tx) => {
+							const ledger = await tx.doc(FlowLedgerDoc);
+							upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+								phase: target,
+								botFixRound: refundedRound,
+								statusLine: `waiting for in-progress CI workflow run to finish → bot_fix`,
+								controlKey: nextCtl,
+							});
+							return {
+								status: "sleeping",
+								until: runtime.now() + task.input.pollActiveMs,
+								signals: [ControlSignal.key(nextCtl)],
+								checkpoint: {
+									...baseNext,
+									phase: target,
+									seq: nextSeq,
+									botFixRound: refundedRound,
+									watermark: nextWm,
+									lastSummary: answerText.slice(0, 16_000),
+								},
+							};
+						}, context);
+						notify();
+						return;
+					}
+
 					if (outcome === "RERAN_FLAKE") {
 						const prevCount = cp.watermark.flakeRerunSha === sha ? (cp.watermark.flakeRerunCount ?? 0) : 0;
 						const nextCount = prevCount + 1;
@@ -1632,8 +1682,20 @@ export function createPRDeliveryTask(params: {
 				const botFeedback = collectNewBotFeedback(snapshot, wm);
 
 				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
+				// Wait until the failed check's parent GHA workflow run has NO active sibling jobs
+				// (otherwise `gh run rerun --failed` fails with "This workflow is already running" and
+				// concurrent failures in the same run trigger duplicate bot_fix rounds).
+				const activeFailedWfSiblings =
+					checks.state === "failure"
+						? countActiveSiblingsInFailedWorkflows(snapshot.checks, checks.failedChecks, {
+								rollupState: snapshot.rollupState,
+								checksTruncated: snapshot.checksTruncated,
+							})
+						: 0;
 				const hasNewCiFailure =
-					checks.state === "failure" && wm.seenFailedSha !== snapshot.headRefOid;
+					checks.state === "failure" &&
+					activeFailedWfSiblings === 0 &&
+					wm.seenFailedSha !== snapshot.headRefOid;
 
 				// Cheap zero-LLM auto-rerun once per SHA when ALL failed checks are explicit GitHub infra/timeout failures
 				if (
@@ -1818,7 +1880,12 @@ export function createPRDeliveryTask(params: {
 
 				// 3.5 Guard against silent deadlock: CI is still failing with 0 pending jobs after bot_fix already ran on this SHA
 				// (e.g. bot_fix diagnosed a flake without pushing a commit or triggering `gh run rerun --failed`).
-				if (checks.state === "failure" && checks.pendingCount === 0 && wm.seenFailedSha === snapshot.headRefOid) {
+				if (
+					checks.state === "failure" &&
+					checks.pendingCount === 0 &&
+					activeFailedWfSiblings === 0 &&
+					wm.seenFailedSha === snapshot.headRefOid
+				) {
 					const failedNames = checks.failedChecks
 						.map((c) => (c.workflow ? `${c.workflow} / ${c.name}` : c.name))
 						.slice(0, 5)
@@ -1852,19 +1919,23 @@ export function createPRDeliveryTask(params: {
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
 				const delayMs =
-					checks.state === "pending" || checks.pendingCount > 0 ? task.input.pollActiveMs : task.input.pollQuietMs;
+					checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0
+						? task.input.pollActiveMs
+						: task.input.pollQuietMs;
 				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, task.input.ignoreChecks, runtime.now());
 				const nextMilestone = copilotSatisfied ? "Ready gate" : "Copilot review";
 				const statusMsg =
 					checks.state === "pending"
 						? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → ${nextMilestone}`
-						: checks.state === "failure"
-							? `CI rerun in flight (${checks.pendingCount} pending${ciEtaTag}, ${checks.failedChecks.length} failed)`
-							: !copilotSatisfied
-								? `CI green — waiting on Copilot review → Ready gate`
-								: unresolvedBotThreads.length > 0
-									? `waiting on ${unresolvedBotThreads.length} unresolved bot thread(s) → Ready gate`
-									: `CI & bots green → Ready gate`;
+						: checks.state === "failure" && activeFailedWfSiblings > 0
+							? `CI failed (${checks.failedChecks.length}) — waiting for workflow run to finish (${activeFailedWfSiblings} pending${ciEtaTag}) → bot_fix`
+							: checks.state === "failure"
+								? `CI rerun in flight (${checks.pendingCount} pending${ciEtaTag}, ${checks.failedChecks.length} failed)`
+								: !copilotSatisfied
+									? `CI green — waiting on Copilot review → Ready gate`
+									: unresolvedBotThreads.length > 0
+										? `waiting on ${unresolvedBotThreads.length} unresolved bot thread(s) → Ready gate`
+										: `CI & bots green → Ready gate`;
 
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
@@ -2076,7 +2147,17 @@ export function createPRDeliveryTask(params: {
 				};
 
 				const { human, selfOrBot } = collectNewHumanAndSelfFeedback(snapshot, wm);
-				const hasNewCiFailure = checks.state === "failure" && wm.seenFailedSha !== snapshot.headRefOid;
+				const activeFailedWfSiblings =
+					checks.state === "failure"
+						? countActiveSiblingsInFailedWorkflows(snapshot.checks, checks.failedChecks, {
+								rollupState: snapshot.rollupState,
+								checksTruncated: snapshot.checksTruncated,
+							})
+						: 0;
+				const hasNewCiFailure =
+					checks.state === "failure" &&
+					activeFailedWfSiblings === 0 &&
+					wm.seenFailedSha !== snapshot.headRefOid;
 				const hasConflict =
 					snapshot.mergeable === "CONFLICTING" && wm.conflictNotifiedForSha !== snapshot.headRefOid;
 
