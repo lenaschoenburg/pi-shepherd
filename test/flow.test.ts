@@ -514,9 +514,12 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 
 			await eng2.replyFlow({ flowId: "flow-42", message: "Always use LogId." });
 
-			// Wait until Draft PR is opened and bot_review_loop polls CI pending once, then turn CI green!
+			// Wait until Draft PR is opened and bot_review_loop polls CI pending once (requesting Copilot in parallel!), then turn CI green!
 			await waitForCondition(async () => calls.openedDraft === 1 && pollCount >= 1);
-			currentSnapshot = baseSnapshot(); // CI green -> triggers Copilot request -> Copilot review -> bot_fix -> awaiting_ready_ack!
+			currentSnapshot = baseSnapshot({
+				reviews: currentSnapshot.reviews,
+				threads: currentSnapshot.threads,
+			});
 
 			await waitForCondition(async () => {
 				const l = await eng2.snapshotLedger();
@@ -1867,6 +1870,112 @@ describe("prompt & config papercut guards", () => {
 			assert.equal(botFixRanOnPoll, 3);
 			// RERAN_FLAKE refunded botFixRound cleanly back to 0!
 			assert.equal((await eng.snapshotLedger()).flows["wfwait"]!.botFixRound, 0);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("requests Copilot Adaptive review immediately in parallel with pending initial CI (once per draft milestone)", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-copilot-par-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { models } = makeModelsWithFaux();
+		const copilotCalls: string[] = [];
+		let pollCount = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-par-1";
+			},
+			async getDiffStat() {
+				return "1 file";
+			},
+			async getCommitLog() {
+				return "- sha-par-1 feat: par";
+			},
+			async openDraftPr() {
+				return { number: 505, url: "https://github.com/org/repo/pull/505", nodeId: "PR_505", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollCount++;
+				if (pollCount === 1) {
+					// Initial CI still IN_PROGRESS -> Copilot MUST still be requested immediately!
+					return baseSnapshot({
+						number: 505,
+						id: "PR_505",
+						headRefOid: "sha-par-1",
+						checks: [{ name: "CI", workflow: "CI", status: "IN_PROGRESS", conclusion: "" }],
+					});
+				}
+				if (pollCount === 2) {
+					// Copilot finishes while CI is still running
+					return baseSnapshot({
+						number: 505,
+						id: "PR_505",
+						headRefOid: "sha-par-1",
+						checks: [{ name: "CI", workflow: "CI", status: "IN_PROGRESS", conclusion: "" }],
+						reviews: [
+							{
+								id: "R_COP",
+								author: "copilot-pull-request-reviewer",
+								actorKind: "bot",
+								state: "COMMENTED",
+								body: "",
+								commitOid: "sha-par-1",
+							},
+						],
+					});
+				}
+				// Poll 3: CI finishes green -> straight to awaiting_ready_ack with only 1 Copilot request total!
+				return baseSnapshot({
+					number: 505,
+					id: "PR_505",
+					headRefOid: "sha-par-1",
+					reviews: [
+						{
+							id: "R_COP",
+							author: "copilot-pull-request-reviewer",
+							actorKind: "bot",
+							state: "COMMENTED",
+							body: "",
+							commitOid: "sha-par-1",
+						},
+					],
+				});
+			},
+			async requestCopilotReview(prNodeId, effort) {
+				copilotCalls.push(`${prNodeId}:${effort}@poll${pollCount}`);
+			},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "coppar",
+					startPhase: "bot_review_loop",
+					prNumber: 505,
+					pollActiveMs: 30,
+					pollQuietMs: 30,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: "ADAPTIVE" },
+				}),
+			);
+
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["coppar"]?.phase === "awaiting_ready_ack");
+			// Requested immediately on poll 1 while CI was IN_PROGRESS, and NEVER duplicated!
+			assert.deepEqual(copilotCalls, ["PR_505:ADAPTIVE@poll1"]);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

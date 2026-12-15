@@ -1681,6 +1681,26 @@ export function createPRDeliveryTask(params: {
 				}
 				const botFeedback = collectNewBotFeedback(snapshot, wm);
 
+				// 0. Request Copilot review once per draft milestone as soon as CI is pending or green
+				//    (in parallel with initial CI, rather than waiting 45m for CI to finish — while skipping known-failing SHAs).
+				const copilotEffort = task.input.prConfig.copilotReview;
+				const copilotAlreadyReviewed = Boolean(
+					wm.copilotCompleted || wm.copilotReviewedForSha === snapshot.headRefOid,
+				);
+				if (
+					(checks.state === "pending" || checks.state === "success") &&
+					copilotEffort !== false &&
+					!copilotAlreadyReviewed &&
+					!wm.copilotRequestedForSha
+				) {
+					try {
+						await gateway.requestCopilotReview(snapshot.id, copilotEffort);
+						wm = { ...wm, copilotRequestedForSha: snapshot.headRefOid };
+					} catch {
+						// Non-fatal (e.g. PR just opened / transient GraphQL hiccup); next poll will retry
+					}
+				}
+
 				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
 				// Wait until the failed check's parent GHA workflow run has NO active sibling jobs
 				// (otherwise `gh run rerun --failed` fails with "This workflow is already running" and
@@ -1795,22 +1815,7 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				// 2. CI is green -> request Copilot review once per draft milestone if configured
-				const copilotEffort = task.input.prConfig.copilotReview;
-				const copilotAlreadyReviewed = Boolean(
-					wm.copilotCompleted || wm.copilotReviewedForSha === snapshot.headRefOid,
-				);
-				if (
-					checks.state === "success" &&
-					copilotEffort !== false &&
-					!copilotAlreadyReviewed &&
-					!wm.copilotRequestedForSha
-				) {
-					await gateway.requestCopilotReview(snapshot.id, copilotEffort);
-					wm = { ...wm, copilotRequestedForSha: snapshot.headRefOid };
-				}
-
-				// 3. Ready for Lena's Ready-for-Human gate when CI is green + Copilot completed (or disabled) + no unresolved bot threads
+				// 2. Ready for Lena's Ready-for-Human gate when CI is green + Copilot completed (or disabled) + no unresolved bot threads
 				const unresolvedBotThreads = snapshot.threads.filter(
 					(t) => !t.isResolved && !t.isOutdated && t.comments.at(-1)?.actorKind === "bot",
 				);
@@ -1923,10 +1928,11 @@ export function createPRDeliveryTask(params: {
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
 				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, task.input.ignoreChecks, runtime.now());
-				const nextMilestone = copilotSatisfied ? "Ready gate" : "Copilot review";
 				const statusMsg =
 					checks.state === "pending"
-						? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → ${nextMilestone}`
+						? !copilotSatisfied && wm.copilotRequestedForSha
+							? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) & Copilot review → Ready gate`
+							: `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → ${copilotSatisfied ? "Ready gate" : "Copilot review"}`
 						: checks.state === "failure" && activeFailedWfSiblings > 0
 							? `CI failed (${checks.failedChecks.length}) — waiting for workflow run to finish (${activeFailedWfSiblings} pending${ciEtaTag}) → bot_fix`
 							: checks.state === "failure"
