@@ -47,6 +47,7 @@ function addWatched(store: WatchStore, snap: PrSnapshot, extra: Partial<WatchedP
 		headRefName: snap.headRefName,
 		baseRefName: snap.baseRefName,
 		isDraft: snap.isDraft,
+		checkState: "green",
 		addedAt: 1000,
 		watermark: createInitialWatermark(snap),
 		...extra,
@@ -1294,7 +1295,7 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 	});
 
 	it("groups cross-issue stacks by integration base branch and sorts epic PRs by global stack depth", () => {
-		const cfg = { root: "/tmp/proj", label: "Demo", repo: "org/repo", epic: 1, trackedPrs: [] };
+		const cfg = { root: "/tmp/proj", label: "Demo", repo: "org/repo", owner: "org", name: "repo", epic: 1, trackedPrs: [], ignoreChecks: [] };
 		const store = createEmptyStore("/tmp/proj", "org/repo");
 		const pr = (num: number, head: string, base: string, isDraft = false) => ({
 			repo: "org/repo",

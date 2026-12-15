@@ -114,30 +114,21 @@ export class MetadataGcpClient implements GcpClient {
 			return { usedMode: "stop", alreadyAsleep: true };
 		}
 
-		if (preferredMode === "suspend") {
-			const res = await this.#request("POST", "/suspend");
-			if (res.ok) {
-				return { usedMode: "suspend", alreadyAsleep: false };
-			}
-			// Automatic fallback to `stop` if machine series/OS rejects suspend (e.g. UNSUPPORTED_OPERATION)
-			const msg = res.rawText;
-			if (res.status === 400 || res.status === 501 || /UNSUPPORTED|not support|suspend/i.test(msg)) {
-				const stopRes = await this.#request("POST", "/stop");
-				if (!stopRes.ok) {
-					throw new Error(
-						`GCP suspend rejected (${res.status}) and fallback stop failed (${stopRes.status}): ${stopRes.rawText.slice(0, 300)}`
-					);
-				}
-				return { usedMode: "stop", alreadyAsleep: false };
-			}
-			throw new Error(`GCP suspend failed (${res.status}): ${msg.slice(0, 300)}`);
+		if (cur !== "RUNNING") throw new Error(`Cannot sleep VM in state ${cur}`);
+		if (preferredMode !== "stop" && preferredMode !== "suspend") throw new Error("Invalid sleep mode");
+		const res = await this.#request("POST", `/${preferredMode}`);
+		if (!res.ok) throw new Error(`GCP ${preferredMode} failed (${res.status}): ${res.rawText.slice(0, 300)}`);
+		// A successful POST only queues the operation. Don't let a concurrent wake see stale RUNNING.
+		const deadline = Date.now() + 90_000;
+		let status = await this.getStatus();
+		while (status === "RUNNING") {
+			if (Date.now() >= deadline) throw new Error(`GCP ${preferredMode} did not begin`);
+			await new Promise((resolve) => setTimeout(resolve, 2_000));
+			status = await this.getStatus();
 		}
-
-		const stopRes = await this.#request("POST", "/stop");
-		if (!stopRes.ok) {
-			throw new Error(`GCP stop failed (${stopRes.status}): ${stopRes.rawText.slice(0, 300)}`);
-		}
-		return { usedMode: "stop", alreadyAsleep: false };
+		const expected = preferredMode === "stop" ? ["STOPPING", "TERMINATED"] : ["SUSPENDING", "SUSPENDED"];
+		if (!expected.includes(status)) throw new Error(`Unexpected GCP status after ${preferredMode}: ${status}`);
+		return { usedMode: preferredMode, alreadyAsleep: false };
 	}
 
 	async wake(options?: { waitUntilRunning?: boolean; timeoutMs?: number }): Promise<{
@@ -147,35 +138,19 @@ export class MetadataGcpClient implements GcpClient {
 		const deadline = Date.now() + (options?.timeoutMs ?? 90_000);
 		let status = await this.getStatus();
 
-		// Wait briefly if the VM is mid-transition into SUSPENDED or TERMINATED
-		while ((status === "SUSPENDING" || status === "STOPPING") && Date.now() < deadline) {
-			await new Promise((r) => setTimeout(r, 2_000));
-			status = await this.getStatus();
-		}
-
 		let action: "resumed" | "started" | "already_running" = "already_running";
-		if (status === "SUSPENDED") {
-			const res = await this.#request("POST", "/resume");
-			if (!res.ok) {
-				throw new Error(`GCP resume failed (${res.status}): ${res.rawText.slice(0, 300)}`);
+		while (status !== "RUNNING") {
+			if (status === "UNKNOWN") throw new Error(`Unexpected GCP VM status: ${status}`);
+			if (action === "already_running" && (status === "SUSPENDED" || status === "TERMINATED")) {
+				const operation = status === "SUSPENDED" ? "resume" : "start";
+				const res = await this.#request("POST", `/${operation}`);
+				if (!res.ok) throw new Error(`GCP ${operation} failed (${res.status}): ${res.rawText.slice(0, 300)}`);
+				action = operation === "resume" ? "resumed" : "started";
 			}
-			action = "resumed";
-		} else if (status === "TERMINATED") {
-			const res = await this.#request("POST", "/start");
-			if (!res.ok) {
-				throw new Error(`GCP start failed (${res.status}): ${res.rawText.slice(0, 300)}`);
-			}
-			action = "started";
-		} else if (status === "RUNNING") {
-			return { action: "already_running", status };
-		}
-
-		if (options?.waitUntilRunning) {
-			while (Date.now() < deadline) {
-				await new Promise((r) => setTimeout(r, 2_000));
-				status = await this.getStatus();
-				if (status === "RUNNING") break;
-			}
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw new Error(`Timed out waiting for RUNNING (status=${status})`);
+			await new Promise((r) => setTimeout(r, Math.min(2_000, remaining)));
+			status = await this.getStatus();
 		}
 
 		return { action, status };

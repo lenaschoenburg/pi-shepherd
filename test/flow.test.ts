@@ -853,7 +853,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			// After revise turns snapshot green, returns cleanly to awaiting_ready_ack
 			await waitForCondition(async () => {
 				const f = (await eng!.snapshotLedger()).flows["botcap"];
-				return f?.phase === "awaiting_ready_ack" && f.lastSummary?.includes("Applied author tweak");
+				return f?.phase === "awaiting_ready_ack" && !!f.lastSummary?.includes("Applied author tweak");
 			});
 		} finally {
 			if (eng) await eng.close();
@@ -1102,6 +1102,7 @@ describe("shepherd sidebar integration with active flows", () => {
 			version: 1 as const,
 			projectRoot: "/tmp/proj",
 			defaultRepo: "org/repo",
+			viewerLogin: null,
 			watchedPrs: {
 				"org/repo#10": {
 					repo: "org/repo",
@@ -1115,12 +1116,7 @@ describe("shepherd sidebar integration with active flows", () => {
 					reviewDecision: null,
 					inMergeQueue: false,
 					conflicting: false,
-					watermark: {
-						initializedAt: 1,
-						seenReviewIds: [],
-						seenCommentIds: [],
-						seenIssueCommentIds: [],
-					},
+					addedAt: 1,
 				},
 			},
 			items: [],
@@ -1131,6 +1127,7 @@ describe("shepherd sidebar integration with active flows", () => {
 				epicTitle: "Epic",
 				epicUrl: "https://github.com/org/repo/issues/1",
 				epicStatus: "In progress",
+				epicStatusCategory: "started",
 				fetchedAt: Date.now(),
 				totalOpenIssues: 2,
 				discoveredPrs: {
@@ -1184,6 +1181,8 @@ describe("shepherd sidebar integration with active flows", () => {
 		const activeFlows = [
 			{
 				flowId: "10-existing",
+				repo: "org/repo",
+				pendingCi: false,
 				title: "feat: existing pr",
 				branch: "ls/existing",
 				baseBranch: "main",
@@ -1198,6 +1197,8 @@ describe("shepherd sidebar integration with active flows", () => {
 			},
 			{
 				flowId: "3-new-task",
+				repo: "org/repo",
+				pendingCi: false,
 				title: "feat: brand new task",
 				branch: "ls/new-task",
 				baseBranch: "main",
@@ -1212,7 +1213,7 @@ describe("shepherd sidebar integration with active flows", () => {
 		];
 
 		const view = buildWorkspaceView({
-			epicCfg: { label: "Streaming Backups", repo: "org/repo", epic: 1 },
+			epicCfg: { root: store.projectRoot, label: "Streaming Backups", repo: "org/repo", owner: "org", name: "repo", epic: 1, trackedPrs: [], ignoreChecks: [] },
 			store,
 			armed: true,
 			polling: false,
@@ -1239,7 +1240,7 @@ describe("prompt & config papercut guards", () => {
 				path.join(tmpDir, ".pr-flow.json"),
 				JSON.stringify({ repo: "org/repo", env: { JAVA_HOME: "/opt/jdk-25", IGNORED_NUM: 123 } }),
 			);
-			const cfg = loadProjectFlowConfig(tmpDir);
+			const cfg = loadProjectFlowConfig(tmpDir, { hostConfigPath: path.join(tmpDir, "host.json") });
 			assert.deepEqual(cfg.env, { JAVA_HOME: "/opt/jdk-25" });
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1265,7 +1266,9 @@ describe("prompt & config papercut guards", () => {
 		assert.match(humanFix, /do NOT force-push\/rewrite reviewed commits/i);
 	});
 
-	it("escalates immediately when CI remains failing on the same SHA after bot_fix exits without pushing or rerunning", async () => {
+	for (const rerun of [false, true]) it(rerun
+		? "waits for a rerun during bot_fix grace when unchanged local HEAD differs from remote"
+		: "escalates when CI remains failing after bot_fix without pushing or rerunning", async () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-stale-fail-"));
 		const dbPath = path.join(tmpDir, "flow.sqlite");
 		const { faux, models } = makeModelsWithFaux();
@@ -1275,10 +1278,11 @@ describe("prompt & config papercut guards", () => {
 			checks: [{ name: "Root Acceptance Tests ITs (1)", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
 		});
 
+		let fixedAt = 0;
 		const gateway: GitHubGateway = {
 			async pushBranch() {},
 			async getHeadSha() {
-				return "sha-flake-1";
+				return rerun ? "stale-local" : "sha-flake-1";
 			},
 			async getDiffStat() {
 				return "1 file changed";
@@ -1291,6 +1295,9 @@ describe("prompt & config papercut guards", () => {
 			},
 			async updatePrBody() {},
 			async pollPrSnapshot() {
+				if (rerun && fixedAt && Date.now() - fixedAt >= 50) {
+					return { ...failingSnap, checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] };
+				}
 				return failingSnap;
 			},
 			async requestCopilotReview() {},
@@ -1304,9 +1311,11 @@ describe("prompt & config papercut guards", () => {
 			async runHook() {},
 		};
 
-		// bot_fix diagnoses a flake and exits without pushing a new SHA or triggering a rerun
 		faux.setResponses([
-			async () => fauxAssistantMessage("Diagnosed flake — no code changes warranted."),
+			async () => {
+				fixedAt = Date.now();
+				return fauxAssistantMessage("Diagnosed flake — no code changes warranted.");
+			},
 		]);
 
 		let eng: PrFlowEngine | undefined;
@@ -1316,6 +1325,7 @@ describe("prompt & config papercut guards", () => {
 			await eng.startFlow(
 				makeInput(tmpDir, {
 					flowId: "stalefail",
+					pollActiveMs: 150,
 					startPhase: "bot_review_loop",
 					prNumber: 99,
 					maxBotFixRounds: 4,
@@ -1325,9 +1335,11 @@ describe("prompt & config papercut guards", () => {
 
 			await waitForCondition(async () => {
 				const f = (await eng!.snapshotLedger()).flows["stalefail"];
+				if (rerun) return f?.pendingCi === true;
 				return f?.phase === "awaiting_human_decision" && f.pendingAttention?.kind === "stuck_or_failed";
 			});
 			const f = (await eng.snapshotLedger()).flows["stalefail"]!;
+			if (rerun) return assert.equal(f.phase, "bot_review_loop");
 			assert.match(f.statusLine, /CI still failing/i);
 			assert.match(f.statusLine, /Root Acceptance Tests ITs/i);
 		} finally {
@@ -2272,7 +2284,7 @@ describe("prompt & config papercut guards", () => {
 
 		// Default config loads ciTriage model
 		fs.writeFileSync(path.join(tmpDir, ".shepherd.json"), JSON.stringify({ repo: "org/repo", ignoreChecks: [] }));
-		assert.equal(loadProjectFlowConfig(tmpDir).models.ciTriage, "github-copilot/claude-sonnet-5.5:medium");
+		assert.equal(loadProjectFlowConfig(tmpDir, { hostConfigPath: path.join(tmpDir, "host.json") }).models.ciTriage, "github-copilot/claude-sonnet-5.5:medium");
 
 		let releaseHolder: (() => void) | undefined;
 		let notifyHolderStarted: (() => void) | undefined;
@@ -2508,9 +2520,10 @@ describe("prompt & config papercut guards", () => {
 		// 3. Config loads defaultBashTimeoutSec (default 900) and PrFlowEngine enforces it when bash omits `timeout`!
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-bash-timeout-"));
 		const dbPath = path.join(tmpDir, "flow.sqlite");
-		assert.equal(loadProjectFlowConfig(tmpDir).defaultBashTimeoutSec, 900);
+		const isolated = { hostConfigPath: path.join(tmpDir, "host.json") };
+		assert.equal(loadProjectFlowConfig(tmpDir, isolated).defaultBashTimeoutSec, 900);
 		fs.writeFileSync(path.join(tmpDir, ".pr-flow.json"), JSON.stringify({ defaultBashTimeoutSec: 600 }));
-		assert.equal(loadProjectFlowConfig(tmpDir).defaultBashTimeoutSec, 600);
+		assert.equal(loadProjectFlowConfig(tmpDir, isolated).defaultBashTimeoutSec, 600);
 
 		const { faux, models } = makeModelsWithFaux();
 		let sawTimeoutError = false;
@@ -2538,7 +2551,7 @@ describe("prompt & config papercut guards", () => {
 			async updatePrBody() {},
 			async pollPrSnapshot() { return baseSnapshot({ number: 999, id: "PR_999", headRefOid: "sha-to" }); },
 			async requestCopilotReview() {},
-			async markReadyForReview() { return { notes: [] }; },
+			async markPrReady() { return { notes: [] }; },
 			async replyToReviewComment() {},
 			async replyToIssueComment() {},
 			async resolveReviewThread() {},
@@ -2965,11 +2978,16 @@ describe("prompt & config papercut guards", () => {
 
 			// Must refuse migration while legacy lock is present
 			fs.writeFileSync(paths.legacyLockPath, JSON.stringify({ pid: process.pid }));
-			assert.equal(migrateLegacyFlowStoreIfNeeded(projectDir, { stateDir, legacyDir }), false);
+			assert.throws(() => migrateLegacyFlowStoreIfNeeded(projectDir, { stateDir, legacyDir }), /already active/);
 			assert.equal(fs.existsSync(paths.dbPath), false);
 
-			// Once unlocked, migrates DB + WAL cleanly and removes empty legacy dir
-			fs.unlinkSync(paths.legacyLockPath);
+			// A stale PID must not strand the legacy database.
+			fs.writeFileSync(paths.legacyLockPath, JSON.stringify({ pid: 2147483647 }));
+			fs.mkdirSync(`${paths.dbPath}-wal`);
+			assert.throws(() => migrateLegacyFlowStoreIfNeeded(projectDir, { stateDir, legacyDir }), /Cannot migrate/);
+			assert.equal(fs.existsSync(paths.dbPath), false);
+			assert.equal(fs.existsSync(paths.legacyDbPath), true);
+			fs.rmdirSync(`${paths.dbPath}-wal`);
 			assert.equal(migrateLegacyFlowStoreIfNeeded(projectDir, { stateDir, legacyDir }), true);
 			assert.equal(fs.readFileSync(paths.dbPath, "utf8"), "sqlite-bytes");
 			assert.equal(fs.readFileSync(`${paths.dbPath}-wal`, "utf8"), "wal-bytes");
@@ -2988,6 +3006,8 @@ describe("prompt & config papercut guards", () => {
 				"## Description\n\n## Related issues\n\n- [ ] This PR does not need a linked issue (no tracked issue)\n",
 			);
 			const optOut = detectNoIssueOptOutLine(tmpDir);
+			fs.writeFileSync(path.join(tmpDir, ".github", "pull_request_template.md"), "- [ ] There are no issues with backward compatibility");
+			assert.equal(detectNoIssueOptOutLine(tmpDir), undefined);
 			assert.equal(optOut, "- [x] This PR does not need a linked issue (no tracked issue)");
 			const unlinked = composePrBody("Small refactor.", "refactor: tidy", undefined, false, optOut);
 			assert.ok(unlinked.includes("## Related issues\n\n- [x] This PR does not need a linked issue (no tracked issue)"));

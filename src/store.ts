@@ -190,6 +190,7 @@ export function loadStore(projectRoot: string, defaultRepo: string | null = null
 			nextItemId: typeof raw.nextItemId === "number" && raw.nextItemId >= 1 ? Math.floor(raw.nextItemId) : 1,
 			watchedPrs: normalizeWatchedPrs(raw.watchedPrs as Record<string, unknown>),
 			items: raw.items,
+			lastSharedPollAt: typeof raw.lastSharedPollAt === "number" ? raw.lastSharedPollAt : undefined,
 			epic: raw.epic && Array.isArray(raw.epic.tree) ? raw.epic : null,
 			...(raw.ciStats && typeof raw.ciStats === "object" ? { ciStats: raw.ciStats } : {}),
 		};

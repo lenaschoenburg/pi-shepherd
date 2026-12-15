@@ -8,7 +8,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { getHostFlowConfigPath } from "../flow/config.ts";
 import type { ActiveFlowView } from "../flow/controller.ts";
-import type { NapRequest, SentinelHostConfig, SentinelState, SleepMode } from "./types.ts";
+import type { ExecFn } from "../github.ts";
+import { parseWakeAtMs, type NapRequest, type SentinelHostConfig, type SentinelState, type SleepMode } from "./types.ts";
 
 export function loadSentinelHostConfig(hostConfigPath = getHostFlowConfigPath()): SentinelHostConfig | null {
 	try {
@@ -41,12 +42,16 @@ export function loadSentinelHostConfig(hostConfigPath = getHostFlowConfigPath())
 	}
 }
 
-function runQuiet(cmd: string, args: string[], timeoutMs = 4_000): Promise<{ code: number; stdout: string }> {
-	return new Promise((resolve) => {
-		execFile(cmd, args, { timeout: timeoutMs }, (err, stdout) => {
-			resolve({ code: err ? 1 : 0, stdout: String(stdout ?? "") });
-		});
+const runQuiet: ExecFn = (cmd, args, options) => new Promise((resolve) => {
+	execFile(cmd, args, options ?? {}, (err, stdout, stderr) => {
+		resolve({ code: err ? 1 : 0, stdout, stderr });
 	});
+});
+
+async function inspectProcesses(args: string[], exec = runQuiet): Promise<string> {
+	const result = await exec("ps", args, { timeout: 4_000 });
+	if (result.code !== 0 || result.killed || !result.stdout.trim()) throw new Error("Process inspection failed");
+	return result.stdout;
 }
 
 export interface NapSafetyCheck {
@@ -72,6 +77,7 @@ export function isActiveFlowWorking(f: ActiveFlowView): boolean {
  */
 export async function checkLocalSafetyForNap(options: {
 	activeFlows: ActiveFlowView[];
+	exec?: ExecFn;
 }): Promise<NapSafetyCheck> {
 	const blockers: string[] = [];
 
@@ -85,20 +91,15 @@ export async function checkLocalSafetyForNap(options: {
 
 	// Detect active Gradle/Maven/Podman builds (ignore idle GradleDaemon/KotlinCompileDaemon!)
 	let hasExternalBuild = false;
-	const psRes = await runQuiet("ps", ["-eo", "comm,args"]);
-	if (psRes.code === 0) {
-		const lines = psRes.stdout.split("\n");
-		const activeBuild = lines.find(
-			(l) =>
-				/\bgradle-wrapper\.jar\b/.test(l) ||
-				/\bGradleWorkerMain\b/.test(l) ||
-				/\bmvn\b.*\b(test|verify|package|compile)\b/.test(l) ||
-				/\bpodman\s+(run|build)\b/.test(l)
-		);
-		if (activeBuild) {
-			hasExternalBuild = true;
-			blockers.push(`active local build process (${activeBuild.trim().slice(0, 80)})`);
-		}
+	const processes = await inspectProcesses(["-eo", "comm,args"], options.exec);
+	const activeBuild = processes.split("\n").find((line) =>
+		/\b(?:gradlew|gradle-wrapper\.jar|GradleWrapperMain|GradleWorkerMain)\b/.test(line) ||
+		/\bmvn\b.*\b(test|verify|package|compile)\b/.test(line) ||
+		/\bpodman\s+(run|build)\b/.test(line)
+	);
+	if (activeBuild) {
+		hasExternalBuild = true;
+		blockers.push(`active local build process (${activeBuild.trim().slice(0, 80)})`);
 	}
 
 	return { safe: blockers.length === 0, hasActiveFlowWork, hasExternalBuild, blockers };
@@ -113,16 +114,15 @@ export async function checkLocalSafetyForNap(options: {
  * Ping/Pong frames even when nobody is typing), while including every Zellij pane PTY
  * (`pi`, `bash`, `fish`, `btm`, etc.) and any plain interactive SSH shell.
  */
-export async function getLatestUserPtyInputAtMs(): Promise<number | null> {
+export async function getLatestUserPtyInputAtMs(exec?: ExecFn): Promise<number | null> {
 	const uid = typeof process.getuid === "function" ? process.getuid() : null;
-	if (uid === null) return null;
+	if (uid === null) throw new Error("PTY inspection unavailable");
 
-	const psRes = await runQuiet("ps", ["-u", String(uid), "-o", "tty=,comm="]);
-	if (psRes.code !== 0) return null;
+	const processes = await inspectProcesses(["-u", String(uid), "-o", "tty=,comm="], exec);
 
 	// Group running commands per pts/N so we exclude PTYs whose ONLY user process is `zellij` (`zellij attach`)
 	const commsByPty = new Map<string, Set<string>>();
-	for (const rawLine of psRes.stdout.split("\n")) {
+	for (const rawLine of processes.split("\n")) {
 		const trimmed = rawLine.trim();
 		if (!trimmed) continue;
 		const match = /^(pts\/\d+)\s+(\S+)$/.exec(trimmed);
@@ -145,8 +145,9 @@ export async function getLatestUserPtyInputAtMs(): Promise<number | null> {
 			if (Number.isFinite(st.atimeMs) && (latestMs === null || st.atimeMs > latestMs)) {
 				latestMs = st.atimeMs;
 			}
-		} catch {
+		} catch (err) {
 			// PTY closed between ps and stat
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
 		}
 	}
 	return latestMs;
@@ -262,23 +263,12 @@ export async function fetchSentinelStatus(
  * - Between 19:00 and overnightWakeHour-1 local time → wake at `overnightWakeHour:00` next morning.
  * - During daytime work hours → wake after `defaultNapDuration` (default 3h).
  */
-export function computeAutoNapWakeAtMs(cfg: SentinelHostConfig, nowMs = Date.now()): { wakeAtMs: number; label: string } {
-	const now = new Date(nowMs);
-	const hour = now.getHours();
+export function computeAutoNapWakeAtMs(cfg: SentinelHostConfig, nowMs = Date.now()): { wakeAtMs: number; label: string } | null {
+	const hour = new Date(nowMs).getHours();
 	const wakeHour = cfg.overnightWakeHour ?? 8;
-	if (hour >= 19 || hour < wakeHour) {
-		const target = new Date(nowMs);
-		target.setHours(wakeHour, 0, 0, 0);
-		if (target.getTime() <= nowMs + 15 * 60_000) {
-			target.setDate(target.getDate() + 1);
-		}
-		return {
-			wakeAtMs: target.getTime(),
-			label: `${String(wakeHour).padStart(2, "0")}:00`,
-		};
-	}
-	return {
-		wakeAtMs: nowMs + 3 * 3600_000,
-		label: cfg.defaultNapDuration ?? "3h",
-	};
+	const label = hour >= 19 || hour < wakeHour
+		? `${String(wakeHour).padStart(2, "0")}:00`
+		: cfg.defaultNapDuration ?? "3h";
+	const wakeAtMs = parseWakeAtMs(label, nowMs);
+	return wakeAtMs - nowMs < 15 * 60_000 ? null : { wakeAtMs, label };
 }

@@ -31,13 +31,13 @@ import {
 import {
 	applyFlowOverrides,
 	loadProjectFlowConfig,
+	isSoleFlowRunner,
 	migrateLegacyFlowStoreIfNeeded,
 	resolveProjectRoot,
 	resolveStoragePaths,
 } from "./config.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
-	isValidJumpPhase,
 	type FlowLedgerState,
 	type FlowSummaryRecord,
 	type JumpablePhase,
@@ -83,6 +83,8 @@ export interface ShepherdFlowActionParams {
 
 export interface ActiveFlowView {
 	flowId: string;
+	repo: string;
+	pendingCi: boolean;
 	title: string;
 	branch: string;
 	baseBranch: string;
@@ -219,6 +221,8 @@ export function buildActiveFlowViews(
 
 		views.push({
 			flowId: f.flowId,
+			repo: f.repo,
+			pendingCi: (f.phase === "bot_review_loop" || f.phase === "human_review_loop") && f.pendingCi === true,
 			title: f.title,
 			branch: f.branch,
 			baseBranch: f.baseBranch,
@@ -561,7 +565,7 @@ class ExpandableFlowEventCard implements Component {
 		return box;
 	}
 
-	render(width: number): string[] {
+	render(width: number): readonly string[] {
 		return this.#ensureBox().render(width);
 	}
 }
@@ -608,15 +612,24 @@ export class FlowController {
 		return owned;
 	}
 
+	get ownsRunner(): boolean {
+		return this.#armed && !!this.#engine;
+	}
+
+	get ownsAutoNap(): boolean {
+		return this.ownsRunner && isSoleFlowRunner(this.#projectRoot);
+	}
+
+	resumeScheduling(): void {
+		if (this.#armed) this.#engine?.resumeScheduling();
+	}
+
 	async setRunnerArmed(ctx: ExtensionContext, next: boolean): Promise<void> {
 		this.#ctx = ctx;
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		if (next) await this.#ensureOpen(ctx, true);
 		this.#persistArmed(next);
-		if (next) {
-			await this.#ensureOpen(ctx, true);
-		} else {
-			await this.#closeEngine();
-		}
+		if (!next) await this.#closeEngine();
 	}
 
 	async openWatchOverlay(ctx: ExtensionCommandContext, requestedId?: string): Promise<void> {
@@ -1128,33 +1141,16 @@ export class FlowController {
 
 	/** Return a formatted flows status block for unified `shepherd status`, or null when empty & unarmed. */
 	async getFlowsStatusSection(ctx: ExtensionContext): Promise<string | null> {
-		this.#ctx = ctx;
-		this.#projectRoot = resolveProjectRoot(ctx.cwd);
-		migrateLegacyFlowStoreIfNeeded(this.#projectRoot);
-		const paths = resolveStoragePaths(this.#projectRoot);
-		if (!this.#engine) {
-			if (!fs.existsSync(paths.dbPath)) {
-				return this.#armed
-					? formatStatusReport({ flows: {}, pendingNotifications: [] }, true, paths.dbPath, this.#live)
-					: null;
-			}
-			const tempEng = await this.#ensureOpen(ctx, false);
-			try {
-				const ledger = await tempEng.snapshotLedger();
-				this.#ledger = ledger;
-				this.#renderUi();
-				if (Object.keys(ledger.flows).length === 0 && !this.#armed) return null;
-				return formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live);
-			} finally {
-				if (!this.#armed) await this.#closeEngine();
-			}
+		try {
+			const report = await this.executeFlowAction({ action: "status" }, ctx);
+			if (!this.#armed && !Object.keys(this.#ledger.flows).length) return null;
+			return report.content[0]!.text;
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			return message.includes("already active")
+				? "Flows: flow runner active in another session"
+				: `Flows unavailable: ${message}`;
 		}
-		await this.#engine.reconcileFaultedFlows();
-		const ledger = await this.#engine.snapshotLedger();
-		this.#ledger = ledger;
-		await this.#refreshLive();
-		if (Object.keys(ledger.flows).length === 0 && !this.#armed) return null;
-		return formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live);
 	}
 
 	/** Execute durable PR delivery actions (`start`, `inspect`, `reply`, `control`, `status`) for the unified `shepherd` tool. */
@@ -1291,9 +1287,13 @@ export class FlowController {
 				hooks: cfg.hooks,
 			};
 
+			const eng = await this.#ensureOpen(ctx, this.#armed);
+			const record = await eng.startFlow(input).catch(async (err) => {
+				if (!this.#armed) await this.#closeEngine();
+				throw err;
+			});
 			this.#persistArmed(true);
-			const eng = await this.#ensureOpen(ctx, true);
-			const record = await eng.startFlow(input);
+			eng.resumeScheduling();
 			this.#syncLiveTimer();
 			this.#hooks.onStateChanged();
 			return {

@@ -3,10 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
 import { createInitialWatermark } from "../src/diff.ts";
 import type { ExecFn } from "../src/github.ts";
-import { checkLocalSafetyForNap, evaluateIdleNap, isActiveFlowWorking } from "../src/sentinel/client.ts";
-import type { GcpClient } from "../src/sentinel/gcp.ts";
+import { checkLocalSafetyForNap, computeAutoNapWakeAtMs, evaluateIdleNap, getLatestUserPtyInputAtMs, isActiveFlowWorking } from "../src/sentinel/client.ts";
+import { MetadataGcpClient, type GcpClient } from "../src/sentinel/gcp.ts";
 import { SentinelDaemon } from "../src/sentinel/server.ts";
 import { parseWakeAtMs, type GcpVmStatus, type NapRequest, type SleepMode } from "../src/sentinel/types.ts";
 import type { PrSnapshot, WatchedPr } from "../src/types.ts";
@@ -15,7 +16,7 @@ class FakeGcpClient implements GcpClient {
 	status: GcpVmStatus = "RUNNING";
 	sleepCalls: SleepMode[] = [];
 	wakeCalls = 0;
-	fallbackToStop = false;
+	failWake = false;
 
 	async getStatus(): Promise<GcpVmStatus> {
 		return this.status;
@@ -23,13 +24,14 @@ class FakeGcpClient implements GcpClient {
 
 	async sleep(preferredMode: SleepMode): Promise<{ usedMode: SleepMode; alreadyAsleep: boolean }> {
 		this.sleepCalls.push(preferredMode);
-		const usedMode: SleepMode = preferredMode === "suspend" && this.fallbackToStop ? "stop" : preferredMode;
+		const usedMode = preferredMode;
 		this.status = usedMode === "suspend" ? "SUSPENDED" : "TERMINATED";
 		return { usedMode, alreadyAsleep: false };
 	}
 
 	async wake(): Promise<{ action: "resumed" | "started" | "already_running"; status: GcpVmStatus }> {
 		this.wakeCalls++;
+		if (this.failWake) throw new Error("transient GCP error");
 		const action =
 			this.status === "SUSPENDED" ? "resumed" : this.status === "TERMINATED" ? "started" : "already_running";
 		this.status = "RUNNING";
@@ -76,7 +78,7 @@ function makeRawGraphqlPr(overrides: {
 						oid: overrides.headRefOid ?? "sha1",
 						checkSuites: { nodes: [] },
 						statusCheckRollup: {
-							state: overrides.checkConclusion === "SUCCESS" ? "SUCCESS" : "PENDING",
+							state: overrides.checkConclusion === null ? "PENDING" : overrides.checkConclusion ?? "SUCCESS",
 							contexts: {
 								pageInfo: { hasNextPage: false, endCursor: null },
 								nodes: [
@@ -100,7 +102,7 @@ function makeRawGraphqlPr(overrides: {
 	};
 }
 
-function makeWatchedPr(number: number, checkState: "success" | "pending" = "success"): WatchedPr {
+function makeWatchedPr(number: number, checkState: "green" | "pending" = "green"): WatchedPr {
 	const snap: PrSnapshot = {
 		repo: "camunda/camunda",
 		number,
@@ -114,7 +116,6 @@ function makeWatchedPr(number: number, checkState: "success" | "pending" = "succ
 		mergeStateStatus: "CLEAN",
 		reviewDecision: null,
 		isInMergeQueue: false,
-		mergeQueueEntry: null,
 		reviews: [],
 		reviewThreads: [],
 		issueComments: [],
@@ -127,15 +128,12 @@ function makeWatchedPr(number: number, checkState: "success" | "pending" = "succ
 		url: snap.url,
 		headRefName: snap.headRefName,
 		baseRefName: snap.baseRefName,
-		headRefOid: snap.headRefOid,
-		state: "OPEN",
 		isDraft: false,
-		mergeStateStatus: "CLEAN",
 		reviewDecision: null,
 		checkState,
-		isInMergeQueue: false,
-		mergeQueuePosition: null,
-		watchedAt: 1000,
+		lastRollupPending: checkState === "pending",
+		inMergeQueue: false,
+		addedAt: 1000,
 		lastPolledAt: 1000,
 		watermark: createInitialWatermark(snap),
 	};
@@ -266,12 +264,11 @@ test("SentinelDaemon wakes when pending CI settles on an active flow PR", async 
 	}
 });
 
-test("SentinelDaemon wakes at scheduled wakeAtMs even with timer_only and serves HTTP /nap + /wake", async () => {
+test("SentinelDaemon serves authenticated HTTP /nap + /wake with explicit stop", async () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sentinel-http-"));
 	const statePath = path.join(dir, "state.json");
 	let now = 1_700_000_000_000;
 	const gcp = new FakeGcpClient();
-	gcp.fallbackToStop = true;
 
 	const daemon = new SentinelDaemon({
 		gcp,
@@ -305,7 +302,7 @@ test("SentinelDaemon wakes at scheduled wakeAtMs even with timer_only and serves
 				watchedPrs: {},
 				wakeAtMs: now + 600_000,
 				wakeOn: "timer_only",
-				sleepMode: "suspend",
+				sleepMode: "stop",
 			}),
 		});
 		assert.equal(napRes.status, 202);
@@ -329,6 +326,167 @@ test("SentinelDaemon wakes at scheduled wakeAtMs even with timer_only and serves
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("auto nap respects daytime defaults and skips near-future wake times", () => {
+	const cfg = { url: "http://localhost", defaultNapDuration: "45m" };
+	const noon = new Date(2026, 0, 1, 12).getTime();
+	assert.equal(computeAutoNapWakeAtMs(cfg, noon)?.wakeAtMs, noon + 45 * 60_000);
+	const eight = new Date(2026, 0, 1, 8).getTime();
+	assert.equal(parseWakeAtMs("08:00", eight - 30_000), eight);
+	assert.equal(computeAutoNapWakeAtMs(cfg, eight - 600_000), null);
+	assert.equal(parseWakeAtMs("08:00", eight + 1), new Date(2026, 0, 2, 8).getTime());
+});
+
+test("failed ps is unknown, gradlew and GradleWrapperMain block sleep", async () => {
+	const failed: ExecFn = async () => ({ code: 1, stdout: "", stderr: "timeout" });
+	await assert.rejects(checkLocalSafetyForNap({ activeFlows: [], exec: failed }));
+	await assert.rejects(getLatestUserPtyInputAtMs(failed));
+	for (const stdout of ["./gradlew check", "java org.gradle.wrapper.GradleWrapperMain test"]) {
+		const exec: ExecFn = async () => ({ code: 0, stdout, stderr: "" });
+		assert.equal((await checkLocalSafetyForNap({ activeFlows: [], exec })).safe, false);
+	}
+});
+
+test("MetadataGcpClient rejects suspend errors without stopping and times out in SUSPENDING", async t => {
+	const urls: string[] = [];
+	t.mock.method(globalThis, "fetch", async (url: string) => {
+		urls.push(url);
+		if (url.endsWith("/token")) return Response.json({ access_token: "test" });
+		if (url.endsWith("/suspend")) return new Response("unsupported", { status: 400 });
+		return Response.json({ status: "RUNNING" });
+	});
+	const client = new MetadataGcpClient({ project: "p", zone: "z", instance: "i" });
+	await assert.rejects(client.sleep("suspend"), /suspend failed/);
+	assert.ok(!urls.some(url => url.endsWith("/stop")));
+	client.getStatus = async () => "SUSPENDING";
+	await assert.rejects(client.wake({ timeoutMs: 0 }), /Timed out/);
+});
+
+function setupNap(t: import("node:test").TestContext) {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sentinel-recovery-"));
+	const statePath = path.join(dir, "state.json");
+	const gcp = new FakeGcpClient();
+	let now = Date.now();
+	const req: NapRequest = { repo: null, viewerLogin: null, watchedPrs: {}, wakeAtMs: now + 600_000, wakeOn: "timer_only" };
+	const options = { gcp, statePath, sleepDelayMs: 1, now: () => now, log: () => {}, exec: makeExecReturning(makeRawGraphqlPr({ number: 1 })) };
+	t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+	const open = () => {
+		const daemon = new SentinelDaemon(options);
+		t.after(() => daemon.dispose());
+		return daemon;
+	};
+	return { open, req, options, gcp, reachDeadline: () => { now = req.wakeAtMs; } };
+}
+
+const waitForSleep = () => new Promise(resolve => setTimeout(resolve, 30));
+
+test("ci_settled tracks green → aggregate pending → green on every poll", async t => {
+	const { open, options, req, gcp } = setupNap(t);
+	const pr = makeRawGraphqlPr({ number: 1 });
+	options.exec = makeExecReturning(pr);
+	const daemon = open();
+	daemon.scheduleNap({ ...req, wakeOn: "ci_settled", watchedPrs: { "camunda/camunda#1": makeWatchedPr(1) } });
+	await waitForSleep();
+	const rollup = pr.commits.nodes[0]!.commit.statusCheckRollup;
+	rollup.state = "PENDING";
+	assert.equal(await daemon.pollOnce(), null);
+	assert.equal(daemon.getState().nap?.watchedPrs["camunda/camunda#1"]?.lastRollupPending, true);
+	assert.equal(gcp.wakeCalls, 0);
+	rollup.state = "SUCCESS";
+	assert.match(await daemon.pollOnce() ?? "", /CI settled/);
+});
+
+test("SentinelDaemon reaches timer_only deadline without a manual wake", async t => {
+	const { open, req, reachDeadline, gcp } = setupNap(t);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const daemon = open();
+	daemon.scheduleNap(req);
+	t.mock.timers.tick(1);
+	await flush();
+	assert.equal(gcp.status, "SUSPENDED");
+	reachDeadline();
+	t.mock.timers.tick(600_000);
+	await flush();
+	assert.match(daemon.getState().lastWakeReason ?? "", /scheduled wakeAt reached/);
+	assert.equal(gcp.status, "RUNNING");
+});
+
+test("SentinelDaemon keeps the nap until GCP confirms RUNNING", async t => {
+	const { open, req, gcp } = setupNap(t);
+	const daemon = open();
+	daemon.scheduleNap(req);
+	await waitForSleep();
+	gcp.wake = async () => ({ action: "resumed", status: "STAGING" });
+	await assert.rejects(daemon.wakeNow("manual"), /STAGING/);
+	assert.equal(daemon.getState().status, "waking");
+	assert.ok(daemon.getState().nap);
+});
+
+test("SentinelDaemon serializes wake behind an in-flight sleep and rejects overlapping naps", async t => {
+	const { open, req, gcp } = setupNap(t);
+	const daemon = open();
+	let release!: () => void;
+	const pending = new Promise<void>(resolve => { release = resolve; });
+	const sleep = gcp.sleep.bind(gcp);
+	gcp.sleep = async mode => { await pending; return sleep(mode); };
+	daemon.scheduleNap(req);
+	await waitForSleep();
+	assert.throws(() => daemon.scheduleNap(req), /already in progress/);
+	const wake = daemon.wakeNow("ssh");
+	assert.equal(daemon.getState().status, "waking");
+	assert.equal(gcp.wakeCalls, 0);
+	release();
+	await wake;
+	assert.equal(gcp.status, "RUNNING");
+	assert.equal(daemon.getState().nap, null);
+});
+
+test("SentinelDaemon recovers suspending against actual GCP status and never sleeps after persistence failure", async t => {
+	const { open, options, req, gcp } = setupNap(t);
+	const daemon = open();
+	daemon.scheduleNap(req);
+	daemon.dispose();
+	gcp.status = "SUSPENDED";
+	const recovered = open();
+	await recovered.start();
+	assert.equal(recovered.getState().status, "sleeping");
+	await recovered.wakeNow("ssh");
+	fs.rmSync(options.statePath);
+	fs.mkdirSync(options.statePath);
+	assert.throws(() => recovered.scheduleNap(req));
+	await waitForSleep();
+	assert.deepEqual(gcp.sleepCalls, []);
+});
+
+for (const restart of [false, true]) test(`first flow-only review survives failed wake (restart=${restart})`, async t => {
+	const { open, options, req, gcp } = setupNap(t);
+	let pr = makeRawGraphqlPr({ number: 1 });
+	let polls = 0;
+	options.exec = (...args) => { polls++; return makeExecReturning(pr)(...args); };
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const daemon = open();
+	daemon.scheduleNap({ ...req, wakeOn: "any", flowPrs: [{ repo: "camunda/camunda", number: 1, pendingCi: false }] });
+	t.mock.timers.tick(1);
+	await flush();
+	assert.equal(gcp.status, "SUSPENDED");
+	assert.equal(polls, 1);
+	pr = makeRawGraphqlPr({ number: 1, reviews: [{ id: "rev", state: "APPROVED", body: "LGTM", login: "reviewer" }] });
+	gcp.failWake = true;
+	await daemon.pollOnce();
+	assert.equal(daemon.getState().status, "waking");
+	assert.match(daemon.getState().pendingWakeReason ?? "", /#1/);
+	gcp.failWake = false;
+	if (restart) {
+		daemon.dispose();
+		await open().start();
+	} else {
+		t.mock.timers.tick(30_000);
+		await flush();
+	}
+	assert.equal(gcp.status, "RUNNING");
+	assert.equal(gcp.wakeCalls, 2);
+	assert.equal(polls, 2);
 });
 
 test("evaluateIdleNap disarms on active work, arms for exact remainder across shepherd & PTY clocks, and naps once both exceed window", () => {
@@ -419,6 +577,8 @@ test("evaluateIdleNap disarms on active work, arms for exact remainder across sh
 test("isActiveFlowWorking and checkLocalSafetyForNap inspect real ActiveFlowView shape cleanly", async () => {
 	const parked = {
 		flowId: "f-parked",
+		repo: "org/repo",
+		pendingCi: false,
 		title: "PR #73658",
 		branch: "b1",
 		baseBranch: "main",

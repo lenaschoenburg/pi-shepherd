@@ -1,4 +1,3 @@
-import type { JsonValue } from "@earendil-works/chord/json";
 import { defineDoc, defineSignal, type ConversationId, type ModelRef, type TaskId } from "@earendil-works/pi-durable";
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { arr, bool, num, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
@@ -184,6 +183,7 @@ export type FlowSummaryRecord = {
 	prUrl?: string;
 	phase: string;
 	statusLine: string;
+	pendingCi?: boolean;
 	reviewRound: number;
 	botFixRound: number;
 	activeConversationId?: number;
@@ -364,6 +364,7 @@ export type PRDeliveryCheckpoint = {
 		conclusion: string;
 		url?: string;
 	}>;
+	botFixHead?: string;
 	waitModel?: string;
 	waitStartedAt?: number;
 	waitConversationId?: ConversationId;
@@ -426,11 +427,6 @@ export function createEmptyWatermark(): BotWatermark {
 
 export function isValidJumpPhase(value: string): value is JumpablePhase {
 	return (JUMPABLE_PHASES as readonly string[]).includes(value);
-}
-
-/** Narrow helper for JSON-safe copies when storing values into durable docs/checkpoints. */
-export function asJson<T extends JsonValue>(value: T): T {
-	return JSON.parse(JSON.stringify(value)) as T;
 }
 
 export type FlowTaskId = TaskId<PRDeliveryResult>;

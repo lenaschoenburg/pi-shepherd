@@ -428,7 +428,7 @@ export function detectNoIssueOptOutLine(worktree?: string): string | undefined {
 			const raw = fs.readFileSync(full, "utf8");
 			for (const line of raw.split(/\r?\n/)) {
 				const trimmed = line.trim();
-				if (/^-\s*\[\s*\]\s+.*(?:not need|no)\s+(?:a\s+)?(?:linked\s+)?issue/i.test(trimmed)) {
+				if (/^-\s*\[\s*\]\s+(?:this (?:pr|pull request) does not (?:need|require) (?:a |an )?(?:linked )?issue|no (?:linked )?issue(?: (?:is )?(?:needed|required))?)(?:[.!:]|\s*\(|$)/i.test(trimmed)) {
 					return trimmed.replace(/^-\s*\[\s*\]/, "- [x]");
 				}
 			}
@@ -944,13 +944,13 @@ export function createGitHubGateway(
 			let url: string;
 			let nodeId: string;
 			let reused = false;
+			const noIssueLine = params.issueNumber ? undefined : detectNoIssueOptOutLine(params.worktree);
 
 			if (existing.length > 0) {
 				number = existing[0]!.number;
 				url = existing[0]!.url;
 				nodeId = existing[0]!.id;
 				reused = true;
-				const noIssueLine = params.issueNumber ? undefined : detectNoIssueOptOutLine(params.worktree);
 				if (params.summary.trim()) {
 					await this.updatePrBody(
 						params.repo,
@@ -962,7 +962,6 @@ export function createGitHubGateway(
 					notes.push(`Reused existing open PR #${number}`);
 				}
 			} else {
-				const noIssueLine = params.issueNumber ? undefined : detectNoIssueOptOutLine(params.worktree);
 				const body = composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue, noIssueLine);
 				const createArgs = [
 					"pr",

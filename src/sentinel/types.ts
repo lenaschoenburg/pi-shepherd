@@ -38,7 +38,7 @@ export interface NapRequest {
 	wakeOn?: WakeOnMode;
 	/** Human-readable reason for the nap (shown in status / logs). */
 	reason?: string;
-	/** Preferred GCP sleep mode ("suspend" tries ACPI S3 hibernate and falls back to "stop"). */
+	/** GCP sleep mode. Only explicit "stop" may discard running processes. */
 	sleepMode?: SleepMode;
 }
 
@@ -47,9 +47,9 @@ export interface SentinelHostConfig {
 	url: string;
 	/** Optional bearer token matching SENTINEL_TOKEN on the sentinel host. */
 	token?: string;
-	/** Preferred sleep mode (default: "suspend", with automatic fallback to "stop"). */
+	/** Sleep mode (default: "suspend"). */
 	sleepMode?: SleepMode;
-	/** Auto-nap after this many consecutive idle minutes with 0 builds, 0 working flows, 0 attached clients (0 = disabled). */
+	/** Auto-nap after this many consecutive idle minutes with 0 builds, 0 working flows and no recent PTY input (0 = disabled). */
 	autoNapIdleMin?: number;
 	/** Default duration for explicit `nap` calls and daytime auto-naps (default: "3h"). */
 	defaultNapDuration?: string;
@@ -68,6 +68,7 @@ export interface SentinelState {
 	lastPollError: string | null;
 	lastWakeAtMs: number | null;
 	lastWakeReason: string | null;
+	pendingWakeReason: string | null;
 }
 
 /**
@@ -100,7 +101,7 @@ export function parseWakeAtMs(spec: string | undefined, nowMs = Date.now(), fall
 		if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
 			const target = new Date(nowMs);
 			target.setHours(hour, minute, 0, 0);
-			if (target.getTime() <= nowMs + 60_000) {
+			if (target.getTime() <= nowMs) {
 				target.setDate(target.getDate() + 1);
 			}
 			return target.getTime();

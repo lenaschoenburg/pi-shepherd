@@ -16,7 +16,6 @@
  *   Shortcut:  Alt+W (toggle sidebar)
  */
 
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -165,6 +164,10 @@ function truncateToolText(text: string): string {
 	return `${t.content}\n\n[Output truncated: showing ${t.outputLines} of ${t.totalLines} lines]`;
 }
 
+function StringEnum<const T extends string[]>(values: readonly [...T], options: { description: string }) {
+	return Type.Enum(values, { type: "string", ...options });
+}
+
 const shepherdToolSchema = Type.Object({
 	action: StringEnum(["status", "watch", "done", "park", "start", "inspect", "reply", "control", "nap"] as const, {
 		description:
@@ -290,6 +293,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let idleNapTargetAtMs: number | null = null;
 	let lastShepherdActivityMs = Date.now();
 	let napCooldownUntilMs = 0;
+	let idleSequence = 0;
+	let napInFlight = false;
+	let resumeTimer: ReturnType<typeof setInterval> | undefined;
+	let lastWall = Date.now();
+	let lastMono = performance.now();
+	let catchingUp = false;
 	let hadWorkingFlows = false;
 	let activePollAbort: AbortController | null = null;
 	let activeEpicAbort: AbortController | null = null;
@@ -301,6 +310,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	const flowController = new FlowController(pi, {
 		isWakeReserved: (ctx) => isReservedByAnotherWake(ctx),
 		reserveWake: (ctx) => {
+			disarmIdleNapTimer();
 			getReservation(ctx).sentAt = Date.now();
 		},
 		onStateChanged: () => {
@@ -388,6 +398,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	}
 
 	function disarmIdleNapTimer() {
+		idleSequence++;
 		if (idleNapTimer !== undefined) {
 			clearTimeout(idleNapTimer);
 			idleNapTimer = undefined;
@@ -396,19 +407,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	}
 
 	function buildFlowPrRefs(): FlowPrRef[] {
-		const repo = epicConfig?.repo ?? store.defaultRepo ?? "";
 		const refs: FlowPrRef[] = [];
 		for (const f of flowController.getActiveFlowViews()) {
 			if (!f.prNumber) continue;
-			const statusText = `${f.badgeText} ${f.detail ?? ""}`;
-			const pendingCi =
-				(f.phase === "bot_review_loop" || f.phase === "human_review_loop") &&
-				/pending|waiting|ci|in progress/i.test(statusText);
-			refs.push({
-				repo,
-				number: f.prNumber,
-				pendingCi,
-			});
+			refs.push({ repo: f.repo, number: f.prNumber, pendingCi: f.pendingCi });
 		}
 		return refs;
 	}
@@ -418,7 +420,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		wakeOn?: WakeOnMode;
 		reason?: string;
 		force?: boolean;
-		overrideWakeAtMs?: number;
+		auto?: { wakeAtMs: number; sequence: number };
 	}): Promise<{ text: string; wakeAtMs: number }> {
 		const sentinelCfg = loadSentinelHostConfig();
 		if (!sentinelCfg) {
@@ -426,9 +428,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				"No `sentinel` configured in ~/.pi/agent/shepherd/host.json. Add `{ \"sentinel\": { \"url\": \"http://pi-sentinel:8090\" } }` to enable VM naps."
 			);
 		}
-		const activeFlows = flowController.getActiveFlowViews();
-		if (!options.force) {
-			const safety = await checkLocalSafetyForNap({ activeFlows });
+		if (!options.auto && !options.force) {
+			const safety = await checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec });
 			if (!safety.safe) {
 				throw new Error(`Refusing to nap — active work detected: ${safety.blockers.join("; ")}`);
 			}
@@ -436,7 +437,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		store = reloadStoreFromDisk(store);
 		const wakeAtMs =
-			options.overrideWakeAtMs ??
+			options.auto?.wakeAtMs ??
 			parseWakeAtMs(options.duration, Date.now(), sentinelCfg.defaultNapDuration ?? "3h");
 		const wakeOn: WakeOnMode = options.wakeOn ?? "any";
 		const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
@@ -452,9 +453,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			sleepMode: sentinelCfg.sleepMode ?? "suspend",
 		};
 
-		const res = await requestSentinelNap(sentinelCfg, req);
-		napCooldownUntilMs = Date.now() + 10 * 60_000;
-		disarmIdleNapTimer();
+		if (napInFlight) throw new Error("Nap request already in progress");
+		if (options.auto && (!canAutoNap(options.auto.sequence) || !flowController.ownsAutoNap)) {
+			throw new Error("Idle check superseded or another flow runner is active");
+		}
+		napInFlight = true;
+		const res = await requestSentinelNap(sentinelCfg, req).finally(() => { napInFlight = false; });
+		if (!options.auto || options.auto.sequence === idleSequence) disarmIdleNapTimer();
 
 		const wakeIn = formatRelativeDuration(wakeAtMs - Date.now());
 		const wakeClock = new Date(wakeAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -502,72 +507,76 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	 * Arms a single exact `setTimeout` for the remaining time on whichever clock is newer, and is
 	 * disarmed immediately whenever new Pi/flow activity occurs.
 	 */
+	function canAutoNap(sequence: number): boolean {
+		checkResume();
+		return sequence === idleSequence && armed && flowController.ownsRunner && !catchingUp && !napInFlight &&
+			!!activeCtx?.isIdle() && !compacting && !isReservedByAnotherWake(activeCtx) &&
+			!store.items.some(i => i.status === "open") && !flowController.getActiveFlowViews().some(isActiveFlowWorking);
+	}
+
 	async function scheduleIdleNapCheck(myGen: number): Promise<void> {
+		if (myGen !== generation) return;
 		disarmIdleNapTimer();
-		if (myGen !== generation) return;
-		const cfg = loadSentinelHostConfig();
-		if (!cfg || !cfg.autoNapIdleMin || cfg.autoNapIdleMin <= 0) return;
-
-		const ctx = activeCtx;
-		if (!ctx || !ctx.isIdle() || compacting) return;
-
-		const hasOpenBacklog = armed && store.items.some((i) => i.status === "open");
-		if (hasOpenBacklog) return;
-
-		const [safety, lastPtyInputMs] = await Promise.all([
-			checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews() }),
-			getLatestUserPtyInputAtMs(),
-		]);
-		if (myGen !== generation) return;
-
-		const now = Date.now();
-		const decision = evaluateIdleNap({
-			nowMs: now,
-			idleWindowMs: cfg.autoNapIdleMin * 60_000,
-			lastShepherdActivityMs,
-			lastPtyInputMs,
-			cooldownUntilMs: napCooldownUntilMs,
-			hasActiveWork: !ctx.isIdle() || compacting || safety.hasActiveFlowWork || hasOpenBacklog,
-			hasExternalBuild: safety.hasExternalBuild,
-		});
-
-		if (decision.action === "disarm") {
-			disarmIdleNapTimer();
-			return;
-		}
-
-		if (decision.action === "arm") {
-			const delayMs = Math.max(5_000, (decision.delayMs ?? 60_000) + 1_000);
-			idleNapTargetAtMs = now + delayMs;
+		const sequence = idleSequence;
+		function retry(delayMs = 60_000) {
+			if (sequence !== idleSequence || myGen !== generation) return;
+			idleNapTargetAtMs = Date.now() + delayMs;
 			idleNapTimer = setTimeout(() => {
-				idleNapTimer = undefined;
-				idleNapTargetAtMs = null;
-				if (myGen === generation) {
-					void scheduleIdleNapCheck(myGen);
-				}
+				if (sequence === idleSequence) void scheduleIdleNapCheck(myGen);
 			}, delayMs);
-			return;
 		}
-
-		// Both clocks exceeded idleWindowMs and no builds are active -> request nap!
 		try {
-			const { wakeAtMs, label } = computeAutoNapWakeAtMs(cfg, now);
+			const cfg = loadSentinelHostConfig();
+			if (!cfg?.autoNapIdleMin || !canAutoNap(sequence)) return;
+			if (!flowController.ownsAutoNap) return retry();
+			const [safety, lastPtyInputMs] = await Promise.all([
+				checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec }),
+				getLatestUserPtyInputAtMs(exec),
+			]);
+			if (!canAutoNap(sequence)) return;
+			const now = Date.now();
+			const decision = evaluateIdleNap({
+				nowMs: now, idleWindowMs: cfg.autoNapIdleMin * 60_000,
+				lastShepherdActivityMs, lastPtyInputMs, cooldownUntilMs: napCooldownUntilMs,
+				hasActiveWork: safety.hasActiveFlowWork, hasExternalBuild: safety.hasExternalBuild,
+			});
+			if (decision.action === "disarm") return;
+			if (decision.action === "arm") return retry(decision.delayMs);
+			const target = computeAutoNapWakeAtMs(cfg, now);
+			if (!target || polling) return retry();
 			await executeNap({
-				overrideWakeAtMs: wakeAtMs,
-				wakeOn: "any",
-				reason: `auto-nap after ${cfg.autoNapIdleMin}m idle (wake by ${label})`,
+				auto: { sequence, wakeAtMs: target.wakeAtMs },
+				reason: `auto-nap after ${cfg.autoNapIdleMin}m idle (wake by ${target.label})`,
 			});
 		} catch {
-			// Sentinel unreachable or last-second safety blocker -> re-arm for 5m
-			if (myGen === generation) {
-				idleNapTargetAtMs = Date.now() + 5 * 60_000;
-				idleNapTimer = setTimeout(() => {
-					idleNapTimer = undefined;
-					idleNapTargetAtMs = null;
-					if (myGen === generation) void scheduleIdleNapCheck(myGen);
-				}, 5 * 60_000);
-			}
+			retry();
 		}
+	}
+
+	// Native timers may still have their pre-suspend delay when the VM resumes.
+	function checkResume() {
+		const now = Date.now(), mono = performance.now();
+		const gap = now - lastWall - (mono - lastMono);
+		lastWall = now;
+		lastMono = mono;
+		if (gap <= 30_000 || !activeCtx) return;
+		lastShepherdActivityMs = now;
+		napCooldownUntilMs = now + 10 * 60_000;
+		catchingUp = true;
+		disarmIdleNapTimer();
+		clearPollTimer();
+		activePollAbort?.abort();
+		activePollAbort = null;
+		inFlightPoll = null;
+		polling = false;
+		flowController.resumeScheduling();
+		void pollNow(activeCtx, { silent: true }).catch(err => console.warn("Shepherd resume poll failed", err));
+	}
+
+	function finishCatchUp(myGen: number) {
+		if (!catchingUp || myGen !== generation) return;
+		catchingUp = false;
+		void scheduleIdleNapCheck(myGen);
 	}
 
 	function abortInFlightRequests() {
@@ -582,6 +591,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	}
 
 	function persistArmedMode() {
+		disarmIdleNapTimer();
+		if (armed) void scheduleIdleNapCheck(generation);
 		try {
 			pi.appendEntry(MODE_ENTRY_TYPE, { armed });
 		} catch {
@@ -783,6 +794,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		dispatchedIds.add(next.id);
 		const reservation = getReservation(ctx);
+		disarmIdleNapTimer();
 		reservation.sentAt = Date.now();
 
 		const wtRes = resolveWorktreeForBranch(next.headRefName, cachedWorktrees, store.watchedPrs, store.projectRoot);
@@ -824,13 +836,14 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (watchedList.length === 0) {
 			cachedWorktrees = await discoverWorktrees(exec, projectRoot);
 			renderUI(ctx);
+			finishCatchUp(myGen);
 			return { newCount: 0, autoClosedCount: 0 };
 		}
 
 		// Cross-session poll deduplication: when multiple Pi sessions are open in the same project
 		// (e.g. armed Coordinator + unarmed sibling sessions), reuse a fresh poll written by a sibling
 		// instead of hitting GitHub N× per interval! Explicit `/shepherd refresh` (silent=false) always polls.
-		if (options.silent && store.lastSharedPollAt) {
+		if (!catchingUp && options.silent && store.lastSharedPollAt) {
 			const intervalMs = nextPollIntervalMs() ?? POLL_PENDING_MS;
 			const freshWindowMs = Math.round(intervalMs * (armed ? 0.5 : 0.85));
 			if (Date.now() - store.lastSharedPollAt < freshWindowMs) {
@@ -866,7 +879,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					const list = byRepo.get(pr.repo) ?? [];
 					list.push(pr.number);
 					byRepo.set(pr.repo, list);
-					if (pr.checkState === "green" && !pr.lastRollupPending && pr.watermark?.headRefOid) {
+					if (!catchingUp && pr.checkState === "green" && !pr.lastRollupPending && pr.watermark?.headRefOid) {
 						let gm = knownGreenByRepo.get(pr.repo);
 						if (!gm) {
 							gm = new Map();
@@ -885,7 +898,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					),
 				]);
 
-				if (myGen !== generation) return;
+				checkResume();
+				if (myGen !== generation || controller.signal.aborted) return;
 				cachedWorktrees = worktrees;
 
 				// Reload right before mutating+saving so sibling sessions' done/park/watch
@@ -947,9 +961,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				}
 			} finally {
 				options.signal?.removeEventListener("abort", onExternalAbort);
-				if (activePollAbort === controller) activePollAbort = null;
-				if (myGen === generation) {
+				if (activePollAbort === controller && myGen === generation) {
+					activePollAbort = null;
 					polling = false;
+					if (!controller.signal.aborted && !outcome.error) finishCatchUp(myGen);
 					renderUI(ctx);
 					scheduleNextPoll(myGen);
 					if (armed && ctx.isIdle()) {
@@ -961,10 +976,11 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			}
 		};
 
-		inFlightPoll = run().finally(() => {
-			inFlightPoll = null;
+		const current = run().finally(() => {
+			if (inFlightPoll === current) inFlightPoll = null;
 		});
-		await inFlightPoll;
+		inFlightPoll = current;
+		await current;
 		return outcome;
 	}
 
@@ -1159,6 +1175,14 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		sidebar.unmount();
 
 		activeCtx = ctx;
+		disarmIdleNapTimer();
+		clearInterval(resumeTimer);
+		lastWall = Date.now();
+		lastMono = performance.now();
+		resumeTimer = setInterval(checkResume, 10_000);
+		resumeTimer.unref();
+		catchingUp = false;
+		inFlightPoll = null;
 		compacting = false;
 		polling = false;
 		epicLoading = false;
@@ -1178,7 +1202,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (ctx.mode === "tui") {
 			sidebar.mount(ctx);
 		}
-		void flowController.onSessionStart(ctx);
+		void flowController.onSessionStart(ctx).then(() => scheduleIdleNapCheck(myGen));
 		renderUI(ctx);
 
 		if (epicConfig && ctx.hasUI) {
@@ -1200,7 +1224,6 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			});
 		}
 		lastShepherdActivityMs = Date.now();
-		void scheduleIdleNapCheck(myGen);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
@@ -1269,6 +1292,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (event) => {
 		generation++;
+		clearInterval(resumeTimer);
 		clearPollTimer();
 		clearEpicRefreshTimer();
 		disarmIdleNapTimer();
@@ -1352,15 +1376,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				params.action === "reply" ||
 				params.action === "control"
 			) {
+				const res = await flowController.executeFlowAction({ ...params, action: params.action }, ctx);
 				if (params.action === "start") {
 					armed = true;
 					persistArmedMode();
-				}
-				const res = await flowController.executeFlowAction(params, ctx);
-				renderUI(ctx);
-				if (params.action === "start") {
 					scheduleNextPoll(generation);
 				}
+				renderUI(ctx);
 				return res;
 			}
 
@@ -1497,6 +1519,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					persistArmedMode();
 					try {
 						await flowController.setRunnerArmed(ctx, armed);
+						void scheduleIdleNapCheck(generation);
 					} catch (err) {
 						messages.push(
 							`Flow runner warning: ${err instanceof Error ? err.message : String(err)}`
@@ -1757,7 +1780,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	// --- Command: `/shepherd` ---
 
 	pi.registerCommand("shepherd", {
-		description: "Shepherd GitHub epics, PRs & active agent flows (/shepherd [on|off|status|watch|epic|refresh|show|hide|#pr])",
+		description: "Shepherd GitHub epics, PRs & active agent flows (/shepherd [on|off|status|watch|nap|epic|refresh|show|hide|#pr])",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
 			const parts = trimmed.split(/\s+/);
@@ -1782,6 +1805,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				persistArmedMode();
 				try {
 					await flowController.setRunnerArmed(ctx, true);
+					void scheduleIdleNapCheck(generation);
 				} catch (err) {
 					if (ctx.hasUI) {
 						ctx.ui.notify(

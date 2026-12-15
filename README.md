@@ -95,10 +95,16 @@ Keep machine-specific knobs out of `.shepherd.json` by placing them once in **`~
 | --- | --- |
 | `Alt+W` | Toggle the right-hand sidebar |
 | `/sidebar [stacks\|epic\|show\|hide\|toggle\|refresh]` | Switch view, control, or refresh the sidebar |
-| `/shepherd [on\|off\|status\|watch\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, live agent watch overlay, ETA calibration, and auto-wake |
-| `shepherd` LLM tool | `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control` |
+| `/shepherd [on\|off\|status\|watch\|nap\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, live agent watch overlay, ETA calibration, and auto-wake |
+| `shepherd` LLM tool | `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control`, `nap` |
 | Header buttons `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
+
+## Optional build VM naps
+
+Run `src/sentinel/cli.ts` on a separate always-on host with GitHub and Compute Engine access. Add a `sentinel` entry to the build VM's `~/.pi/agent/shepherd/host.json`, e.g. `{"sentinel":{"url":"http://pi-sentinel:8090","sleepMode":"suspend","autoNapIdleMin":0,"defaultNapDuration":"3h","overnightWakeHour":8}}`. Use a private network and set `token` to match `SENTINEL_TOKEN`.
+
+`/shepherd nap 45m` or `shepherd({action:"nap", duration:"08:30"})` requests a nap until a watched event or the deadline. `wakeOn` can be `any` (default), `ci_settled`, or `timer_only`. **Suspend** preserves live sessions; explicit **stop** terminates them and is never a fallback. Auto-nap is disabled by default. A positive `autoNapIdleMin` enables it for the armed runner owner after both Shepherd and terminal input are idle, subject to build checks. An attached but idle terminal does not block sleep.
 
 ## Sidebar cues (GitHub color coding)
 

@@ -8,6 +8,7 @@
 import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	backgroundAnsi,
+	getTerminalColorMode,
 	type Component,
 	hyperlink,
 	type OverlayHandle,
@@ -425,7 +426,7 @@ export class WorkSidebarPanel implements Component {
 
 		const panelWidth = Math.max(26, width);
 		const innerW = panelWidth - 2;
-		const bgAnsi = th.colors?.toolPendingBg ? backgroundAnsi(th.colors.toolPendingBg) : "";
+		const bgAnsi = th.colors?.toolPendingBg ? backgroundAnsi(th.colors.toolPendingBg, getTerminalColorMode()) : "";
 		const border = (s: string) => th.fg("borderMuted", s);
 
 		const termRows = Math.max(16, this.tui.terminal?.rows ?? 40);

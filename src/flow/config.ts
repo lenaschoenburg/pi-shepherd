@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { getStoreDir } from "../store.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -120,12 +121,8 @@ interface RawHostConfigFile {
 	env?: Record<string, unknown>;
 }
 
-export function getShepherdStateDir(): string {
-	return path.join(os.homedir(), ".pi", "agent", "shepherd");
-}
-
 export function getHostFlowConfigPath(): string {
-	return path.join(getShepherdStateDir(), "host.json");
+	return path.join(getStoreDir(), "host.json");
 }
 
 function getLegacyPrFlowStateDir(): string {
@@ -275,7 +272,7 @@ export function resolveStoragePaths(
 	const baseName = path.basename(canonical).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
 	const hash = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 12);
 	const slug = `${baseName}-${hash}`;
-	const dir = options?.stateDir ?? getShepherdStateDir();
+	const dir = options?.stateDir ?? getStoreDir();
 	const legacyDir = options?.legacyDir ?? getLegacyPrFlowStateDir();
 	return {
 		dir,
@@ -299,26 +296,71 @@ export function migrateLegacyFlowStoreIfNeeded(
 	if (fs.existsSync(paths.dbPath) || !fs.existsSync(paths.legacyDbPath)) {
 		return false;
 	}
-	if (fs.existsSync(paths.legacyLockPath)) {
-		return false;
-	}
+	acquirePidLock(paths.lockPath);
 	try {
-		fs.mkdirSync(paths.dir, { recursive: true });
-		fs.renameSync(paths.legacyDbPath, paths.dbPath);
-		for (const suffix of ["-wal", "-shm"]) {
-			const src = `${paths.legacyDbPath}${suffix}`;
-			if (fs.existsSync(src)) {
-				fs.renameSync(src, `${paths.dbPath}${suffix}`);
-			}
-		}
-		const legacyDir = path.dirname(paths.legacyDbPath);
+		if (fs.existsSync(paths.dbPath)) return false;
+		acquirePidLock(paths.legacyLockPath);
 		try {
-			if (fs.readdirSync(legacyDir).length === 0) fs.rmdirSync(legacyDir);
-		} catch {
-			// Ignore if legacy dir still holds other project archives
+			// Publish the DB last. Until then the legacy DB and WAL remain intact for retry.
+			// SQLite regenerates the shared-memory index from the WAL.
+			const wal = `${paths.legacyDbPath}-wal`;
+			fs.rmSync(`${paths.dbPath}-shm`, { force: true });
+			if (fs.existsSync(wal)) fs.copyFileSync(wal, `${paths.dbPath}-wal`);
+			else fs.rmSync(`${paths.dbPath}-wal`, { force: true });
+			fs.renameSync(paths.legacyDbPath, paths.dbPath);
+			fs.rmSync(wal, { force: true });
+			fs.rmSync(`${paths.legacyDbPath}-shm`, { force: true });
+		} finally {
+			releasePidLock(paths.legacyLockPath);
 		}
-		return true;
-	} catch {
-		return false;
+	} catch (err) {
+		throw new Error(`Cannot migrate legacy flow store ${paths.legacyDbPath}: ${err}`, { cause: err });
+	} finally {
+		releasePidLock(paths.lockPath);
 	}
+	try { fs.rmdirSync(path.dirname(paths.legacyDbPath)); } catch { /* other projects remain */ }
+	return true;
+}
+
+function liveLockPid(lockPath: string): number | null {
+	const { pid } = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+	if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid flow lock ${lockPath}`);
+	try {
+		process.kill(pid, 0);
+		return pid;
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+		return null;
+	}
+}
+
+/** Power is host-wide even though the runner locks are per project. */
+export function isSoleFlowRunner(projectRoot: string): boolean {
+	const { dir, lockPath } = resolveStoragePaths(projectRoot);
+	return liveLockPid(lockPath) === process.pid && !fs.readdirSync(dir).some(name =>
+		name.endsWith(".flows.lock") && name !== path.basename(lockPath) && liveLockPid(path.join(dir, name)) !== null
+	);
+}
+
+export function acquirePidLock(lockPath: string): void {
+	fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+	for (let attempt = 0; attempt < 2; attempt++) {
+		try {
+			fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: "wx" });
+			return;
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+		}
+		const pid = liveLockPid(lockPath);
+		if (pid !== null) {
+			throw new Error(`shepherd flow runner is already active in another Pi session (PID ${pid}). Run /shepherd off there first.`);
+		}
+		fs.unlinkSync(lockPath);
+	}
+	throw new Error(`Could not acquire shepherd flow lock at ${lockPath}`);
+}
+
+export function releasePidLock(lockPath: string): void {
+	const { pid } = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+	if (pid === process.pid) fs.unlinkSync(lockPath);
 }

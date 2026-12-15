@@ -533,13 +533,13 @@ describe("ci-eta — empirical CI & merge queue ETA estimator", () => {
 			checks: [],
 		};
 
-		applyPollSnapshots(store, [baseSnap], { now: T0 + 60_000 });
+		applyPollSnapshots(store, [baseSnap], { now: T0 + 60_000, viewerLogin: null });
 		assert.equal(store.watchedPrs[key]?.mergeQueuePosition, 2);
 		assert.ok(store.watchedPrs[key]?.mergeQueueEta);
 		assert.equal(formatEtaCountdown(store.watchedPrs[key]!.mergeQueueEta!.etaAt, T0 + 60_000), "~12m");
 
 		// Merge completes 10m after enqueue -> recorded into store.ciStats.mergeQueues!
-		applyPollSnapshots(store, [{ ...baseSnap, state: "MERGED" }], { now: T0 + 600_000 });
+		applyPollSnapshots(store, [{ ...baseSnap, state: "MERGED" }], { now: T0 + 600_000, viewerLogin: null });
 		assert.equal(store.watchedPrs[key], undefined);
 		assert.equal(store.ciStats?.mergeQueues["org/repo::main"]?.emaMs, 600_000);
 		assert.equal(store.ciStats?.mergeQueuePerPosition["org/repo::main"]?.emaMs, 300_000);

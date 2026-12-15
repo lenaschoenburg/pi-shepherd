@@ -40,7 +40,7 @@ import {
 } from "../ci-eta.ts";
 import { scalePollDelayForRateLimit } from "../github.ts";
 import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
-import { loadProjectFlowConfig } from "./config.ts";
+import { acquirePidLock, loadProjectFlowConfig, releasePidLock } from "./config.ts";
 import {
 	classifyPrChecks,
 	composePrBody,
@@ -76,7 +76,6 @@ import {
 	FlowLedgerDoc,
 	GateDecisionSignal,
 	HelpAnswerSignal,
-	asJson,
 	createEmptyWatermark,
 	isValidJumpPhase,
 	parseModelSpec,
@@ -296,7 +295,7 @@ function createAskCoordinatorExtension(
 	const pollMs = Math.max(20, localSlotPollMs);
 
 	const askCoordinator = defineTool<
-		{ question: string; context?: string | undefined },
+		typeof AskParams,
 		Record<string, never>,
 		AskCoordinatorCheckpoint
 	>({
@@ -940,6 +939,9 @@ export function createPRDeliveryTask(params: {
 			throw new Error(`Owned conversation ${convId} vanished for flow ${input.flowId}`);
 		}
 
+		const botFixHead = opts.step === "bot_fix"
+			? await gateway.getHeadSha(input.worktree).catch(() => undefined)
+			: undefined;
 		await conv.submit(
 			{
 				type: "input",
@@ -956,6 +958,7 @@ export function createPRDeliveryTask(params: {
 			phase: "wait_agent",
 			seq,
 			waitStep: opts.step,
+			botFixHead,
 			waitModel: opts.modelSpec,
 			waitStartedAt: startedAt,
 			waitConversationId: convId as ConversationId,
@@ -1899,8 +1902,8 @@ export function createPRDeliveryTask(params: {
 					// If bot_fix returned FIXED without changing HEAD SHA (e.g. `gh pr edit` fixed PR body/metadata
 					// or triggered a workflow rerun), give GitHub Actions a short grace window (~20s in prod)
 					// to spawn the `edited`/rerun CheckRun before polling and concluding "still red".
-					const headAfter = await gateway.getHeadSha(task.input.worktree).catch(() => sha);
-					if (headAfter && sha && headAfter === sha) {
+					const headAfter = await gateway.getHeadSha(task.input.worktree).catch(() => undefined);
+					if (headAfter && headAfter === cp.botFixHead) {
 						const graceMs = Math.min(20_000, task.input.pollActiveMs);
 						const nextSeq = cp.seq + 1;
 						const nextCtl = `ctl-${nextSeq}`;
@@ -2392,10 +2395,8 @@ export function createPRDeliveryTask(params: {
 				// 4. Otherwise sleep durably and poll again
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
-				const baseDelayMs =
-					checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0
-						? task.input.pollActiveMs
-						: task.input.pollQuietMs;
+				const pendingCi = checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0;
+				const baseDelayMs = pendingCi ? task.input.pollActiveMs : task.input.pollQuietMs;
 				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
 				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, liveIgnoreChecks, runtime.now());
 				const statusMsg =
@@ -2417,6 +2418,7 @@ export function createPRDeliveryTask(params: {
 					const ledger = await tx.doc(FlowLedgerDoc);
 					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
 						phase: "bot_review_loop",
+						pendingCi,
 						prNumber: snapshot.number,
 						prUrl: snapshot.url,
 						statusLine: statusMsg,
@@ -2764,6 +2766,7 @@ export function createPRDeliveryTask(params: {
 					const ledger = await tx.doc(FlowLedgerDoc);
 					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
 						phase: "human_review_loop",
+						pendingCi: checks.state === "pending" || checks.pendingCount > 0,
 						prNumber: snapshot.number,
 						prUrl: snapshot.url,
 						statusLine: statusMsg,
@@ -2825,6 +2828,7 @@ export function createPRDeliveryTask(params: {
 							pendingAttention: undefined,
 							gateKey: undefined,
 						});
+						return undefined;
 					}, context);
 				};
 
@@ -3652,8 +3656,8 @@ export class PrFlowEngine {
 						baseDelayMs: 2_000,
 					},
 				},
-				onReport: (err, info) => {
-					const errMsg = formatErrorMessage(err);
+				onReport: (info) => {
+					const errMsg = formatErrorMessage(info.error);
 					callbacks.onReportError?.(`${info.kind}: ${errMsg}`);
 					if (info.kind === "task_faulted" && engineRef && !engineRef.#closed) {
 						void engineRef.reconcileFaultedFlows(errMsg);
@@ -3832,7 +3836,7 @@ export class PrFlowEngine {
 			}
 		}
 
-		const safeInput = asJson(input);
+		const safeInput = stripUndefined(input);
 		const record = await root.commit(async (tx) => {
 			const taskId = await tx.createTask(this.#deliveryTask, safeInput, {
 				ownership: { kind: "conversation" },
@@ -4077,53 +4081,4 @@ export class PrFlowEngine {
 	}
 }
 
-function isPidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-export function acquirePidLock(lockPath: string): void {
-	fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-	for (let attempt = 0; attempt < 2; attempt++) {
-		try {
-			fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: "wx" });
-			return;
-		} catch (err) {
-			const code = (err as { code?: string }).code;
-			if (code !== "EEXIST") throw err;
-			try {
-				const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
-				if (typeof raw.pid === "number" && raw.pid !== process.pid && isPidAlive(raw.pid)) {
-					throw new Error(
-						`shepherd flow runner is already active in another Pi session (PID ${raw.pid}). Run /shepherd off there first.`,
-					);
-				}
-				if (raw.pid === process.pid) return;
-			} catch (parseErr) {
-				if (parseErr instanceof Error && parseErr.message.includes("already active")) throw parseErr;
-			}
-			// Stale lockfile from a dead process — remove and retry once
-			try {
-				fs.unlinkSync(lockPath);
-			} catch {
-				// ignore race
-			}
-		}
-	}
-	throw new Error(`Could not acquire shepherd flow lock at ${lockPath}`);
-}
-
-export function releasePidLock(lockPath: string): void {
-	try {
-		const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
-		if (raw.pid === process.pid) {
-			fs.unlinkSync(lockPath);
-		}
-	} catch {
-		// ignore
-	}
-}
+export { acquirePidLock, releasePidLock };
