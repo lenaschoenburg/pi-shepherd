@@ -1181,10 +1181,19 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				if (typeof params.armed === "boolean") {
 					armed = params.armed;
 					persistArmedMode();
+					try {
+						await flowController.setRunnerArmed(ctx, armed);
+					} catch (err) {
+						messages.push(
+							`Flow runner warning: ${err instanceof Error ? err.message : String(err)}`
+						);
+					}
+					const flowCount = flowController.getActiveFlowViews().length;
+					const flowNote = flowCount > 0 ? ` (${flowCount} active agent flow(s))` : "";
 					messages.push(
 						armed
-							? "Auto-wake is now ON (will process open backlog items one by one and sleep until new events arrive)."
-							: "Auto-wake is now OFF (events will collect quietly in the backlog)."
+							? `Auto-wake is now ON${flowNote} (will process open backlog items and active PR flows in-process).`
+							: "Auto-wake is now OFF (events will collect quietly in the backlog; agent flows checkpointed in SQLite)."
 					);
 				}
 
