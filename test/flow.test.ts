@@ -2819,4 +2819,95 @@ describe("prompt & config papercut guards", () => {
 		assert.equal(allQuiet.visible.length, 0);
 		assert.equal(allQuiet.overflowCount, 0);
 	});
+
+	it("waits for all non-ignored pending checks to finish before running ci_triage on external StatusContext failures", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-snyk-wait-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		let pollCount = 0;
+		let triagePoll = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-snyk-1";
+			},
+			async getDiffStat() {
+				return "1 file changed";
+			},
+			async getCommitLog() {
+				return "- sha-snyk-1 feat: test";
+			},
+			async openDraftPr() {
+				return { number: 73659, url: "https://github.com/org/repo/pull/73659", nodeId: "PR_73659", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollCount++;
+				if (pollCount <= 2) {
+					// External StatusContext ERROR while real GHA checks are still IN_PROGRESS -> MUST NOT triage yet!
+					return baseSnapshot({
+						number: 73659,
+						headRefOid: "sha-snyk-1",
+						rollupState: "FAILURE",
+						checks: [
+							{ name: "license/snyk (team-operate)", status: "COMPLETED", conclusion: "ERROR" },
+							{ name: "Java Checks", workflow: "CI", status: "IN_PROGRESS", conclusion: "" },
+						],
+					});
+				}
+				// Now all pending checks settled -> safe to triage!
+				return baseSnapshot({
+					number: 73659,
+					headRefOid: "sha-snyk-1",
+					rollupState: "FAILURE",
+					checks: [
+						{ name: "license/snyk (team-operate)", status: "COMPLETED", conclusion: "ERROR" },
+						{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+					],
+				});
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		faux.setResponses([
+			async () => {
+				triagePoll = pollCount;
+				return fauxAssistantMessage("Snyk quota error.\nCI_TRIAGE_VERDICT: UNRELATED_FLAKE");
+			},
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "snykwait",
+					startPhase: "bot_review_loop",
+					prNumber: 73659,
+					pollActiveMs: 30,
+					pollQuietMs: 30,
+					models: { ...makeInput(tmpDir).models, ciTriage: makeInput(tmpDir).models.fix },
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			await waitForCondition(
+				async () => (await eng!.snapshotLedger()).flows["snykwait"]?.phase === "awaiting_human_decision",
+			);
+			assert.equal(triagePoll, 3, "ci_triage must wait until all non-ignored IN_PROGRESS checks settle");
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

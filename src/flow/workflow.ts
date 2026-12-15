@@ -2113,6 +2113,7 @@ export function createPRDeliveryTask(params: {
 						: 0;
 				const hasNewCiFailure =
 					checks.state === "failure" &&
+					checks.pendingCount === 0 &&
 					activeFailedWfSiblings === 0 &&
 					wm.seenFailedSha !== snapshot.headRefOid;
 
@@ -2368,10 +2369,10 @@ export function createPRDeliveryTask(params: {
 						? !copilotSatisfied && wm.copilotRequestedForSha
 							? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) & Copilot review → Ready gate`
 							: `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) → ${copilotSatisfied ? "Ready gate" : "Copilot review"}`
-						: checks.state === "failure" && activeFailedWfSiblings > 0
-							? `CI failed (${checks.failedChecks.length}) — waiting for workflow run to finish (${activeFailedWfSiblings} pending${ciEtaTag}) → bot_fix`
+						: checks.state === "failure" && (checks.pendingCount > 0 || activeFailedWfSiblings > 0)
+							? `CI failed (${checks.failedChecks.length}) — waiting for ${Math.max(checks.pendingCount, activeFailedWfSiblings)} pending check(s)${ciEtaTag} → triage`
 							: checks.state === "failure"
-								? `CI rerun in flight (${checks.pendingCount} pending${ciEtaTag}, ${checks.failedChecks.length} failed)`
+								? `CI failing (${checks.failedChecks.length} check(s))`
 								: !copilotSatisfied
 									? `CI green — waiting on Copilot review → Ready gate`
 									: unresolvedBotThreads.length > 0
@@ -2632,6 +2633,7 @@ export function createPRDeliveryTask(params: {
 						: 0;
 				const hasNewCiFailure =
 					checks.state === "failure" &&
+					checks.pendingCount === 0 &&
 					activeFailedWfSiblings === 0 &&
 					wm.seenFailedSha !== snapshot.headRefOid;
 				const hasConflict =
