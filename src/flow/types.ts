@@ -87,6 +87,8 @@ export interface ProjectFlowConfig {
 	maxTurnsPerStep: number;
 	/** Max heavy local build steps allowed across concurrent flows (0 = unlimited). */
 	maxConcurrentLocalSteps: number;
+	/** Default bash timeout (seconds) injected when a sub-agent omits `timeout` (0 = unlimited). */
+	defaultBashTimeoutSec: number;
 	pollActiveMs: number;
 	pollQuietMs: number;
 	models: FlowModelsConfig;

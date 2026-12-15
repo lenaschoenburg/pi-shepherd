@@ -39,6 +39,7 @@ export const DEFAULT_CONFIG: ProjectFlowConfig = {
 	maxBotFixRounds: 4,
 	maxTurnsPerStep: 160,
 	maxConcurrentLocalSteps: 0,
+	defaultBashTimeoutSec: 900,
 	pollActiveMs: 35_000,
 	pollQuietMs: 75_000,
 	models: { ...DEFAULT_MODELS },
@@ -55,6 +56,7 @@ interface RawPrFlowFile {
 	maxBotFixRounds?: number;
 	maxTurnsPerStep?: number;
 	maxConcurrentLocalSteps?: number;
+	defaultBashTimeoutSec?: number;
 	pollActiveMs?: number;
 	pollQuietMs?: number;
 	models?: Partial<FlowModelsConfig>;
@@ -172,6 +174,10 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		maxConcurrentLocalSteps: nonNegativeInt(
 			flow?.maxConcurrentLocalSteps,
 			DEFAULT_CONFIG.maxConcurrentLocalSteps,
+		),
+		defaultBashTimeoutSec: nonNegativeInt(
+			flow?.defaultBashTimeoutSec,
+			DEFAULT_CONFIG.defaultBashTimeoutSec,
 		),
 		pollActiveMs: positiveInt(flow?.pollActiveMs, DEFAULT_CONFIG.pollActiveMs),
 		pollQuietMs: positiveInt(flow?.pollQuietMs, DEFAULT_CONFIG.pollQuietMs),

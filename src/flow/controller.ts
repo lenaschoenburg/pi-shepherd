@@ -45,7 +45,12 @@ import {
 	type JumpablePhase,
 	type PRDeliveryInput,
 } from "./types.ts";
-import { PrFlowEngine, formatStepCostBreakdown, type LiveFlowActivity } from "./workflow.ts";
+import {
+	PrFlowEngine,
+	formatStepCostBreakdown,
+	type HungToolAlert,
+	type LiveFlowActivity,
+} from "./workflow.ts";
 
 const WIDGET_KEY = "shepherd-flows";
 const ARMED_ENTRY_TYPE = "pr-flow-armed";
@@ -732,11 +737,17 @@ export class FlowController {
 		for (const key of this.#live.keys()) {
 			if (!activeIds.has(key)) this.#live.delete(key);
 		}
+		const newAlerts: Array<{ flow: FlowSummaryRecord; alert: HungToolAlert }> = [];
 		await Promise.all(
 			running.map(async (f) => {
 				try {
-					const act = await this.#engine?.getLiveFlowActivity(f.flowId);
-					if (act) this.#live.set(f.flowId, act);
+					const act = await this.#engine?.getLiveFlowActivity(f.flowId, { collectAlerts: true });
+					if (act) {
+						this.#live.set(f.flowId, act);
+						for (const alert of act.hungAlerts ?? []) {
+							newAlerts.push({ flow: f, alert });
+						}
+					}
 				} catch {
 					// ignore transient errors
 				}
@@ -744,6 +755,57 @@ export class FlowController {
 		);
 		this.#renderUi();
 		this.#hooks.onStateChanged();
+
+		for (const { flow, alert } of newAlerts) {
+			this.#emitHungToolAlert(flow, alert);
+		}
+	}
+
+	#emitHungToolAlert(flow: FlowSummaryRecord, alert: HungToolAlert): void {
+		const ctx = this.#ctx;
+		if (!ctx) return;
+		const prTag = flow.prNumber ? `PR #${flow.prNumber}` : flow.branch;
+		const cmdTag = alert.argHint ? `(${alert.argHint})` : "";
+		const elapsed = formatDuration(alert.elapsedMs);
+		const idle = formatDuration(alert.idleMs);
+		const summary = `tool ${alert.toolName}${cmdTag} open ${elapsed}, quiet ${idle} (check #${alert.alertCount})`;
+
+		if (ctx.hasUI) {
+			ctx.ui.notify(`⚠ pr_flow ${flow.flowId} (${prTag}): ${summary}`, "warning");
+		}
+
+		if (
+			this.#armed &&
+			!this.#agentBusy &&
+			ctx.isIdle() &&
+			!ctx.hasPendingMessages() &&
+			!this.#hooks.isWakeReserved(ctx)
+		) {
+			this.#hooks.reserveWake(ctx);
+			this.#agentBusy = true;
+			const tailLine = alert.outputTail ? `\nLast output: ${alert.outputTail}` : "";
+			const body = [
+				`[pr-flow:hung-tool] Flow '${flow.flowId}' (${prTag}, phase=${flow.phase}) has had tool \`${alert.toolName}${cmdTag}\` open for ${elapsed} with no new output for ${idle} (alert #${alert.alertCount}).${tailLine}`,
+				`Inspect with pr_flow({ action: "inspect", id: "${flow.flowId}" }), or intervene with pr_flow({ action: "control", id: "${flow.flowId}", command: "pause" | "jump" | "abort" }) if the test JVM/build is deadlocked.`,
+			].join("\n");
+			this.#pi.sendMessage(
+				{
+					customType: WAKE_MESSAGE_TYPE,
+					content: body,
+					display: true,
+					details: {
+						eventId: `hung-${alert.flowId}-${alert.callId}-${alert.alertCount}`,
+						flowId: flow.flowId,
+						kind: "attention",
+						phase: flow.phase,
+						prNumber: flow.prNumber,
+						attentionKind: alert.reason,
+						summary,
+					},
+				},
+				{ triggerTurn: true },
+			);
+		}
 	}
 
 	#syncLiveTimer(): void {
@@ -915,6 +977,7 @@ export class FlowController {
 			models,
 			...(shellEnv ? { shellEnv, configuredEnvKeys: envKeys } : {}),
 			maxConcurrentLocalSteps: cfg.maxConcurrentLocalSteps,
+			defaultBashTimeoutSec: cfg.defaultBashTimeoutSec,
 			startScheduling,
 			callbacks: {
 				onLedgerUpdated: (ledger) => {

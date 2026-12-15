@@ -44,6 +44,7 @@ import {
 import { FlowLedgerDoc, parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
 import {
 	PrFlowEngine,
+	ToolProgressTracker,
 	assertNoBlockingWaitCommand,
 	deriveLiveActivity,
 	formatErrorMessage,
@@ -2427,6 +2428,138 @@ describe("prompt & config papercut guards", () => {
 			);
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["tri-code"]?.phase === "awaiting_ready_ack");
 			assert.equal(botFixReceivedDiagnosis, true);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("tracks tool output-idle time, emits repeating hung-tool alerts, and enforces defaultBashTimeoutSec", async () => {
+		// 1. Prompt hygiene reminds sub-agents not to swallow Gradle stdout with > /tmp/log 2>&1
+		const implPrompt = buildImplementPrompt(makeInput("/tmp/wt"));
+		assert.match(implPrompt, /do NOT silence stdout/i);
+
+		// 2. ToolProgressTracker distinguishes active builds (incl. droppedBytes growth) from silent hangs and repeats alerts
+		const tracker = new ToolProgressTracker();
+		const T0 = 1_700_000_000_000;
+		const args = new Map([["c1", "./gradlew :zeebe:broker:test"], ["c2", "waiting for coordinator"]]);
+
+		// t=0m: start running bash + sleeping ask_coordinator
+		const slotAt = (output: string, droppedBytes = 0) => [
+			{ callId: "c1", name: "bash", status: "running" as const, output, droppedBytes, droppedLines: 0 },
+			{ callId: "c2", name: "ask_coordinator", status: "sleeping" as const },
+		];
+		tracker.observe("f1", slotAt("> Task :compileJava"), T0);
+
+		// t=3m: fresh output arrives (via droppedBytes bump even if output text unchanged) -> active, NO alert
+		const t3 = T0 + 3 * 60_000;
+		const timings3 = tracker.observe("f1", slotAt("> Task :test", 128), t3);
+		assert.equal(timings3.get("c1")?.elapsedMs, 3 * 60_000);
+		assert.equal(timings3.get("c1")?.idleMs, 0);
+		const actActive = deriveLiveActivity({
+			flowId: "f1",
+			conversationId: 1,
+			live: { run: { turns: 2 }, tools: slotAt("> Task :test", 128) } as any,
+			usageCostUsd: 0,
+			callArgs: args,
+			toolTimings: timings3,
+		});
+		assert.match(actActive.summary, /\[3m · active\]/);
+		assert.equal(tracker.collectHungAlerts("f1", slotAt("> Task :test", 128), args, t3).length, 0);
+
+		// t=8m: 5m of complete silence since t=3m -> shows quiet 5m AND fires silent_hang alert #1 (ignoring sleeping c2)
+		const t8 = T0 + 8 * 60_000;
+		const timings8 = tracker.observe("f1", slotAt("> Task :test", 128), t8);
+		const actSilent = deriveLiveActivity({
+			flowId: "f1",
+			conversationId: 1,
+			live: { run: { turns: 2 }, tools: slotAt("> Task :test", 128) } as any,
+			usageCostUsd: 0,
+			callArgs: args,
+			toolTimings: timings8,
+		});
+		assert.match(actSilent.summary, /\[8m · quiet 5m\]/);
+		const alerts1 = tracker.collectHungAlerts("f1", slotAt("> Task :test", 128), args, t8);
+		assert.equal(alerts1.length, 1);
+		assert.equal(alerts1[0]?.reason, "silent_hang");
+		assert.equal(alerts1[0]?.alertCount, 1);
+
+		// t=10m: within 5m repeat cooldown -> suppressed
+		const t10 = T0 + 10 * 60_000;
+		tracker.observe("f1", slotAt("> Task :test", 128), t10);
+		assert.equal(tracker.collectHungAlerts("f1", slotAt("> Task :test", 128), args, t10).length, 0);
+
+		// t=13m: 5m past alert #1 -> REPEATS as alert #2!
+		const t13 = T0 + 13 * 60_000;
+		tracker.observe("f1", slotAt("> Task :test", 128), t13);
+		const alerts2 = tracker.collectHungAlerts("f1", slotAt("> Task :test", 128), args, t13);
+		assert.equal(alerts2.length, 1);
+		assert.equal(alerts2[0]?.alertCount, 2);
+
+		// 3. Config loads defaultBashTimeoutSec (default 900) and PrFlowEngine enforces it when bash omits `timeout`!
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-bash-timeout-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		assert.equal(loadProjectFlowConfig(tmpDir).defaultBashTimeoutSec, 900);
+		fs.writeFileSync(path.join(tmpDir, ".pr-flow.json"), JSON.stringify({ defaultBashTimeoutSec: 600 }));
+		assert.equal(loadProjectFlowConfig(tmpDir).defaultBashTimeoutSec, 600);
+
+		const { faux, models } = makeModelsWithFaux();
+		let sawTimeoutError = false;
+		faux.setResponses([
+			// Turn 1: sub-agent runs `sleep 5` WITHOUT specifying `timeout`
+			fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 5" })], { stopReason: "toolUse" }),
+			// Turn 2: verify the tool result reported the 1s default timeout!
+			async (ctx) => {
+				const last = ctx.messages.at(-1) as { role?: string; isError?: boolean; content?: Array<{ text?: string }> } | undefined;
+				const text = last?.content?.map((c) => c.text ?? "").join(" ") ?? "";
+				if (last?.isError && /timed out after 1 seconds/i.test(text)) {
+					sawTimeoutError = true;
+				}
+				return fauxAssistantMessage("Handled timeout cleanly.");
+			},
+			fauxAssistantMessage("Draft description."),
+		]);
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() { return "sha-to"; },
+			async getDiffStat() { return "0 files"; },
+			async getCommitLog() { return "- sha-to test"; },
+			async openDraftPr() { return { number: 999, url: "https://github.com/org/repo/pull/999", nodeId: "PR_999", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() { return baseSnapshot({ number: 999, id: "PR_999", headRefOid: "sha-to" }); },
+			async requestCopilotReview() {},
+			async markReadyForReview() { return { notes: [] }; },
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				defaultBashTimeoutSec: 1,
+				startScheduling: true,
+			});
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "timeout-guard",
+					projectRoot: tmpDir,
+					simplify: false,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["timeout-guard"]?.phase === "awaiting_ready_ack", 8_000);
+			assert.equal(sawTimeoutError, true);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

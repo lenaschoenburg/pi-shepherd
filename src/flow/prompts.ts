@@ -29,7 +29,7 @@ function toolHygieneRule(baseBranch: string, readOnly: boolean): string {
 	const fileTools = readOnly ? "`read`" : "`read`/`edit`/`write`";
 	const syncBuild = readOnly
 		? ""
-		: " Run build/test commands (e.g. `./gradlew`) synchronously with a generous `timeout` (e.g. 600s) instead of backgrounding with `&` and polling `tail`/`sleep` across turns.";
+		: " Run build/test commands (e.g. `./gradlew`) synchronously with an explicit `timeout` (e.g. `600`–`900`s) instead of backgrounding with `&` and polling `tail`/`sleep`, and do NOT silence stdout with `> /tmp/log 2>&1` (stream progress directly via e.g. `--console=plain` or `| tee /tmp/log` so hung test JVMs stay distinguishable from active builds).";
 	return `- Tool hygiene: \`bash\` already runs with \`cwd\` set to the worktree (no need to run \`cd\`/\`pwd\` on every call). Prefer ${fileTools} over \`cat\`/\`sed\`/\`python3\` loops in \`bash\`, and diff against \`${diffBase}...HEAD\` (never local \`${baseBranch}\`).${syncBuild}`;
 }
 

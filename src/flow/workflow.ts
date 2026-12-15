@@ -113,6 +113,8 @@ export interface PrFlowEngineOptions {
 	maxConcurrentLocalSteps?: number;
 	/** Poll interval while waiting for a local build slot (defaults to 5000ms; overridable in tests). */
 	localSlotPollMs?: number;
+	/** Default bash timeout in seconds injected when a sub-agent omits `timeout` (default 900s; 0 disables). */
+	defaultBashTimeoutSec?: number;
 	/** Optional clock override for deterministic tests. */
 	now?: () => number;
 }
@@ -168,24 +170,52 @@ export function assertNoBlockingWaitCommand(command: string): void {
 	}
 }
 
+export const DEFAULT_BASH_TIMEOUT_SEC = 900;
+
 const READ_TOOL = createReadTool();
 const WRITE_TOOL = createWriteTool();
 const EDIT_TOOL = createEditTool();
-const BASH_TOOL = createBashTool({
-	prepare(execution) {
-		assertNoBlockingWaitCommand(execution.command);
-	},
-});
 
-const WriterToolsExt = defineExtension({
-	name: "pr-flow-writer-tools",
-	tools: [READ_TOOL, WRITE_TOOL, EDIT_TOOL, BASH_TOOL],
-});
+export function createGuardedBashTool(defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC) {
+	const base = createBashTool({
+		prepare(execution) {
+			assertNoBlockingWaitCommand(execution.command);
+		},
+	});
+	const safeDefault =
+		typeof defaultTimeoutSec === "number" && Number.isFinite(defaultTimeoutSec) && defaultTimeoutSec > 0
+			? Math.floor(defaultTimeoutSec)
+			: 0;
+	if (safeDefault <= 0) return base;
+	return {
+		...base,
+		execute(
+			args: { command: string; timeout?: number },
+			api: Parameters<typeof base.execute>[1],
+			context: Parameters<typeof base.execute>[2],
+		) {
+			const effective = args.timeout === undefined ? { ...args, timeout: safeDefault } : args;
+			return base.execute(effective, api, context);
+		},
+	};
+}
 
-const ReadOnlyToolsExt = defineExtension({
-	name: "pr-flow-readonly-tools",
-	tools: [READ_TOOL, BASH_TOOL],
-});
+function createFlowToolExtensions(defaultBashTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC): {
+	writerToolsExt: Extension;
+	readOnlyToolsExt: Extension;
+} {
+	const bashTool = createGuardedBashTool(defaultBashTimeoutSec);
+	return {
+		writerToolsExt: defineExtension({
+			name: "pr-flow-writer-tools",
+			tools: [READ_TOOL, WRITE_TOOL, EDIT_TOOL, bashTool],
+		}),
+		readOnlyToolsExt: defineExtension({
+			name: "pr-flow-readonly-tools",
+			tools: [READ_TOOL, bashTool],
+		}),
+	};
+}
 
 /** Conversation metadata remembered in-doc via instructions tag so `ask_coordinator` knows its flowId. */
 const FLOW_MARKER_RE = /\[pr-flow:([^\]:]+):([^\]]+)\]/;
@@ -658,6 +688,8 @@ function markAllSnapshotNoiseSeen(snapshot: PrSnapshot, watermark: BotWatermark)
  */
 export function createPRDeliveryTask(params: {
 	gateway: GitHubGateway;
+	writerToolsExt: Extension;
+	readOnlyToolsExt: Extension;
 	contextExt: Extension;
 	coordExt: Extension;
 	notify: () => void;
@@ -666,7 +698,7 @@ export function createPRDeliveryTask(params: {
 	maxConcurrentLocalSteps?: number;
 	localSlotPollMs?: number;
 }) {
-	const { gateway, contextExt, coordExt, notify, getCiStats, onCiStatsUpdated } = params;
+	const { gateway, writerToolsExt, readOnlyToolsExt, contextExt, coordExt, notify, getCiStats, onCiStatsUpdated } = params;
 	const maxConcurrentLocalSteps = Math.max(0, params.maxConcurrentLocalSteps ?? 0);
 	const localSlotPollMs = Math.max(20, params.localSlotPollMs ?? 5_000);
 
@@ -777,10 +809,8 @@ export function createPRDeliveryTask(params: {
 		const controlKey = `ctl-${seq}`;
 		const requestId = `pr-flow-${input.flowId}-step-${seq}`;
 		const parsed = parseModelSpec(opts.modelSpec);
-		const toolsExt = opts.readOnly ? ReadOnlyToolsExt : WriterToolsExt;
-		const extensions: Extension[] = opts.readOnly
-			? [toolsExt, contextExt, coordExt]
-			: [toolsExt, contextExt, coordExt];
+		const toolsExt = opts.readOnly ? readOnlyToolsExt : writerToolsExt;
+		const extensions: Extension[] = [toolsExt, contextExt, coordExt];
 
 		const needsLocalSlot = maxConcurrentLocalSteps > 0 && LOCAL_BUILD_STEPS.has(opts.step);
 
@@ -3044,6 +3074,176 @@ export function createPRDeliveryTask(params: {
 	});
 }
 
+export interface HungToolThresholds {
+	/** Minimum tool open duration before a silent hang triggers (default 8m). */
+	silentOpenAfterMs?: number;
+	/** Minimum output-idle silence duration for a silent hang trigger (default 4m). */
+	silentIdleAfterMs?: number;
+	/** Minimum tool open duration before alerting even when output is still streaming (default 12m). */
+	longOpenAfterMs?: number;
+	/** Interval between repeated alerts for the same open tool call (default 5m). */
+	repeatEveryMs?: number;
+}
+
+export interface HungToolAlert {
+	flowId: string;
+	callId: string;
+	toolName: string;
+	argHint?: string;
+	elapsedMs: number;
+	idleMs: number;
+	outputTail?: string;
+	reason: "silent_hang" | "long_running";
+	alertCount: number;
+}
+
+export interface LiveToolTiming {
+	elapsedMs: number;
+	idleMs: number;
+}
+
+const DEFAULT_SILENT_OPEN_AFTER_MS = 8 * 60_000;
+const DEFAULT_SILENT_IDLE_AFTER_MS = 4 * 60_000;
+const DEFAULT_LONG_OPEN_AFTER_MS = 12 * 60_000;
+const DEFAULT_HUNG_REPEAT_MS = 5 * 60_000;
+
+interface TrackedToolSlot {
+	startedAt: number;
+	lastOutputAt: number;
+	outputSig: string;
+	lastAlertAt?: number;
+	alertCount: number;
+}
+
+function toolSlotOutputSignature(slot: { output?: string; droppedBytes?: number; droppedLines?: number }): string {
+	const out = slot.output ?? "";
+	return `${slot.droppedBytes ?? 0}:${slot.droppedLines ?? 0}:${out.length}:${out.slice(-120)}`;
+}
+
+function formatCompactDur(ms: number): string {
+	const secs = Math.max(0, Math.floor(ms / 1_000));
+	if (secs < 60) return `${secs}s`;
+	const mins = Math.floor(secs / 60);
+	if (mins < 60) return `${mins}m`;
+	const hrs = Math.floor(mins / 60);
+	const remM = mins % 60;
+	return remM > 0 ? `${hrs}h${remM}m` : `${hrs}h`;
+}
+
+/**
+ * Tracks live open tool durations and output-idle time (`lastOutputAt`) per running tool call,
+ * and emits repeating hung-tool alerts so deadlocked build/test JVMs never go silent.
+ */
+export class ToolProgressTracker {
+	readonly #slots = new Map<string, TrackedToolSlot>();
+
+	observe(
+		flowId: string,
+		tools: ReadonlyArray<{
+			callId: string;
+			name: string;
+			status: string;
+			output?: string;
+			droppedBytes?: number;
+			droppedLines?: number;
+		}>,
+		now: number,
+	): Map<string, LiveToolTiming> {
+		const activeKeys = new Set<string>();
+		const timings = new Map<string, LiveToolTiming>();
+
+		for (const slot of tools) {
+			if (slot.status === "done") continue;
+			const key = `${flowId}:${slot.callId}`;
+			activeKeys.add(key);
+			const sig = toolSlotOutputSignature(slot);
+			let rec = this.#slots.get(key);
+			if (!rec) {
+				rec = { startedAt: now, lastOutputAt: now, outputSig: sig, alertCount: 0 };
+				this.#slots.set(key, rec);
+			} else if (rec.outputSig !== sig) {
+				rec.outputSig = sig;
+				rec.lastOutputAt = now;
+			}
+			timings.set(slot.callId, {
+				elapsedMs: Math.max(0, now - rec.startedAt),
+				idleMs: Math.max(0, now - rec.lastOutputAt),
+			});
+		}
+
+		const prefix = `${flowId}:`;
+		for (const key of this.#slots.keys()) {
+			if (key.startsWith(prefix) && !activeKeys.has(key)) {
+				this.#slots.delete(key);
+			}
+		}
+		return timings;
+	}
+
+	collectHungAlerts(
+		flowId: string,
+		tools: ReadonlyArray<{
+			callId: string;
+			name: string;
+			status: string;
+			output?: string;
+		}>,
+		callArgs: ReadonlyMap<string, string>,
+		now: number,
+		thresholds: HungToolThresholds = {},
+	): HungToolAlert[] {
+		const silentOpenAfterMs = thresholds.silentOpenAfterMs ?? DEFAULT_SILENT_OPEN_AFTER_MS;
+		const silentIdleAfterMs = thresholds.silentIdleAfterMs ?? DEFAULT_SILENT_IDLE_AFTER_MS;
+		const longOpenAfterMs = thresholds.longOpenAfterMs ?? DEFAULT_LONG_OPEN_AFTER_MS;
+		const repeatEveryMs = thresholds.repeatEveryMs ?? DEFAULT_HUNG_REPEAT_MS;
+
+		const alerts: HungToolAlert[] = [];
+		for (const slot of tools) {
+			// Ignore parked tools (e.g. ask_coordinator sleeping for Coordinator reply)
+			if (slot.status !== "running") continue;
+			const rec = this.#slots.get(`${flowId}:${slot.callId}`);
+			if (!rec) continue;
+			const elapsedMs = Math.max(0, now - rec.startedAt);
+			const idleMs = Math.max(0, now - rec.lastOutputAt);
+
+			let reason: "silent_hang" | "long_running" | undefined;
+			if (elapsedMs >= silentOpenAfterMs && idleMs >= silentIdleAfterMs) {
+				reason = "silent_hang";
+			} else if (elapsedMs >= longOpenAfterMs) {
+				reason = "long_running";
+			}
+			if (!reason) continue;
+
+			if (rec.lastAlertAt !== undefined && now - rec.lastAlertAt < repeatEveryMs) {
+				continue;
+			}
+			rec.lastAlertAt = now;
+			rec.alertCount += 1;
+			const argHint = callArgs.get(slot.callId);
+			const outputTail = extractLastNonEmptyLine(slot.output);
+			alerts.push({
+				flowId,
+				callId: slot.callId,
+				toolName: slot.name,
+				...(argHint ? { argHint } : {}),
+				elapsedMs,
+				idleMs,
+				...(outputTail ? { outputTail } : {}),
+				reason,
+				alertCount: rec.alertCount,
+			});
+		}
+		return alerts;
+	}
+
+	pruneFlow(flowId: string): void {
+		const prefix = `${flowId}:`;
+		for (const key of this.#slots.keys()) {
+			if (key.startsWith(prefix)) this.#slots.delete(key);
+		}
+	}
+}
+
 export interface LiveFlowActivity {
 	flowId: string;
 	conversationId: number;
@@ -3053,11 +3253,15 @@ export interface LiveFlowActivity {
 	summary: string;
 	toolOutputTail?: string;
 	streamingSnippet?: string;
+	hungAlerts?: HungToolAlert[];
 	activeTools: Array<{
+		callId?: string;
 		name: string;
 		status: string;
 		argHint?: string;
 		outputTail?: string;
+		elapsedMs?: number;
+		idleMs?: number;
 	}>;
 }
 
@@ -3114,8 +3318,10 @@ export function deriveLiveActivity(params: {
 	live: Readonly<LiveState> | undefined;
 	usageCostUsd: number;
 	callArgs: ReadonlyMap<string, string>;
+	toolTimings?: ReadonlyMap<string, LiveToolTiming>;
+	hungAlerts?: HungToolAlert[];
 }): LiveFlowActivity {
-	const { flowId, conversationId, live, usageCostUsd, callArgs } = params;
+	const { flowId, conversationId, live, usageCostUsd, callArgs, toolTimings, hungAlerts } = params;
 	const turns = live?.run?.turns ?? 0;
 
 	if (live?.compactions && live.compactions.length > 0) {
@@ -3134,11 +3340,14 @@ export function deriveLiveActivity(params: {
 		const activeTools = live.tools.map((slot) => {
 			const argHint = callArgs.get(slot.callId);
 			const outputTail = extractLastNonEmptyLine(slot.output);
+			const timing = toolTimings?.get(slot.callId);
 			return {
+				callId: slot.callId,
 				name: slot.name,
 				status: slot.status,
 				...(argHint ? { argHint } : {}),
 				...(outputTail ? { outputTail } : {}),
+				...(timing ? { elapsedMs: timing.elapsedMs, idleMs: timing.idleMs } : {}),
 			};
 		});
 		const running = activeTools.filter((t) => t.status === "running" || t.status === "sleeping" || t.status === "pending");
@@ -3147,8 +3356,18 @@ export function deriveLiveActivity(params: {
 			.slice(0, 3)
 			.map((t) => {
 				const arg = t.argHint ? `(${t.argHint})` : "";
-				const st = t.status === "sleeping" ? " [parked]" : "";
-				return `${t.name}${arg}${st}`;
+				if (t.status === "sleeping") return `${t.name}${arg} [parked]`;
+				if (t.status === "running" && t.elapsedMs !== undefined && t.elapsedMs >= 30_000) {
+					const idleMs = t.idleMs ?? 0;
+					const idleTag =
+						idleMs >= 60_000
+							? `quiet ${formatCompactDur(idleMs)}`
+							: idleMs >= 5_000
+								? `out ${formatCompactDur(idleMs)} ago`
+								: "active";
+					return `${t.name}${arg} [${formatCompactDur(t.elapsedMs)} · ${idleTag}]`;
+				}
+				return `${t.name}${arg}`;
 			})
 			.join(", ");
 		const tail = focus.find((t) => t.outputTail)?.outputTail;
@@ -3160,6 +3379,7 @@ export function deriveLiveActivity(params: {
 			state: "tools",
 			summary: summary || "running tools…",
 			...(tail ? { toolOutputTail: tail } : {}),
+			...(hungAlerts && hungAlerts.length > 0 ? { hungAlerts } : {}),
 			activeTools,
 		};
 	}
@@ -3232,6 +3452,8 @@ export class PrFlowEngine {
 	readonly #deliveryTask: ReturnType<typeof createPRDeliveryTask>;
 	readonly #callbacks: EngineCallbacks;
 	readonly #lockPath?: string;
+	readonly #toolTracker = new ToolProgressTracker();
+	readonly #now: () => number;
 	#closed = false;
 
 	private constructor(
@@ -3239,11 +3461,13 @@ export class PrFlowEngine {
 		deliveryTask: ReturnType<typeof createPRDeliveryTask>,
 		callbacks: EngineCallbacks,
 		lockPath?: string,
+		now?: () => number,
 	) {
 		this.harness = harness;
 		this.#deliveryTask = deliveryTask;
 		this.#callbacks = callbacks;
 		this.#lockPath = lockPath;
+		this.#now = now ?? (() => Date.now());
 	}
 
 	static async open(
@@ -3260,6 +3484,9 @@ export class PrFlowEngine {
 			});
 		};
 
+		const { writerToolsExt, readOnlyToolsExt } = createFlowToolExtensions(
+			options.defaultBashTimeoutSec ?? DEFAULT_BASH_TIMEOUT_SEC,
+		);
 		const contextExt = buildContextSections(options.projectRoot, options.configuredEnvKeys);
 		const coordExt = createAskCoordinatorExtension(
 			notify,
@@ -3268,6 +3495,8 @@ export class PrFlowEngine {
 		);
 		const deliveryTask = createPRDeliveryTask({
 			gateway,
+			writerToolsExt,
+			readOnlyToolsExt,
 			contextExt,
 			coordExt,
 			notify,
@@ -3282,8 +3511,8 @@ export class PrFlowEngine {
 		});
 
 		const registry = createRegistry();
-		registry.install(WriterToolsExt);
-		registry.install(ReadOnlyToolsExt);
+		registry.install(writerToolsExt);
+		registry.install(readOnlyToolsExt);
 		registry.install(contextExt);
 		registry.install(coordExt);
 		registry.install(workflowExt);
@@ -3330,7 +3559,7 @@ export class PrFlowEngine {
 		);
 
 		await harness.root(BACKGROUND_CONTEXT);
-		const engine = new PrFlowEngine(harness, deliveryTask, callbacks, options.lockPath);
+		const engine = new PrFlowEngine(harness, deliveryTask, callbacks, options.lockPath, options.now);
 		engineRef = engine;
 		await engine.reconcileFaultedFlows();
 
@@ -3351,6 +3580,7 @@ export class PrFlowEngine {
 		configuredEnvKeys?: readonly string[];
 		maxConcurrentLocalSteps?: number;
 		localSlotPollMs?: number;
+		defaultBashTimeoutSec?: number;
 		startScheduling?: boolean;
 	}): Promise<PrFlowEngine> {
 		fs.mkdirSync(path.dirname(params.dbPath), { recursive: true });
@@ -3370,6 +3600,9 @@ export class PrFlowEngine {
 					? { maxConcurrentLocalSteps: params.maxConcurrentLocalSteps }
 					: {}),
 				...(params.localSlotPollMs !== undefined ? { localSlotPollMs: params.localSlotPollMs } : {}),
+				...(params.defaultBashTimeoutSec !== undefined
+					? { defaultBashTimeoutSec: params.defaultBashTimeoutSec }
+					: {}),
 				startScheduling: params.startScheduling,
 			});
 		} catch (err) {
@@ -3638,12 +3871,18 @@ export class PrFlowEngine {
 		return next;
 	}
 
-	async getLiveFlowActivity(flowId: string): Promise<LiveFlowActivity | undefined> {
+	async getLiveFlowActivity(
+		flowId: string,
+		options?: { collectAlerts?: boolean; hungThresholds?: HungToolThresholds },
+	): Promise<LiveFlowActivity | undefined> {
 		if (this.#closed) return undefined;
 		const ledger = await this.snapshotLedger();
 		const flow = ledger.flows[flowId];
 		const convId = flow?.activeConversationId;
-		if (!flow || convId === undefined) return undefined;
+		if (!flow || convId === undefined) {
+			this.#toolTracker.pruneFlow(flowId);
+			return undefined;
+		}
 
 		const [live, usage, conv] = await Promise.all([
 			this.harness.snapshot(LiveDoc, convId as ConversationId, BACKGROUND_CONTEXT),
@@ -3655,12 +3894,20 @@ export class PrFlowEngine {
 			const recent = await conv.entries({}, 6, undefined, BACKGROUND_CONTEXT);
 			callArgs = extractCallArgMap(recent.items);
 		}
+		const now = this.#now();
+		const tools = live?.tools ?? [];
+		const toolTimings = this.#toolTracker.observe(flowId, tools, now);
+		const hungAlerts = options?.collectAlerts
+			? this.#toolTracker.collectHungAlerts(flowId, tools, callArgs, now, options.hungThresholds)
+			: undefined;
 		return deriveLiveActivity({
 			flowId,
 			conversationId: convId,
 			live,
 			usageCostUsd: sumUsageCost(usage),
 			callArgs,
+			toolTimings,
+			hungAlerts,
 		});
 	}
 
