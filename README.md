@@ -16,10 +16,11 @@
     - **`stacks`** (default when open PRs exist): groups PRs by actual git merge base (`main` first with nested child PRs, then each integration base branch as a flat bottom-to-top merge chain `1..N` with clickable right-aligned `#issue` tags).
     - **`epic`**: renders your GitHub epic as a nested roadmap tree (`Epic → Feature → Task → Open PRs`) with native GitHub `Issue.status` and milestone deadline bars (`milestone.dueOn`).
   - Works in plain git repos without an epic config too — displays your watched PRs directly.
-- **Idle-waking PR Backlog** (`shepherd` tool + `/shepherd`):
+- **Idle-waking PR Backlog & Durable PR Delivery Flows** (unified `shepherd` tool + `/shepherd`):
   - Polls GitHub via batched `gh api graphql` while Pi is idle (no background daemon) and wakes the agent one event at a time when `auto` is armed.
   - Detects new PR reviews, threads, approvals, and comments (human, author, and bot — deduplicated by ID), real CI failures (ignoring `CANCELLED`-only rollups and configured `ignoreChecks`), merge conflicts, merge-queue ejections, merges (with stacked child detection), and one-shot `onGreen` wakes.
-  - Single durable per-project store in `~/.pi/agent/shepherd/<slug>-<hash>.json` (safe across sibling Pi sessions in the same folder).
+  - Built-in `@earendil-works/pi-durable` single-PR delivery workflows (`start`, `inspect`, `reply`, `control`) with local build-slot serialization (`maxConcurrentLocalSteps`), empirical CI & merge-queue ETAs, and live status in the sidebar & above-editor widget.
+  - All per-project state lives under `~/.pi/agent/shepherd/` (`<slug>.json` + `<slug>.flows.sqlite`).
 
 ## Requirements
 
@@ -38,9 +39,9 @@ Or clone locally and install from path:
 pi install ./pi-shepherd
 ```
 
-## Optional project config (`.shepherd.json`)
+## Project config (`.shepherd.json`) & per-host overrides (`~/.pi/agent/shepherd/host.json`)
 
-Place `.shepherd.json` in a project or working directory (searched upward to `$HOME`) to enable the nested epic tree and project-specific check filters:
+Place `.shepherd.json` in a project directory (searched upward to `$HOME`) to configure the epic tree, check filters, and optional durable PR delivery defaults:
 
 ```json
 {
@@ -50,13 +51,43 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
   "trackedPrs": [12399],
   "ignoreChecks": [
     { "workflow": "License Check", "whenStacked": true }
-  ]
+  ],
+  "flow": {
+    "defaultBranch": "main",
+    "maxReviewRounds": 4,
+    "maxBotFixRounds": 4,
+    "maxTurnsPerStep": 160,
+    "models": {
+      "implement": "github-copilot/gpt-6.3-astra:high",
+      "review": "github-copilot/claude-opus-5.5:high",
+      "describe": "github-copilot/gemini-4-neon:high",
+      "ciTriage": "github-copilot/claude-sonnet-5.5:medium"
+    },
+    "pr": {
+      "labels": ["component/core"],
+      "trimAutoReviewers": true,
+      "copilotReview": "ADAPTIVE"
+    }
+  }
+}
+```
+
+Keep machine-specific knobs out of `.shepherd.json` by placing them once in **`~/.pi/agent/shepherd/host.json`**:
+
+```json
+{
+  "maxConcurrentLocalSteps": 3,
+  "defaultBashTimeoutSec": 900,
+  "env": {
+    "JAVA_HOME": "/home/user/.local/share/mise/installs/java/25"
+  }
 }
 ```
 
 - `repo` + `epic` — enables the nested GitHub issue + PR tree and `/shepherd epic`.
 - `trackedPrs` *(optional)* — additional PR numbers to track even if not cross-referenced on the epic.
 - `ignoreChecks` *(optional)* — CI checks/workflows to ignore (`workflow`, `name`, or `namePrefix`, optionally scoped with `"whenStacked": true` for PRs not targeting `main`/`master`).
+- `flow` *(optional)* — project-specific PR delivery defaults (models, labels, projects, reviewers, Copilot review effort, native GitHub `Issue.status` IDs).
 
 ## Controls
 
@@ -64,7 +95,8 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 | --- | --- |
 | `Alt+W` | Toggle the right-hand sidebar |
 | `/sidebar [stacks\|epic\|show\|hide\|toggle\|refresh]` | Switch view, control, or refresh the sidebar |
-| `/shepherd [on\|off\|status\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, ETA calibration, and auto-wake |
+| `/shepherd [on\|off\|status\|watch\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, live agent watch overlay, ETA calibration, and auto-wake |
+| `shepherd` LLM tool | `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control` |
 | Header buttons `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
 

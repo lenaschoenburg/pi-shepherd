@@ -112,14 +112,38 @@ export function resolveProjectRoot(cwd: string): string {
 	return path.resolve(cwd);
 }
 
+interface RawHostConfigFile {
+	maxConcurrentLocalSteps?: unknown;
+	defaultBashTimeoutSec?: unknown;
+	pollActiveMs?: unknown;
+	pollQuietMs?: unknown;
+	env?: Record<string, unknown>;
+}
+
+export function getShepherdStateDir(): string {
+	return path.join(os.homedir(), ".pi", "agent", "shepherd");
+}
+
+export function getHostFlowConfigPath(): string {
+	return path.join(getShepherdStateDir(), "host.json");
+}
+
+function getLegacyPrFlowStateDir(): string {
+	return path.join(os.homedir(), ".pi", "agent", "pr-flow");
+}
+
 /**
- * Load declarative flow config from `.pr-flow.json` or `.shepherd.json` (`"flow"` section),
- * inheriting top-level `repo` and `ignoreChecks` from `.shepherd.json` so nothing is duplicated.
+ * Load declarative flow config from `.shepherd.json` (`"flow"` section, with legacy `.pr-flow.json` fallback)
+ * layered over per-machine defaults from `~/.pi/agent/shepherd/host.json` (`maxConcurrentLocalSteps`, `env`, etc.).
  */
-export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
+export function loadProjectFlowConfig(
+	projectRoot: string,
+	options?: { hostConfigPath?: string },
+): ProjectFlowConfig {
+	const hostCfg = readJsonFile<RawHostConfigFile>(options?.hostConfigPath ?? getHostFlowConfigPath());
 	const shepherd = readJsonFile<RawShepherdFile>(path.join(projectRoot, ".shepherd.json"));
 	const standalone = readJsonFile<RawPrFlowFile>(path.join(projectRoot, ".pr-flow.json"));
-	const flow: RawPrFlowFile | undefined = standalone ?? shepherd?.flow;
+	const flow: RawPrFlowFile | undefined = shepherd?.flow ?? standalone;
 
 	const rawPr = flow?.pr;
 	const pr: PrMetadataConfig = {
@@ -159,11 +183,18 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 	};
 
 	const env: Record<string, string> = {};
-	if (flow?.env && typeof flow.env === "object" && !Array.isArray(flow.env)) {
-		for (const [k, v] of Object.entries(flow.env)) {
-			if (typeof v === "string" && k.trim()) env[k.trim()] = v;
+	for (const rawEnv of [hostCfg?.env, flow?.env]) {
+		if (rawEnv && typeof rawEnv === "object" && !Array.isArray(rawEnv)) {
+			for (const [k, v] of Object.entries(rawEnv)) {
+				if (typeof v === "string" && k.trim()) env[k.trim()] = v;
+			}
 		}
 	}
+
+	const hostConcurrent = nonNegativeInt(hostCfg?.maxConcurrentLocalSteps, DEFAULT_CONFIG.maxConcurrentLocalSteps);
+	const hostBashTimeout = nonNegativeInt(hostCfg?.defaultBashTimeoutSec, DEFAULT_CONFIG.defaultBashTimeoutSec);
+	const hostPollActive = positiveInt(hostCfg?.pollActiveMs, DEFAULT_CONFIG.pollActiveMs);
+	const hostPollQuiet = positiveInt(hostCfg?.pollQuietMs, DEFAULT_CONFIG.pollQuietMs);
 
 	return {
 		repo: flow?.repo?.trim() || shepherd?.repo?.trim() || "",
@@ -171,16 +202,10 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		maxReviewRounds: positiveInt(flow?.maxReviewRounds, DEFAULT_CONFIG.maxReviewRounds),
 		maxBotFixRounds: positiveInt(flow?.maxBotFixRounds, DEFAULT_CONFIG.maxBotFixRounds),
 		maxTurnsPerStep: positiveInt(flow?.maxTurnsPerStep, DEFAULT_CONFIG.maxTurnsPerStep),
-		maxConcurrentLocalSteps: nonNegativeInt(
-			flow?.maxConcurrentLocalSteps,
-			DEFAULT_CONFIG.maxConcurrentLocalSteps,
-		),
-		defaultBashTimeoutSec: nonNegativeInt(
-			flow?.defaultBashTimeoutSec,
-			DEFAULT_CONFIG.defaultBashTimeoutSec,
-		),
-		pollActiveMs: positiveInt(flow?.pollActiveMs, DEFAULT_CONFIG.pollActiveMs),
-		pollQuietMs: positiveInt(flow?.pollQuietMs, DEFAULT_CONFIG.pollQuietMs),
+		maxConcurrentLocalSteps: nonNegativeInt(flow?.maxConcurrentLocalSteps, hostConcurrent),
+		defaultBashTimeoutSec: nonNegativeInt(flow?.defaultBashTimeoutSec, hostBashTimeout),
+		pollActiveMs: positiveInt(flow?.pollActiveMs, hostPollActive),
+		pollQuietMs: positiveInt(flow?.pollQuietMs, hostPollQuiet),
 		models,
 		pr,
 		ignoreChecks,
@@ -197,7 +222,7 @@ function nonNegativeInt(value: unknown, fallback: number): number {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
-/** Merge per-flow overrides from `pr_flow({ action: "start", ... })` onto project defaults. */
+/** Merge per-flow overrides from `shepherd({ action: "start", ... })` onto project defaults. */
 export function applyFlowOverrides(
 	base: ProjectFlowConfig,
 	overrides?: FlowStartOverrides,
@@ -235,25 +260,65 @@ export function applyFlowOverrides(
 	};
 }
 
-export function getPrFlowStateDir(): string {
-	return path.join(os.homedir(), ".pi", "agent", "pr-flow");
-}
-
-export function resolveStoragePaths(projectRoot: string): {
+export function resolveStoragePaths(
+	projectRoot: string,
+	options?: { stateDir?: string; legacyDir?: string },
+): {
 	dir: string;
 	dbPath: string;
 	lockPath: string;
 	slug: string;
+	legacyDbPath: string;
+	legacyLockPath: string;
 } {
 	const canonical = path.resolve(projectRoot);
 	const baseName = path.basename(canonical).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project";
 	const hash = crypto.createHash("sha256").update(canonical).digest("hex").slice(0, 12);
 	const slug = `${baseName}-${hash}`;
-	const dir = getPrFlowStateDir();
+	const dir = options?.stateDir ?? getShepherdStateDir();
+	const legacyDir = options?.legacyDir ?? getLegacyPrFlowStateDir();
 	return {
 		dir,
 		slug,
-		dbPath: path.join(dir, `${slug}.sqlite`),
-		lockPath: path.join(dir, `${slug}.lock`),
+		dbPath: path.join(dir, `${slug}.flows.sqlite`),
+		lockPath: path.join(dir, `${slug}.flows.lock`),
+		legacyDbPath: path.join(legacyDir, `${slug}.sqlite`),
+		legacyLockPath: path.join(legacyDir, `${slug}.lock`),
 	};
+}
+
+/**
+ * Migrate a legacy `~/.pi/agent/pr-flow/<slug>.sqlite` store into `~/.pi/agent/shepherd/<slug>.flows.sqlite`
+ * when the unified path does not exist yet and no process holds the legacy lock.
+ */
+export function migrateLegacyFlowStoreIfNeeded(
+	projectRoot: string,
+	options?: { stateDir?: string; legacyDir?: string },
+): boolean {
+	const paths = resolveStoragePaths(projectRoot, options);
+	if (fs.existsSync(paths.dbPath) || !fs.existsSync(paths.legacyDbPath)) {
+		return false;
+	}
+	if (fs.existsSync(paths.legacyLockPath)) {
+		return false;
+	}
+	try {
+		fs.mkdirSync(paths.dir, { recursive: true });
+		fs.renameSync(paths.legacyDbPath, paths.dbPath);
+		for (const suffix of ["-wal", "-shm"]) {
+			const src = `${paths.legacyDbPath}${suffix}`;
+			if (fs.existsSync(src)) {
+				fs.renameSync(src, `${paths.dbPath}${suffix}`);
+			}
+		}
+		const legacyDir = path.dirname(paths.legacyDbPath);
+		try {
+			if (fs.readdirSync(legacyDir).length === 0) fs.rmdirSync(legacyDir);
+		} catch {
+			// Ignore if legacy dir still holds other project archives
+		}
+		return true;
+	} catch {
+		return false;
+	}
 }

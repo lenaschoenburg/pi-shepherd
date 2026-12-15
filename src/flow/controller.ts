@@ -5,14 +5,13 @@
  * Exposes:
  *   - `getActiveFlowViews()` -> projected into shepherd's `[stacks]` & `[epic]` sidebar
  *   - `getOwnedPrNumbers()`  -> suppresses duplicate passive shepherd wakes on flow-owned PRs
- *   - `pr_flow` tool + `/flows` (`/flow`) commands + `/flows watch [id]` live-tail overlay
- *   - Custom `pr-flow-event` message renderer
+ *   - `executeFlowAction()`  -> backs the unified `shepherd` tool (`start`, `inspect`, `reply`, `control`, `status`)
+ *   - `/shepherd watch [id]` live-tail overlay + custom `shepherd-flow-event` message renderer
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import type { CiTimingStats } from "../types.ts";
-import { StringEnum } from "@earendil-works/pi-ai";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -29,16 +28,15 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
 import {
 	applyFlowOverrides,
 	loadProjectFlowConfig,
+	migrateLegacyFlowStoreIfNeeded,
 	resolveProjectRoot,
 	resolveStoragePaths,
 } from "./config.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
-	JUMPABLE_PHASES,
 	isValidJumpPhase,
 	type FlowLedgerState,
 	type FlowSummaryRecord,
@@ -54,9 +52,34 @@ import {
 } from "./workflow.ts";
 
 const WIDGET_KEY = "shepherd-flows";
-const ARMED_ENTRY_TYPE = "pr-flow-armed";
-const WAKE_MESSAGE_TYPE = "pr-flow-event";
+const ARMED_ENTRY_TYPE = "shepherd-flow-armed";
+const LEGACY_ARMED_ENTRY_TYPE = "pr-flow-armed";
+const WAKE_MESSAGE_TYPE = "shepherd-flow-event";
+const LEGACY_WAKE_MESSAGE_TYPE = "pr-flow-event";
 const LIVE_REFRESH_MS = 1_500;
+
+export interface ShepherdFlowActionParams {
+	action: "start" | "inspect" | "reply" | "control" | "status";
+	flowId?: string;
+	title?: string;
+	task?: string;
+	worktree?: string;
+	branch?: string;
+	baseBranch?: string;
+	repo?: string;
+	issue?: number;
+	closesIssue?: boolean;
+	startPhase?: JumpablePhase;
+	prNumber?: number;
+	simplify?: boolean;
+	reviewers?: string[];
+	labels?: string[];
+	message?: string;
+	decision?: "approve" | "revise" | "reply" | "ignore" | "retry";
+	command?: "pause" | "resume" | "jump" | "abort";
+	phase?: JumpablePhase;
+	note?: string;
+}
 
 export interface ActiveFlowView {
 	flowId: string;
@@ -565,7 +588,6 @@ export class FlowController {
 
 	register(): void {
 		this.#registerMessageRenderer();
-		this.#registerTool();
 	}
 
 	getFlowIds(): string[] {
@@ -673,7 +695,7 @@ export class FlowController {
 				this.#armed = false;
 				if (ctx.hasUI) {
 					ctx.ui.notify(
-						`pr-flow stayed off: ${err instanceof Error ? err.message : String(err)}`,
+						`shepherd flows stayed off: ${err instanceof Error ? err.message : String(err)}`,
 						"warning",
 					);
 				}
@@ -700,7 +722,10 @@ export class FlowController {
 	#restoreArmed(ctx: ExtensionContext): boolean {
 		let value = false;
 		for (const entry of ctx.sessionManager.getBranch()) {
-			if (entry.type === "custom" && entry.customType === ARMED_ENTRY_TYPE) {
+			if (
+				entry.type === "custom" &&
+				(entry.customType === ARMED_ENTRY_TYPE || entry.customType === LEGACY_ARMED_ENTRY_TYPE)
+			) {
 				const data = entry.data as { armed?: boolean } | undefined;
 				if (typeof data?.armed === "boolean") value = data.armed;
 			}
@@ -772,7 +797,7 @@ export class FlowController {
 		const summary = `tool ${alert.toolName}${cmdTag} open ${elapsed}, quiet ${idle} (check #${alert.alertCount})`;
 
 		if (ctx.hasUI) {
-			ctx.ui.notify(`⚠ pr_flow ${flow.flowId} (${prTag}): ${summary}`, "warning");
+			ctx.ui.notify(`⚠ shepherd ${flow.flowId} (${prTag}): ${summary}`, "warning");
 		}
 
 		if (
@@ -786,8 +811,8 @@ export class FlowController {
 			this.#agentBusy = true;
 			const tailLine = alert.outputTail ? `\nLast output: ${alert.outputTail}` : "";
 			const body = [
-				`[pr-flow:hung-tool] Flow '${flow.flowId}' (${prTag}, phase=${flow.phase}) has had tool \`${alert.toolName}${cmdTag}\` open for ${elapsed} with no new output for ${idle} (alert #${alert.alertCount}).${tailLine}`,
-				`Inspect with pr_flow({ action: "inspect", id: "${flow.flowId}" }), or intervene with pr_flow({ action: "control", id: "${flow.flowId}", command: "pause" | "jump" | "abort" }) if the test JVM/build is deadlocked.`,
+				`[shepherd:hung-tool] Flow '${flow.flowId}' (${prTag}, phase=${flow.phase}) has had tool \`${alert.toolName}${cmdTag}\` open for ${elapsed} with no new output for ${idle} (alert #${alert.alertCount}).${tailLine}`,
+				`Inspect with shepherd({ action: "inspect", flowId: "${flow.flowId}" }), or intervene with shepherd({ action: "control", flowId: "${flow.flowId}", command: "pause" | "jump" | "abort" }) if the test JVM/build is deadlocked.`,
 			].join("\n");
 			this.#pi.sendMessage(
 				{
@@ -902,10 +927,10 @@ export class FlowController {
 			next.message
 				.split("\n")
 				.map((l) => l.trim())
-				.find((l) => l.length > 0 && !l.startsWith("[pr-flow:")) ??
+				.find((l) => l.length > 0 && !l.startsWith("[shepherd:") && !l.startsWith("[pr-flow:")) ??
 			next.message.split("\n")[0] ??
 			"";
-		const summary = (flow?.pendingAttention?.summary ?? firstLine.replace(/^\[pr-flow:[^\]]+\]\s*/, ""))
+		const summary = (flow?.pendingAttention?.summary ?? firstLine.replace(/^\[(?:shepherd|pr-flow):[^\]]+\]\s*/, ""))
 			.replace(/\s+/g, " ")
 			.trim()
 			.slice(0, 140);
@@ -914,7 +939,7 @@ export class FlowController {
 			{
 				customType: WAKE_MESSAGE_TYPE,
 				content: [
-					`PR Flow Event (id=${next.id}, flow=${next.flowId}, kind=${next.kind}${flow?.prNumber ? `, pr=#${flow.prNumber}` : ""}${flow?.phase ? `, phase=${flow.phase}` : ""}):`,
+					`Shepherd Flow Event (id=${next.id}, flow=${next.flowId}, kind=${next.kind}${flow?.prNumber ? `, pr=#${flow.prNumber}` : ""}${flow?.phase ? `, phase=${flow.phase}` : ""}):`,
 					"",
 					next.message,
 				].join("\n"),
@@ -963,6 +988,7 @@ export class FlowController {
 			return this.#engine;
 		}
 
+		migrateLegacyFlowStoreIfNeeded(this.#projectRoot);
 		const paths = resolveStoragePaths(this.#projectRoot);
 		const models = bridgePiModelRegistry(() => {
 			if (!this.#ctx) throw new Error("No active Pi session context for model registry");
@@ -994,7 +1020,7 @@ export class FlowController {
 					}
 				},
 				onReportError: (msg) => {
-					if (this.#ctx?.hasUI) this.#ctx.ui.notify(`pr-flow: ${msg}`, "warning");
+					if (this.#ctx?.hasUI) this.#ctx.ui.notify(`shepherd: ${msg}`, "warning");
 				},
 				...(this.#hooks.getCiStats ? { getCiStats: this.#hooks.getCiStats } : {}),
 				...(this.#hooks.onCiStatsUpdated ? { onCiStatsUpdated: this.#hooks.onCiStatsUpdated } : {}),
@@ -1036,7 +1062,11 @@ export class FlowController {
 	}
 
 	#registerMessageRenderer(): void {
-		this.#pi.registerMessageRenderer(WAKE_MESSAGE_TYPE, (message, options, theme) => {
+		const renderCard = (
+			message: { content?: unknown; details?: unknown },
+			options: { expanded: boolean },
+			theme: Theme,
+		) => {
 			const details = message.details as
 				| {
 						eventId?: string;
@@ -1091,247 +1121,230 @@ export class FlowController {
 					if (eventKey) this.#expandedEventIds.set(eventKey, next);
 				},
 			});
-		});
+		};
+		this.#pi.registerMessageRenderer(WAKE_MESSAGE_TYPE, renderCard);
+		this.#pi.registerMessageRenderer(LEGACY_WAKE_MESSAGE_TYPE, renderCard);
 	}
 
-	#registerTool(): void {
-		const PrFlowParams = Type.Object({
-			action: StringEnum(["start", "status", "reply", "control", "inspect"] as const, {
-				description:
-					"start: launch a durable PR delivery flow; status: list active/parked flows with live activity; inspect: detailed flow state, live tool/stream output & recent transcript; reply: answer ask_coordinator or approve/revise a parked gate/human feedback; control: pause, resume, jump phase, or abort.",
-			}),
-			id: Type.Optional(Type.String({ description: "Flow ID (optional for start/status/inspect; required for reply/control)." })),
-			title: Type.Optional(Type.String({ description: "PR title (for action='start')." })),
-			task: Type.Optional(Type.String({ description: "Implementation specification / task description (for action='start')." })),
-			worktree: Type.Optional(Type.String({ description: "Absolute or project-relative worktree path (for action='start')." })),
-			branch: Type.Optional(Type.String({ description: "Git branch name in the worktree (for action='start')." })),
-			baseBranch: Type.Optional(Type.String({ description: "Base branch for PR/stack (defaults to config defaultBranch, e.g. 'main')." })),
-			repo: Type.Optional(Type.String({ description: "GitHub repo 'owner/name' (defaults to .shepherd.json / .pr-flow.json)." })),
-			issue: Type.Optional(Type.Number({ description: "Linked GitHub issue number (optional)." })),
-			closesIssue: Type.Optional(
-				Type.Boolean({
-					description: "Use 'Closes #<issue>' instead of 'Relates to #<issue>' in PR body (default false; set true for single-PR fixes).",
-				}),
-			),
-			startPhase: Type.Optional(
-				StringEnum(JUMPABLE_PHASES, {
-					description: "Phase to enter at (defaults to 'implement'; e.g. 'simplify' or 'bot_review_loop' for existing branches/PRs).",
-				}),
-			),
-			prNumber: Type.Optional(Type.Number({ description: "Existing PR number when starting/jumping into a post-PR phase." })),
-			simplify: Type.Optional(Type.Boolean({ description: "Run local simplify+review loop before opening Draft PR (default true)." })),
-			reviewers: Type.Optional(
-				Type.Array(Type.String(), {
-					description: "Override GitHub reviewers for this PR (for action='start' or action='reply' when approving awaiting_ready_ack).",
-				}),
-			),
-			labels: Type.Optional(Type.Array(Type.String(), { description: "Override GitHub labels for this PR." })),
-			message: Type.Optional(Type.String({ description: "Reply text, revision instructions, or custom GitHub reply (for action='reply')." })),
-			decision: Type.Optional(
-				StringEnum(["approve", "revise", "reply", "ignore", "retry"] as const, {
-					description: "Gate decision for action='reply'.",
-				}),
-			),
-			command: Type.Optional(
-				StringEnum(["pause", "resume", "jump", "abort"] as const, {
-					description: "Control command for action='control'.",
-				}),
-			),
-			phase: Type.Optional(StringEnum(JUMPABLE_PHASES, { description: "Target phase when command='jump'." })),
-			note: Type.Optional(Type.String({ description: "Optional guidance carried into a jumped phase." })),
-		});
+	/** Return a formatted flows status block for unified `shepherd status`, or null when empty & unarmed. */
+	async getFlowsStatusSection(ctx: ExtensionContext): Promise<string | null> {
+		this.#ctx = ctx;
+		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		migrateLegacyFlowStoreIfNeeded(this.#projectRoot);
+		const paths = resolveStoragePaths(this.#projectRoot);
+		if (!this.#engine) {
+			if (!fs.existsSync(paths.dbPath)) {
+				return this.#armed
+					? formatStatusReport({ flows: {}, pendingNotifications: [] }, true, paths.dbPath, this.#live)
+					: null;
+			}
+			const tempEng = await this.#ensureOpen(ctx, false);
+			try {
+				const ledger = await tempEng.snapshotLedger();
+				this.#ledger = ledger;
+				this.#renderUi();
+				if (Object.keys(ledger.flows).length === 0 && !this.#armed) return null;
+				return formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live);
+			} finally {
+				if (!this.#armed) await this.#closeEngine();
+			}
+		}
+		await this.#engine.reconcileFaultedFlows();
+		const ledger = await this.#engine.snapshotLedger();
+		this.#ledger = ledger;
+		await this.#refreshLive();
+		if (Object.keys(ledger.flows).length === 0 && !this.#armed) return null;
+		return formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live);
+	}
 
-		this.#pi.registerTool({
-			name: "pr_flow",
-			label: "PR Flow",
-			description:
-				"Hand off single-PR delivery workflows to shepherd's built-in pi-durable engine (multiple concurrent PRs supported, one per worktree; live status displays directly in the shepherd sidebar and duplicate passive shepherd wakes are automatically suppressed).",
-			parameters: PrFlowParams,
-			execute: async (_toolCallId, params, _signal, _onUpdate, ctx) => {
-				this.#ctx = ctx;
-				this.#projectRoot = resolveProjectRoot(ctx.cwd);
-				const paths = resolveStoragePaths(this.#projectRoot);
+	/** Execute durable PR delivery actions (`start`, `inspect`, `reply`, `control`, `status`) for the unified `shepherd` tool. */
+	async executeFlowAction(
+		params: ShepherdFlowActionParams,
+		ctx: ExtensionContext,
+	): Promise<{ content: Array<{ type: "text"; text: string }>; details: unknown }> {
+		this.#ctx = ctx;
+		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		migrateLegacyFlowStoreIfNeeded(this.#projectRoot);
+		const paths = resolveStoragePaths(this.#projectRoot);
 
-				if (params.action === "status") {
-					if (!this.#engine) {
-						if (!fs.existsSync(paths.dbPath)) {
-							return {
-								content: [
-									{ type: "text", text: formatStatusReport({ flows: {}, pendingNotifications: [] }, this.#armed, paths.dbPath, this.#live) },
-								],
-								details: {},
-							};
-						}
-						const tempEng = await this.#ensureOpen(ctx, false);
-						try {
-							const ledger = await tempEng.snapshotLedger();
-							this.#ledger = ledger;
-							this.#renderUi();
-							if (params.id && ledger.flows[params.id]) {
-								const [recent, live] = await Promise.all([
-									tempEng.inspectRecentConversation(params.id, 12),
-									tempEng.getLiveFlowActivity(params.id),
-								]);
-								return {
-									content: [{ type: "text", text: formatSingleFlowDetail(ledger.flows[params.id]!, recent, live) }],
-									details: ledger.flows[params.id]!,
-								};
-							}
-							return {
-								content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live) }],
-								details: { armed: this.#armed, count: Object.keys(ledger.flows).length },
-							};
-						} finally {
-							if (!this.#armed) await this.#closeEngine();
-						}
-					}
-					await this.#engine.reconcileFaultedFlows();
-					const ledger = await this.#engine.snapshotLedger();
+		if (params.action === "status") {
+			if (!this.#engine) {
+				if (!fs.existsSync(paths.dbPath)) {
+					return {
+						content: [
+							{ type: "text", text: formatStatusReport({ flows: {}, pendingNotifications: [] }, this.#armed, paths.dbPath, this.#live) },
+						],
+						details: {},
+					};
+				}
+				const tempEng = await this.#ensureOpen(ctx, false);
+				try {
+					const ledger = await tempEng.snapshotLedger();
 					this.#ledger = ledger;
-					await this.#refreshLive();
-					if (params.id && ledger.flows[params.id]) {
+					this.#renderUi();
+					if (params.flowId && ledger.flows[params.flowId]) {
 						const [recent, live] = await Promise.all([
-							this.#engine.inspectRecentConversation(params.id, 12),
-							this.#engine.getLiveFlowActivity(params.id),
+							tempEng.inspectRecentConversation(params.flowId, 12),
+							tempEng.getLiveFlowActivity(params.flowId),
 						]);
 						return {
-							content: [{ type: "text", text: formatSingleFlowDetail(ledger.flows[params.id]!, recent, live) }],
-							details: ledger.flows[params.id]!,
+							content: [{ type: "text", text: formatSingleFlowDetail(ledger.flows[params.flowId]!, recent, live) }],
+							details: ledger.flows[params.flowId]!,
 						};
 					}
 					return {
 						content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live) }],
 						details: { armed: this.#armed, count: Object.keys(ledger.flows).length },
 					};
+				} finally {
+					if (!this.#armed) await this.#closeEngine();
 				}
+			}
+			await this.#engine.reconcileFaultedFlows();
+			const ledger = await this.#engine.snapshotLedger();
+			this.#ledger = ledger;
+			await this.#refreshLive();
+			if (params.flowId && ledger.flows[params.flowId]) {
+				const [recent, live] = await Promise.all([
+					this.#engine.inspectRecentConversation(params.flowId, 12),
+					this.#engine.getLiveFlowActivity(params.flowId),
+				]);
+				return {
+					content: [{ type: "text", text: formatSingleFlowDetail(ledger.flows[params.flowId]!, recent, live) }],
+					details: ledger.flows[params.flowId]!,
+				};
+			}
+			return {
+				content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live) }],
+				details: { armed: this.#armed, count: Object.keys(ledger.flows).length },
+			};
+		}
 
-				if (params.action === "inspect") {
-					const eng = await this.#ensureOpen(ctx, this.#armed);
-					const ledger = await eng.snapshotLedger();
-					const flowId = this.#pickDefaultFlowId(ledger, params.id);
-					if (!flowId || !ledger.flows[flowId]) {
-						throw new Error(params.id ? `Unknown flow "${params.id}"` : "No flows found to inspect");
-					}
-					const [recent, live] = await Promise.all([
-						eng.inspectRecentConversation(flowId, 20),
-						eng.getLiveFlowActivity(flowId),
-					]);
-					return {
-						content: [{ type: "text", text: formatSingleFlowDetail(ledger.flows[flowId]!, recent, live) }],
-						details: ledger.flows[flowId]!,
-					};
-				}
+		if (params.action === "inspect") {
+			const eng = await this.#ensureOpen(ctx, this.#armed);
+			const ledger = await eng.snapshotLedger();
+			const flowId = this.#pickDefaultFlowId(ledger, params.flowId);
+			if (!flowId || !ledger.flows[flowId]) {
+				throw new Error(params.flowId ? `Unknown flow "${params.flowId}"` : "No flows found to inspect");
+			}
+			const [recent, live] = await Promise.all([
+				eng.inspectRecentConversation(flowId, 20),
+				eng.getLiveFlowActivity(flowId),
+			]);
+			return {
+				content: [{ type: "text", text: formatSingleFlowDetail(ledger.flows[flowId]!, recent, live) }],
+				details: ledger.flows[flowId]!,
+			};
+		}
 
-				if (params.action === "start") {
-					if (!params.branch) throw new Error("action='start' requires 'branch'");
-					if (!params.worktree) throw new Error("action='start' requires 'worktree'");
-					const startPhase: JumpablePhase = params.startPhase ?? "implement";
-					if (startPhase === "implement" && !params.task) {
-						throw new Error("action='start' with startPhase='implement' requires 'task'");
-					}
+		if (params.action === "start") {
+			if (!params.branch) throw new Error("action='start' requires 'branch'");
+			if (!params.worktree) throw new Error("action='start' requires 'worktree'");
+			const startPhase: JumpablePhase = params.startPhase ?? "implement";
+			if (startPhase === "implement" && !params.task) {
+				throw new Error("action='start' with startPhase='implement' requires 'task'");
+			}
 
-					const cfg = loadProjectFlowConfig(this.#projectRoot);
-					const repo = params.repo?.trim() || cfg.repo;
-					if (!repo) {
-						throw new Error("Missing GitHub repo: pass 'repo' or configure .shepherd.json / .pr-flow.json");
-					}
+			const cfg = loadProjectFlowConfig(this.#projectRoot);
+			const repo = params.repo?.trim() || cfg.repo;
+			if (!repo) {
+				throw new Error("Missing GitHub repo: pass 'repo' or configure .shepherd.json");
+			}
 
-					const absWorktree = path.isAbsolute(params.worktree)
-						? params.worktree
-						: path.resolve(this.#projectRoot, params.worktree);
-					if (!fs.existsSync(absWorktree)) {
-						throw new Error(`Worktree path does not exist: ${absWorktree}`);
-					}
+			const absWorktree = path.isAbsolute(params.worktree)
+				? params.worktree
+				: path.resolve(this.#projectRoot, params.worktree);
+			if (!fs.existsSync(absWorktree)) {
+				throw new Error(`Worktree path does not exist: ${absWorktree}`);
+			}
 
-					const merged = applyFlowOverrides(cfg, {
-						reviewers: params.reviewers,
-						labels: params.labels,
-						simplify: params.simplify,
-					});
+			const merged = applyFlowOverrides(cfg, {
+				reviewers: params.reviewers,
+				labels: params.labels,
+				simplify: params.simplify,
+			});
 
-					const flowId = params.id?.trim() || slugifyFlowId(params.branch, params.issue);
-					const input: PRDeliveryInput = {
-						flowId,
-						title: params.title?.trim() || `${params.branch}`,
-						task: params.task?.trim() || params.title?.trim() || `Deliver PR for ${params.branch}`,
-						worktree: absWorktree,
-						branch: params.branch.trim(),
-						baseBranch: params.baseBranch?.trim() || cfg.defaultBranch,
-						defaultBranch: cfg.defaultBranch,
-						repo,
-						projectRoot: this.#projectRoot,
-						...(params.issue !== undefined ? { issueNumber: params.issue } : {}),
-						...(params.closesIssue !== undefined ? { closesIssue: params.closesIssue } : {}),
-						startPhase,
-						...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
-						simplify: merged.simplify,
-						maxReviewRounds: merged.maxReviewRounds,
-						maxBotFixRounds: cfg.maxBotFixRounds,
-						maxTurnsPerStep: cfg.maxTurnsPerStep,
-						pollActiveMs: cfg.pollActiveMs,
-						pollQuietMs: cfg.pollQuietMs,
-						models: merged.models,
-						prConfig: merged.pr,
-						ignoreChecks: cfg.ignoreChecks,
-						hooks: cfg.hooks,
-					};
+			const flowId = params.flowId?.trim() || slugifyFlowId(params.branch, params.issue);
+			const input: PRDeliveryInput = {
+				flowId,
+				title: params.title?.trim() || `${params.branch}`,
+				task: params.task?.trim() || params.title?.trim() || `Deliver PR for ${params.branch}`,
+				worktree: absWorktree,
+				branch: params.branch.trim(),
+				baseBranch: params.baseBranch?.trim() || cfg.defaultBranch,
+				defaultBranch: cfg.defaultBranch,
+				repo,
+				projectRoot: this.#projectRoot,
+				...(params.issue !== undefined ? { issueNumber: params.issue } : {}),
+				...(params.closesIssue !== undefined ? { closesIssue: params.closesIssue } : {}),
+				startPhase,
+				...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
+				simplify: merged.simplify,
+				maxReviewRounds: merged.maxReviewRounds,
+				maxBotFixRounds: cfg.maxBotFixRounds,
+				maxTurnsPerStep: cfg.maxTurnsPerStep,
+				pollActiveMs: cfg.pollActiveMs,
+				pollQuietMs: cfg.pollQuietMs,
+				models: merged.models,
+				prConfig: merged.pr,
+				ignoreChecks: cfg.ignoreChecks,
+				hooks: cfg.hooks,
+			};
 
-					this.#persistArmed(true);
-					const eng = await this.#ensureOpen(ctx, true);
-					const record = await eng.startFlow(input);
-					this.#syncLiveTimer();
-					this.#hooks.onStateChanged();
-					return {
-						content: [
-							{
-								type: "text",
-								text: [
-									`Started durable PR flow "${record.flowId}" (task #${record.taskId}) at phase \`${record.phase}\`.`,
-									`Worktree: ${record.worktree} | Branch: ${record.branch} -> ${record.baseBranch}`,
-									`Live progress shows in the shepherd sidebar & above-editor widget (or /shepherd watch ${record.flowId}). Return control — you'll wake on escalations, the Ready-for-Review gate, substantial human feedback, or merge.`,
-								].join("\n"),
-							},
-						],
-						details: record,
-					};
-				}
+			this.#persistArmed(true);
+			const eng = await this.#ensureOpen(ctx, true);
+			const record = await eng.startFlow(input);
+			this.#syncLiveTimer();
+			this.#hooks.onStateChanged();
+			return {
+				content: [
+					{
+						type: "text",
+						text: [
+							`Started durable PR flow "${record.flowId}" (task #${record.taskId}) at phase \`${record.phase}\`.`,
+							`Worktree: ${record.worktree} | Branch: ${record.branch} -> ${record.baseBranch}`,
+							`Live progress shows in the shepherd sidebar & above-editor widget (or /shepherd watch ${record.flowId}). Return control — you'll wake on escalations, the Ready-for-Review gate, substantial human feedback, or merge.`,
+						].join("\n"),
+					},
+				],
+				details: record,
+			};
+		}
 
-				if (params.action === "reply") {
-					if (!params.id) throw new Error("action='reply' requires 'id'");
-					this.#persistArmed(true);
-					const eng = await this.#ensureOpen(ctx, true);
-					const msg = await eng.replyFlow({
-						flowId: params.id,
-						message: params.message,
-						decision: params.decision,
-						reviewers: params.reviewers,
-					});
-					return { content: [{ type: "text", text: `[shepherd:${params.id}] ${msg}` }], details: { ok: true } };
-				}
+		if (params.action === "reply") {
+			if (!params.flowId) throw new Error("action='reply' requires 'flowId'");
+			this.#persistArmed(true);
+			const eng = await this.#ensureOpen(ctx, true);
+			const msg = await eng.replyFlow({
+				flowId: params.flowId,
+				message: params.message,
+				decision: params.decision,
+				reviewers: params.reviewers,
+			});
+			return { content: [{ type: "text", text: `[shepherd:${params.flowId}] ${msg}` }], details: { ok: true } };
+		}
 
-				if (params.action === "control") {
-					if (!params.id || !params.command) {
-						throw new Error("action='control' requires 'id' and 'command'");
-					}
-					const eng = await this.#ensureOpen(
-						ctx,
-						this.#armed || params.command === "resume" || params.command === "jump",
-					);
-					if (params.command === "resume" || params.command === "jump") {
-						this.#persistArmed(true);
-					}
-					const msg = await eng.controlFlow({
-						flowId: params.id,
-						command: params.command,
-						phase: params.phase,
-						prNumber: params.prNumber,
-						note: params.note,
-					});
-					return { content: [{ type: "text", text: `[shepherd:${params.id}] ${msg}` }], details: { ok: true } };
-				}
+		if (params.action === "control") {
+			if (!params.flowId || !params.command) {
+				throw new Error("action='control' requires 'flowId' and 'command'");
+			}
+			const eng = await this.#ensureOpen(
+				ctx,
+				this.#armed || params.command === "resume" || params.command === "jump",
+			);
+			if (params.command === "resume" || params.command === "jump") {
+				this.#persistArmed(true);
+			}
+			const msg = await eng.controlFlow({
+				flowId: params.flowId,
+				command: params.command,
+				phase: params.phase,
+				prNumber: params.prNumber,
+				note: params.note,
+			});
+			return { content: [{ type: "text", text: `[shepherd:${params.flowId}] ${msg}` }], details: { ok: true } };
+		}
 
-				throw new Error(`Unsupported pr_flow action: ${String(params.action)}`);
-			},
-		});
+		throw new Error(`Unsupported shepherd flow action: ${String(params.action)}`);
 	}
 }

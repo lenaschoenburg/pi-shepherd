@@ -166,7 +166,7 @@ const BLOCKING_WAIT_CMD_RE =
 export function assertNoBlockingWaitCommand(command: string): void {
 	if (BLOCKING_WAIT_CMD_RE.test(command)) {
 		throw new Error(
-			"Blocking CI/GitHub wait commands (gh event listen / gh run watch / gh pr checks --watch) are disallowed in pr_flow sub-agents. Finish the step (use BOT_FIX_VERDICT: WAIT_CI if a workflow is still running) so bot_review_loop polls CI without holding the local build slot.",
+			"Blocking CI/GitHub wait commands (gh event listen / gh run watch / gh pr checks --watch) are disallowed in shepherd sub-agents. Finish the step (use BOT_FIX_VERDICT: WAIT_CI if a workflow is still running) so bot_review_loop polls CI without holding the local build slot.",
 		);
 	}
 }
@@ -395,12 +395,12 @@ function createAskCoordinatorExtension(
 					flowId,
 					kind: "attention",
 					message: [
-						`[pr-flow:${flowId}] Sub-agent in phase \`${phase}\` needs Coordinator help:`,
+						`[shepherd:${flowId}] Sub-agent in phase \`${phase}\` needs Coordinator help:`,
 						"",
 						`Question: ${args.question}`,
 						args.context ? `Context: ${args.context}` : "",
 						"",
-						`Reply with: pr_flow({ action: "reply", id: "${flowId}", message: "..." })`,
+						`Reply with: shepherd({ action: "reply", flowId: "${flowId}", message: "..." })`,
 					]
 						.filter(Boolean)
 						.join("\n"),
@@ -1207,9 +1207,9 @@ export function createPRDeliveryTask(params: {
 						error: msg,
 						retryPhase: loopPhase,
 						notificationText: [
-							`[pr-flow:${input.flowId}] Failed to poll PR #${cp.prNumber} (${input.repo}) ${nextErrs} times in a row:`,
+							`[shepherd:${input.flowId}] Failed to poll PR #${cp.prNumber} (${input.repo}) ${nextErrs} times in a row:`,
 							shortMsg,
-							`Reply with \`pr_flow({ action: "reply", id: "${input.flowId}", decision: "retry" })\` once connectivity/GitHub recovers.`,
+							`Reply with \`shepherd({ action: "reply", flowId: "${input.flowId}", decision: "retry" })\` once connectivity/GitHub recovers.`,
 						].join("\n"),
 					},
 				);
@@ -1283,8 +1283,8 @@ export function createPRDeliveryTask(params: {
 					error: msg,
 					retryPhase,
 					notificationText: [
-						`[pr-flow:${task.input.flowId}] Unexpected error in phase \`${phaseName}\`: ${shortMsg}`,
-						`The flow is safely parked (not faulted). Reply with \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "retry" })\` or jump phases via \`pr_flow({ action: "control", ... })\`.`,
+						`[shepherd:${task.input.flowId}] Unexpected error in phase \`${phaseName}\`: ${shortMsg}`,
+						`The flow is safely parked (not faulted). Reply with \`shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "retry" })\` or jump phases via \`shepherd({ action: "control", flowId: "${task.input.flowId}", ... })\`.`,
 					].join("\n"),
 				});
 			}
@@ -1458,8 +1458,8 @@ export function createPRDeliveryTask(params: {
 						error: reason,
 						retryPhase: fallbackPhase,
 						notificationText: [
-							`[pr-flow:${task.input.flowId}] Step \`${step}\` did not finish cleanly: ${reason}`,
-							`Reply with \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "retry", message: "optional guidance" })\` or jump phases via \`pr_flow({ action: "control", ... })\`.`,
+							`[shepherd:${task.input.flowId}] Step \`${step}\` did not finish cleanly: ${reason}`,
+							`Reply with \`shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "retry", message: "optional guidance" })\` or jump phases via \`shepherd({ action: "control", flowId: "${task.input.flowId}", ... })\`.`,
 						].join("\n"),
 					});
 					return;
@@ -1572,7 +1572,7 @@ export function createPRDeliveryTask(params: {
 						summary: `Reviewer still requested changes after ${cp.reviewRound}/${task.input.maxReviewRounds} rounds:\n\n${parsed.summary}`,
 						retryPhase: "open_draft",
 						notificationText: [
-							`[pr-flow:${task.input.flowId}] Pre-PR review still has findings after ${cp.reviewRound} rounds:`,
+							`[shepherd:${task.input.flowId}] Pre-PR review still has findings after ${cp.reviewRound} rounds:`,
 							"",
 							parsed.summary.slice(0, 4_000),
 							"",
@@ -1634,13 +1634,13 @@ export function createPRDeliveryTask(params: {
 							statusLine: `Draft PR #${cp.prNumber ?? "?"} clean${descNote} — awaiting your Ready-for-Review gate`,
 							summary: `Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is green${descNote}.`,
 							notificationText: [
-								`[pr-flow:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} is ready for your Ready-for-Human-Review gate${descNote}!`,
+								`[shepherd:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} is ready for your Ready-for-Human-Review gate${descNote}!`,
 								`URL: ${cp.prUrl ?? ""}`,
 								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
 								`Diff stat:\n${diffStat}`,
 								"",
-								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
-								`Or request tweaks first: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "revise", message: "..." })`,
+								`Approve to mark Ready & assign reviewers: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
+								`Or request tweaks first: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "revise", message: "..." })`,
 							].join("\n"),
 						},
 					);
@@ -1734,7 +1734,7 @@ export function createPRDeliveryTask(params: {
 								summary: `ci_triage diagnosed an unrelated upstream CI flake on Draft PR #${cleanBase.prNumber ?? "?"} (${sha.slice(0, 7) || "?"}): ${triaged.summary.slice(0, 500)}`,
 								retryPhase: "bot_review_loop",
 								notificationText: [
-									`[pr-flow:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit an unrelated CI flake (triaged read-only without holding build slot):`,
+									`[shepherd:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit an unrelated CI flake (triaged read-only without holding build slot):`,
 									"",
 									triaged.summary.slice(0, 4_000),
 									"",
@@ -1755,7 +1755,7 @@ export function createPRDeliveryTask(params: {
 							summary: `Reached maxBotFixRounds (${task.input.maxBotFixRounds}) on Draft PR #${cleanBase.prNumber ?? "?"}. Diagnosis: ${triaged.summary.slice(0, 400)}`,
 							retryPhase: "bot_review_loop",
 							notificationText: [
-								`[pr-flow:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
+								`[shepherd:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
 								"",
 								triaged.summary.slice(0, 3_000),
 								"",
@@ -1882,7 +1882,7 @@ export function createPRDeliveryTask(params: {
 								summary: `bot_fix diagnosed an unrelated upstream CI flake on Draft PR #${cp.prNumber ?? "?"} (${sha.slice(0, 7) || "?"}): ${answerText.slice(0, 500)}`,
 								retryPhase: "bot_review_loop",
 								notificationText: [
-									`[pr-flow:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) hit an unrelated CI flake:`,
+									`[shepherd:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) hit an unrelated CI flake:`,
 									"",
 									answerText.slice(0, 4_000),
 									"",
@@ -1962,7 +1962,7 @@ export function createPRDeliveryTask(params: {
 						pendingFeedback: feedback,
 						retryPhase: "human_review_loop",
 						notificationText: [
-							`[pr-flow:${task.input.flowId}] Substantial human feedback on PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) — parked (nothing posted to GitHub):`,
+							`[shepherd:${task.input.flowId}] Substantial human feedback on PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) — parked (nothing posted to GitHub):`,
 							"",
 							"Summary:",
 							triaged.summary,
@@ -1970,7 +1970,7 @@ export function createPRDeliveryTask(params: {
 							"Proposed draft reply:",
 							triaged.draftReply || "(none drafted)",
 							"",
-							`Reply with \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "reply" | "revise" | "ignore", message: "..." })\`.`,
+							`Reply with \`shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "reply" | "revise" | "ignore", message: "..." })\`.`,
 						].join("\n"),
 					});
 				}
@@ -2209,7 +2209,7 @@ export function createPRDeliveryTask(params: {
 							summary: `Reached maxBotFixRounds (${task.input.maxBotFixRounds}) on Draft PR #${snapshot.number}. Failing checks: ${checks.failedChecks.map((c) => c.name).join(", ") || "none"}. Open bot items: ${botFeedback.length}.`,
 							retryPhase: "bot_review_loop",
 							notificationText: [
-								`[pr-flow:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
+								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
 								checks.failedChecks.length
 									? `Failing checks: ${checks.failedChecks.map((c) => c.name).join(", ")}`
 									: "",
@@ -2305,13 +2305,13 @@ export function createPRDeliveryTask(params: {
 							statusLine: `Draft PR #${snapshot.number} clean — awaiting your Ready-for-Review gate`,
 							summary: `Draft PR #${snapshot.number} (${snapshot.url}) is green: local simplify/review passed, CI green (${checks.totalChecks} checks), ${copilotEffort === false ? "Copilot disabled" : `Copilot ${copilotEffort} clean`}.`,
 							notificationText: [
-								`[pr-flow:${task.input.flowId}] Draft PR #${snapshot.number} is ready for your Ready-for-Human-Review gate!`,
+								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} is ready for your Ready-for-Human-Review gate!`,
 								`URL: ${snapshot.url}`,
 								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
 								`Diff stat:\n${diffStat}`,
 								"",
-								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
-								`Or request tweaks first: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "revise", message: "..." })`,
+								`Approve to mark Ready & assign reviewers: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
+								`Or request tweaks first: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "revise", message: "..." })`,
 							].join("\n"),
 						},
 					);
@@ -2343,7 +2343,7 @@ export function createPRDeliveryTask(params: {
 							summary: `CI is still failing on Draft PR #${snapshot.number} (${snapshot.headRefOid.slice(0, 7)}) after bot_fix ran with no new commit or rerun in flight: ${failedNames || "unknown"}.`,
 							retryPhase: "bot_review_loop",
 							notificationText: [
-								`[pr-flow:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) is still red after bot_fix ran on ${snapshot.headRefOid.slice(0, 7)} (no new commit or rerun in flight).`,
+								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) is still red after bot_fix ran on ${snapshot.headRefOid.slice(0, 7)} (no new commit or rerun in flight).`,
 								`Failing checks: ${failedNames || "unknown"}`,
 								cp.lastSummary ? `Last bot_fix note: ${cp.lastSummary.slice(0, 400)}` : "",
 								`Reply with \`decision: "revise"\` (e.g. rerun failed jobs or apply fix), \`decision: "retry"\` (re-check after manual rerun), or \`decision: "approve"\` (proceed to Ready gate anyway).`,
@@ -2419,7 +2419,7 @@ export function createPRDeliveryTask(params: {
 							kind: "ready_for_human_gate",
 							statusLine: `PR #${cp.prNumber ?? "?"} awaiting your Ready-for-Review gate`,
 							summary: cp.pendingSummary ?? `PR #${cp.prNumber ?? "?"} is waiting for your Ready-for-Review approval.`,
-							notificationText: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is waiting at the Ready-for-Review gate. Approve via \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve" })\`.`,
+							notificationText: `[shepherd:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is waiting at the Ready-for-Review gate. Approve via \`shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "approve" })\`.`,
 						});
 						return;
 					}
@@ -2895,7 +2895,7 @@ export function createPRDeliveryTask(params: {
 								kind: "ready_for_human_gate",
 								statusLine: `PR #${cp.prNumber ?? "?"} awaiting your Ready-for-Review gate`,
 								summary: `Override approved on PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) — ready for your Ready-for-Human-Review gate.`,
-								notificationText: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} moved to Ready-for-Review gate. Approve with \`decision: "approve"\` or request tweaks with \`decision: "revise"\`.`,
+								notificationText: `[shepherd:${task.input.flowId}] PR #${cp.prNumber ?? "?"} moved to Ready-for-Review gate. Approve with \`decision: "approve"\` or request tweaks with \`decision: "revise"\`.`,
 							},
 						);
 						return;
@@ -3058,7 +3058,7 @@ export function createPRDeliveryTask(params: {
 						id: `done-${task.input.flowId}-${runtime.now()}`,
 						flowId: task.input.flowId,
 						kind: "done",
-						message: `[pr-flow:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is MERGED! Total LLM cost: $${flow.totalCostUsd.toFixed(2)}${breakdown ? ` (${breakdown})` : ""}.`,
+						message: `[shepherd:${task.input.flowId}] PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is MERGED! Total LLM cost: $${flow.totalCostUsd.toFixed(2)}${breakdown ? ` (${breakdown})` : ""}.`,
 						createdAt: runtime.now(),
 					});
 					return {
@@ -3761,8 +3761,8 @@ export class PrFlowEngine {
 							flowId: f.flowId,
 							kind: "error",
 							message: [
-								`[pr-flow:${f.flowId}] Durable task #${f.taskId}${f.prNumber ? ` (PR #${f.prNumber})` : ""} faulted during \`${prevPhase}\`: ${shortReason}`,
-								`You can re-attach cleanly with \`pr_flow({ action: "start", worktree: "${f.worktree}", branch: "${f.branch}", baseBranch: "${f.baseBranch}", title: "${f.title.replace(/"/g, '\\"')}", task: "...", startPhase: "${f.prNumber ? "bot_review_loop" : "implement"}"${f.prNumber ? `, prNumber: ${f.prNumber}` : ""} })\`.`,
+								`[shepherd:${f.flowId}] Durable task #${f.taskId}${f.prNumber ? ` (PR #${f.prNumber})` : ""} faulted during \`${prevPhase}\`: ${shortReason}`,
+								`You can re-attach cleanly with \`shepherd({ action: "start", worktree: "${f.worktree}", branch: "${f.branch}", baseBranch: "${f.baseBranch}", title: "${f.title.replace(/"/g, '\\"')}", task: "...", startPhase: "${f.prNumber ? "bot_review_loop" : "implement"}"${f.prNumber ? `, prNumber: ${f.prNumber}` : ""} })\`.`,
 							].join("\n"),
 							createdAt: now,
 						});
@@ -4065,7 +4065,7 @@ export function acquirePidLock(lockPath: string): void {
 				const raw = JSON.parse(fs.readFileSync(lockPath, "utf8")) as { pid?: number };
 				if (typeof raw.pid === "number" && raw.pid !== process.pid && isPidAlive(raw.pid)) {
 					throw new Error(
-						`pr-flow runner is already active in another Pi session (PID ${raw.pid}). Run /flow off there first.`,
+						`shepherd flow runner is already active in another Pi session (PID ${raw.pid}). Run /shepherd off there first.`,
 					);
 				}
 				if (raw.pid === process.pid) return;
@@ -4080,7 +4080,7 @@ export function acquirePidLock(lockPath: string): void {
 			}
 		}
 	}
-	throw new Error(`Could not acquire pr-flow lock at ${lockPath}`);
+	throw new Error(`Could not acquire shepherd flow lock at ${lockPath}`);
 }
 
 export function releasePidLock(lockPath: string): void {

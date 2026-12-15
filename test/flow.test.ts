@@ -12,7 +12,12 @@ import {
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { applyFlowOverrides, loadProjectFlowConfig } from "../src/flow/config.ts";
+import {
+	applyFlowOverrides,
+	loadProjectFlowConfig,
+	migrateLegacyFlowStoreIfNeeded,
+	resolveStoragePaths,
+} from "../src/flow/config.ts";
 import {
 	appendPendingWorkflowSuites,
 	classifyActorKind,
@@ -2907,6 +2912,68 @@ describe("prompt & config papercut guards", () => {
 			assert.equal(triagePoll, 3, "ci_triage must wait until all non-ignored IN_PROGRESS checks settle");
 		} finally {
 			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("unifies .shepherd.json flow block with host.json defaults and migrates legacy pr-flow SQLite store", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-unify-"));
+		const projectDir = path.join(tmpDir, "proj");
+		const stateDir = path.join(tmpDir, "shepherd-state");
+		const legacyDir = path.join(tmpDir, "pr-flow-state");
+		const hostPath = path.join(stateDir, "host.json");
+		fs.mkdirSync(projectDir, { recursive: true });
+		fs.mkdirSync(stateDir, { recursive: true });
+		fs.mkdirSync(legacyDir, { recursive: true });
+
+		try {
+			fs.writeFileSync(
+				hostPath,
+				JSON.stringify({
+					maxConcurrentLocalSteps: 3,
+					defaultBashTimeoutSec: 720,
+					env: { JAVA_HOME: "/opt/java-25", HOST_FLAG: "1" },
+				}),
+			);
+			fs.writeFileSync(
+				path.join(projectDir, ".shepherd.json"),
+				JSON.stringify({
+					repo: "org/repo",
+					ignoreChecks: [{ namePrefix: "license/snyk" }],
+					flow: {
+						maxReviewRounds: 4,
+						env: { PROJ_FLAG: "yes" },
+						pr: { labels: ["component/zeebe"], trimAutoReviewers: true },
+					},
+				}),
+			);
+
+			const cfg = loadProjectFlowConfig(projectDir, { hostConfigPath: hostPath });
+			assert.equal(cfg.repo, "org/repo");
+			assert.equal(cfg.maxConcurrentLocalSteps, 3);
+			assert.equal(cfg.defaultBashTimeoutSec, 720);
+			assert.equal(cfg.maxReviewRounds, 4);
+			assert.deepEqual(cfg.env, { JAVA_HOME: "/opt/java-25", HOST_FLAG: "1", PROJ_FLAG: "yes" });
+			assert.deepEqual(cfg.ignoreChecks, [{ namePrefix: "license/snyk" }]);
+			assert.deepEqual(cfg.pr.labels, ["component/zeebe"]);
+
+			// Legacy SQLite migration -> ~/.pi/agent/shepherd/<slug>.flows.sqlite
+			const paths = resolveStoragePaths(projectDir, { stateDir, legacyDir });
+			fs.writeFileSync(paths.legacyDbPath, "sqlite-bytes");
+			fs.writeFileSync(`${paths.legacyDbPath}-wal`, "wal-bytes");
+
+			// Must refuse migration while legacy lock is present
+			fs.writeFileSync(paths.legacyLockPath, JSON.stringify({ pid: process.pid }));
+			assert.equal(migrateLegacyFlowStoreIfNeeded(projectDir, { stateDir, legacyDir }), false);
+			assert.equal(fs.existsSync(paths.dbPath), false);
+
+			// Once unlocked, migrates DB + WAL cleanly and removes empty legacy dir
+			fs.unlinkSync(paths.legacyLockPath);
+			assert.equal(migrateLegacyFlowStoreIfNeeded(projectDir, { stateDir, legacyDir }), true);
+			assert.equal(fs.readFileSync(paths.dbPath, "utf8"), "sqlite-bytes");
+			assert.equal(fs.readFileSync(`${paths.dbPath}-wal`, "utf8"), "wal-bytes");
+			assert.equal(fs.existsSync(legacyDir), false);
+		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});

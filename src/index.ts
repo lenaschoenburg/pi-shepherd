@@ -10,8 +10,8 @@
  *     at a time when `auto` is armed.
  *
  * Surface area:
- *   Tool:      shepherd ({ action: "status" | "watch" | "done" | "park", ... })
- *   Commands:  /shepherd [on | off | epic | refresh | show | hide | #pr ...]
+ *   Tool:      shepherd ({ action: "status" | "watch" | "done" | "park" | "start" | "inspect" | "reply" | "control", ... })
+ *   Commands:  /shepherd [on | off | status | watch | epic | refresh | show | hide | #pr ...]
  *              /sidebar [show | hide | toggle | refresh]
  *   Shortcut:  Alt+W (toggle sidebar)
  */
@@ -43,6 +43,7 @@ import {
 } from "./diff.ts";
 import { fetchEpicTopology, selectEpicWatchPrNumbers } from "./epic.ts";
 import { FlowController } from "./flow/controller.ts";
+import { JUMPABLE_PHASES } from "./flow/types.ts";
 import {
 	buildFooterBadge,
 	buildWidgetLines,
@@ -147,24 +148,25 @@ function truncateToolText(text: string): string {
 	return `${t.content}\n\n[Output truncated: showing ${t.outputLines} of ${t.totalLines} lines]`;
 }
 
-const prBacklogSchema = Type.Object({
-	action: StringEnum(["status", "watch", "done", "park"] as const, {
+const shepherdToolSchema = Type.Object({
+	action: StringEnum(["status", "watch", "done", "park", "start", "inspect", "reply", "control"] as const, {
 		description:
-			"status: inspect watched PRs & backlog; watch: add/remove PRs or toggle auto-wake; done: mark item handled; park: park item in needs_you for user ack",
+			"Monitoring/backlog: status (watched PRs, backlog & active flows), watch (add/remove PRs or toggle auto-wake), done (mark backlog item handled), park (park backlog item in needs_you). Durable PR delivery flows: start (launch single-PR flow), inspect (detailed flow state & transcript), reply (answer ask_coordinator or approve/revise parked gate), control (pause/resume/jump/abort).",
 	}),
+	// --- Monitoring / backlog ---
 	prs: Type.Optional(
 		Type.Array(Type.Integer({ minimum: 1 }), {
 			description: "PR numbers to watch (or unwatch when remove=true)",
 		})
 	),
-	repo: Type.Optional(Type.String({ description: "GitHub repo as 'owner/name' (defaults to project repo)" })),
+	repo: Type.Optional(Type.String({ description: "GitHub repo as 'owner/name' (defaults to .shepherd.json / project repo)" })),
 	epic: Type.Optional(
 		Type.Boolean({
 			description: "With action='watch': subscribe to all open PRs in the current epic (.shepherd.json) or your open PRs",
 		})
 	),
 	remove: Type.Optional(Type.Boolean({ description: "With action='watch': unsubscribe the specified `prs`" })),
-	armed: Type.Optional(Type.Boolean({ description: "With action='watch': enable (true) or pause (false) idle auto-wake" })),
+	armed: Type.Optional(Type.Boolean({ description: "With action='watch': enable (true) or pause (false) idle auto-wake & in-process flow runner" })),
 	onGreen: Type.Optional(
 		Type.Union([Type.Boolean(), Type.String()], {
 			description:
@@ -182,11 +184,49 @@ const prBacklogSchema = Type.Object({
 			description: "Backlog item ID for action='done', 'park', or inspecting full details (incl. draftReply) with action='status'",
 		})
 	),
-	note: Type.Optional(Type.String({ description: "Short resolution note for action='done'" })),
+	note: Type.Optional(Type.String({ description: "Short resolution note for action='done', or optional guidance carried into a jumped phase for action='control'" })),
 	summary: Type.Optional(Type.String({ description: "Concise summary of the question/tradeoff for action='park'" })),
 	draftReply: Type.Optional(Type.String({ description: "Proposed GitHub reply or action plan for action='park'" })),
 	poll: Type.Optional(Type.Boolean({ description: "With action='status': poll GitHub live before returning status" })),
 	includeDone: Type.Optional(Type.Boolean({ description: "With action='status': include recently completed items" })),
+	// --- Durable PR delivery flows ---
+	flowId: Type.Optional(Type.String({ description: "Durable flow ID (optional for start/status/inspect; required for reply/control)" })),
+	title: Type.Optional(Type.String({ description: "PR title (for action='start')" })),
+	task: Type.Optional(Type.String({ description: "Implementation problem statement / invariants (for action='start')" })),
+	worktree: Type.Optional(Type.String({ description: "Absolute or project-relative worktree path (for action='start')" })),
+	branch: Type.Optional(Type.String({ description: "Git branch name in the worktree (for action='start')" })),
+	baseBranch: Type.Optional(Type.String({ description: "Base branch for PR/stack (defaults to config defaultBranch, e.g. 'main')" })),
+	issue: Type.Optional(Type.Number({ description: "Linked GitHub issue number (optional, for action='start')" })),
+	closesIssue: Type.Optional(
+		Type.Boolean({
+			description: "Use 'Closes #<issue>' instead of 'Relates to #<issue>' in PR body (default false; set true for single-PR fixes)",
+		})
+	),
+	startPhase: Type.Optional(
+		StringEnum(JUMPABLE_PHASES, {
+			description: "Phase to enter at (defaults to 'implement'; e.g. 'simplify' or 'bot_review_loop' for existing branches/PRs)",
+		})
+	),
+	prNumber: Type.Optional(Type.Number({ description: "Existing PR number when starting/jumping into a post-PR phase" })),
+	simplify: Type.Optional(Type.Boolean({ description: "Run local simplify+review loop before opening Draft PR (default true)" })),
+	reviewers: Type.Optional(
+		Type.Array(Type.String(), {
+			description: "Override GitHub reviewers for this PR (for action='start' or action='reply' when approving awaiting_ready_ack)",
+		})
+	),
+	labels: Type.Optional(Type.Array(Type.String(), { description: "Override GitHub labels for this PR (for action='start')" })),
+	message: Type.Optional(Type.String({ description: "Reply text, revision instructions, or custom GitHub reply (for action='reply')" })),
+	decision: Type.Optional(
+		StringEnum(["approve", "revise", "reply", "ignore", "retry"] as const, {
+			description: "Gate decision for action='reply'",
+		})
+	),
+	command: Type.Optional(
+		StringEnum(["pause", "resume", "jump", "abort"] as const, {
+			description: "Control command for action='control'",
+		})
+	),
+	phase: Type.Optional(StringEnum(JUMPABLE_PHASES, { description: "Target phase when command='jump'" })),
 });
 
 export default function shepherdExtension(pi: ExtensionAPI) {
@@ -1046,19 +1086,41 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		name: "shepherd",
 		label: "Shepherd",
 		description:
-			"Subscribe to GitHub PR reviews, comments, approvals, CI failures, merge-queue ejections, and one-shot CI-green triggers with native idle auto-wake (status, watch, done, park). Subscribe with armed:true and return control — never write bash sleep/poll loops.",
-		promptSnippet: "Monitor GitHub epic PRs/reviews/CI/merge-queue events and manage the auto-waking shepherd backlog",
+			"Unified GitHub PR shepherd: monitor reviews, CI, merge-queue ETAs, and idle auto-wake backlog (status, watch, done, park) AND run durable single-PR delivery workflows in-process (start, inspect, reply, control). Arm with watch(armed:true) or launch a flow with start, then return control — never write bash sleep/poll loops.",
+		promptSnippet: "Monitor GitHub epic PRs/reviews/CI/merge-queue events and run durable single-PR delivery flows",
 		promptGuidelines: [
 			"Use shepherd({ action: 'watch', prs: [...], armed: true }) (or epic: true) whenever asked to monitor PRs, wait for CI/reviews/merge queue, or run a follow-up once green (onGreen: true or a short follow-up note) — then return control; the extension polls in the background while Pi is idle and wakes this session automatically. Never write bash sleep/for polling loops.",
+			"Use shepherd({ action: 'start', worktree, branch, title, task, ... }) to hand off repeatable single-PR delivery (implement -> simplify/review -> Draft PR -> CI/Copilot loop -> Ready gate -> human review loop -> merge), and inspect/reply/control with flowId.",
 			"When woken by a shepherd event: auto-handle bot reviews/comments (or mark done if purely informational), clear CI failures, merge-queue ejections, simple human nits, and the PR author's own review comments, then call shepherd({ action: 'done', id, note }); park substantial human design/scope discussions via shepherd({ action: 'park', id, summary, draftReply }) without posting a reply to GitHub.",
 		],
 		executionMode: "sequential",
-		parameters: prBacklogSchema,
+		parameters: shepherdToolSchema,
 
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			activeCtx = ctx;
 
+			if (
+				params.action === "start" ||
+				params.action === "inspect" ||
+				params.action === "reply" ||
+				params.action === "control"
+			) {
+				if (params.action === "start") {
+					armed = true;
+					persistArmedMode();
+				}
+				const res = await flowController.executeFlowAction(params, ctx);
+				renderUI(ctx);
+				if (params.action === "start") {
+					scheduleNextPoll(generation);
+				}
+				return res;
+			}
+
 			if (params.action === "status") {
+				if (params.flowId) {
+					return flowController.executeFlowAction({ action: "status", flowId: params.flowId }, ctx);
+				}
 				if (params.poll) {
 					await pollNow(ctx, { silent: true, signal });
 				} else {
@@ -1081,11 +1143,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						details: { action: "status", id: item.id, prNumber: item.prNumber, status: item.status },
 					};
 				}
-				const text = truncateToolText(
-					formatStatusReport(store, cachedWorktrees, armed, dispatchedIds, {
-						includeDone: params.includeDone,
-					})
-				);
+				const backlogReport = formatStatusReport(store, cachedWorktrees, armed, dispatchedIds, {
+					includeDone: params.includeDone,
+				});
+				const flowSection = await flowController.getFlowsStatusSection(ctx);
+				const combined = flowSection ? `${backlogReport}\n\n---\n\n${flowSection}` : backlogReport;
+				const text = truncateToolText(combined);
 				return {
 					content: [{ type: "text", text }],
 					details: {
@@ -1094,6 +1157,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						watched: Object.keys(store.watchedPrs).length,
 						open: store.items.filter((i) => i.status === "open").length,
 						needsYou: store.items.filter((i) => i.status === "needs_you").length,
+						activeFlows: flowController.getActiveFlowViews().length,
 					},
 				};
 			}
@@ -1511,7 +1575,9 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					store = reloadStoreFromDisk(store);
 					cachedWorktrees = await discoverWorktrees(exec, projectRoot);
 				}
-				const text = formatStatusReport(store, cachedWorktrees, armed, dispatchedIds, { includeDone });
+				const backlogText = formatStatusReport(store, cachedWorktrees, armed, dispatchedIds, { includeDone });
+				const flowSection = await flowController.getFlowsStatusSection(ctx);
+				const text = flowSection ? `${backlogText}\n\n---\n\n${flowSection}` : backlogText;
 				pi.sendMessage(
 					{
 						customType: STATUS_MESSAGE_TYPE,
