@@ -65,6 +65,7 @@ import {
 	evaluateIdleNap,
 	fetchSentinelStatus,
 	getLatestUserPtyInputAtMs,
+	isActiveFlowWorking,
 	loadSentinelHostConfig,
 	requestSentinelNap,
 } from "./sentinel/client.ts";
@@ -304,15 +305,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		},
 		onStateChanged: () => {
 			renderUI(activeCtx);
-			const workingNow = flowController
-				.getActiveFlowViews()
-				.some(
-					(f) =>
-						f.live.isWorking ||
-						f.waitingForLocalSlot ||
-						f.phase === "open_draft" ||
-						f.phase === "ready_for_human"
-				);
+			const workingNow = flowController.getActiveFlowViews().some(isActiveFlowWorking);
 			if (workingNow) {
 				hadWorkingFlows = true;
 				lastShepherdActivityMs = Date.now();
@@ -407,9 +400,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const refs: FlowPrRef[] = [];
 		for (const f of flowController.getActiveFlowViews()) {
 			if (!f.prNumber) continue;
+			const statusText = `${f.badgeText} ${f.detail ?? ""}`;
 			const pendingCi =
 				(f.phase === "bot_review_loop" || f.phase === "human_review_loop") &&
-				Boolean(f.summary && /pending|waiting|ci|in progress/i.test(f.summary));
+				/pending|waiting|ci|in progress/i.test(statusText);
 			refs.push({
 				repo,
 				number: f.prNumber,

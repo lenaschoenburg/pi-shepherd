@@ -7,7 +7,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import { getHostFlowConfigPath } from "../flow/config.ts";
-import type { ActiveFlowView } from "../flow/types.ts";
+import type { ActiveFlowView } from "../flow/controller.ts";
 import type { NapRequest, SentinelHostConfig, SentinelState, SleepMode } from "./types.ts";
 
 export function loadSentinelHostConfig(hostConfigPath = getHostFlowConfigPath()): SentinelHostConfig | null {
@@ -56,6 +56,15 @@ export interface NapSafetyCheck {
 	blockers: string[];
 }
 
+export function isActiveFlowWorking(f: ActiveFlowView): boolean {
+	return (
+		f.state === "working" ||
+		f.phase === "wait_local_slot" ||
+		f.phase === "open_draft" ||
+		f.phase === "ready_for_human"
+	);
+}
+
 /**
  * Verify it is safe to put the build VM to sleep:
  * - No active LLM or local build steps in any durable flow
@@ -66,9 +75,7 @@ export async function checkLocalSafetyForNap(options: {
 }): Promise<NapSafetyCheck> {
 	const blockers: string[] = [];
 
-	const working = options.activeFlows.filter(
-		(f) => f.live.isWorking || f.waitingForLocalSlot || f.phase === "open_draft" || f.phase === "ready_for_human"
-	);
+	const working = options.activeFlows.filter(isActiveFlowWorking);
 	const hasActiveFlowWork = working.length > 0;
 	if (hasActiveFlowWork) {
 		blockers.push(

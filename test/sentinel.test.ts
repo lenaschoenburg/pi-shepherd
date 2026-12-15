@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createInitialWatermark } from "../src/diff.ts";
 import type { ExecFn } from "../src/github.ts";
-import { evaluateIdleNap } from "../src/sentinel/client.ts";
+import { checkLocalSafetyForNap, evaluateIdleNap, isActiveFlowWorking } from "../src/sentinel/client.ts";
 import type { GcpClient } from "../src/sentinel/gcp.ts";
 import { SentinelDaemon } from "../src/sentinel/server.ts";
 import { parseWakeAtMs, type GcpVmStatus, type NapRequest, type SleepMode } from "../src/sentinel/types.ts";
@@ -414,4 +414,43 @@ test("evaluateIdleNap disarms on active work, arms for exact remainder across sh
 		}).action,
 		"nap"
 	);
+});
+
+test("isActiveFlowWorking and checkLocalSafetyForNap inspect real ActiveFlowView shape cleanly", async () => {
+	const parked = {
+		flowId: "f-parked",
+		title: "PR #73658",
+		branch: "b1",
+		baseBranch: "main",
+		prNumber: 73658,
+		phase: "awaiting_ready_ack",
+		state: "attention" as const,
+		badgeText: "⚠ ready_for_human_gate",
+		costUsd: 1.2,
+	};
+	const working = {
+		...parked,
+		flowId: "f-working",
+		prNumber: 73301,
+		phase: "implement",
+		state: "working" as const,
+		badgeText: "implementing",
+	};
+	const queued = {
+		...parked,
+		flowId: "f-queued",
+		prNumber: 73302,
+		phase: "wait_local_slot",
+		state: "waiting" as const,
+		badgeText: "queued",
+	};
+
+	assert.equal(isActiveFlowWorking(parked), false);
+	assert.equal(isActiveFlowWorking(working), true);
+	assert.equal(isActiveFlowWorking(queued), true);
+
+	const resWorking = await checkLocalSafetyForNap({ activeFlows: [parked, working] });
+	assert.equal(resWorking.hasActiveFlowWork, true);
+	assert.equal(resWorking.safe, false);
+	assert.ok(resWorking.blockers.some((b) => b.includes("#73301")));
 });
