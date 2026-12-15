@@ -79,6 +79,14 @@ export interface CheckItemSnapshot {
 	runCreatedAt?: string;
 }
 
+export interface MergeQueuePeerSnapshot {
+	position: number;
+	prNumber?: number;
+	state: string;
+	headCommitOid?: string;
+	checks: CheckItemSnapshot[];
+}
+
 export interface MergeQueueEntrySnapshot {
 	position: number;
 	state: string;
@@ -86,6 +94,8 @@ export interface MergeQueueEntrySnapshot {
 	estimatedTimeToMergeSec?: number;
 	headCommitOid?: string;
 	checks: CheckItemSnapshot[];
+	/** Live peer entries currently in the same merge queue (used to model parallel speculative batches). */
+	peers?: MergeQueuePeerSnapshot[];
 }
 
 export interface EtaEstimate {
@@ -95,6 +105,8 @@ export interface EtaEstimate {
 	waitingForRunner?: boolean;
 	bottleneck?: string;
 	queuePosition?: number;
+	/** Position of an earlier merge-queue entry that already has a failing check (likely queue reset). */
+	aheadFailingPosition?: number;
 }
 
 export interface DurationStat {
@@ -102,6 +114,38 @@ export interface DurationStat {
 	highMs: number;
 	samples: number;
 	updatedAt: number;
+}
+
+export interface ActiveEtaPrediction {
+	kind: "ci" | "mq";
+	prNumber: number;
+	predictedAt: number;
+	predictedEtaAt: number;
+	predictedRemMs: number;
+	bottleneck?: string;
+	position?: number;
+}
+
+export interface EtaFeedbackSample {
+	kind: "ci" | "mq";
+	prNumber: number;
+	predictedMs: number;
+	actualMs: number;
+	/** Signed error: `predictedMs - actualMs` (positive = overestimated, negative = underestimated). */
+	errorMs: number;
+	at: number;
+	bottleneck?: string;
+	position?: number;
+	bad: boolean;
+}
+
+export interface EtaCalibrationBucket {
+	samples: number;
+	maeMs: number;
+	biasMs: number;
+	/** Bounded EMA of `actual / predicted` used to gently self-correct systematic bias. */
+	scaleFactor: number;
+	badCount: number;
 }
 
 export interface CiTimingStats {
@@ -113,6 +157,14 @@ export interface CiTimingStats {
 	mergeQueuePerPosition: Record<string, DurationStat>;
 	seenSamples: string[];
 	queuedSince: Record<string, number>;
+	/** Active in-flight ETA predictions awaiting completion so we can measure real accuracy. */
+	activePredictions?: Record<string, ActiveEtaPrediction>;
+	/** Rolling calibration accuracy buckets + recent prediction outcomes (feedback loop). */
+	calibration?: {
+		ci?: EtaCalibrationBucket;
+		mq?: EtaCalibrationBucket;
+		recent: EtaFeedbackSample[];
+	};
 }
 
 export interface PrSnapshot {

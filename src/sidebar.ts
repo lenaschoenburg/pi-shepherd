@@ -304,7 +304,11 @@ export class WorkSidebarPanel implements Component {
 		if (pr.inMergeQueue) {
 			const posPart = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
 			const etaPart = pr.mergeQueueEta ? ` · ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
-			details.push(th.fg("warning", `in merge queue${posPart}${etaPart}`));
+			const aheadWarn =
+				pr.mergeQueueEta?.aheadFailingPosition !== undefined
+					? ` ${th.fg("error", `(⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing)`)}`
+					: "";
+			details.push(`${th.fg("warning", `in merge queue${posPart}${etaPart}`)}${aheadWarn}`);
 		} else if (pr.checkState === "pending" && pr.ciEta) {
 			const qPart = pr.ciEta.waitingForRunner ? " (queued)" : "";
 			details.push(th.fg("dim", `CI ${formatEtaCountdown(pr.ciEta.etaAt)}${qPart}`));

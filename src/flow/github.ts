@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { MergeQueueEntrySnapshot } from "../types.ts";
+import type { MergeQueueEntrySnapshot, MergeQueuePeerSnapshot } from "../types.ts";
 import type { CopilotEffort, IgnoreCheckRule, PrMetadataConfig } from "./types.ts";
 
 export interface ExecResult {
@@ -475,6 +475,42 @@ query($owner: String!, $name: String!, $number: Int!) {
                   state
                   targetUrl
                   createdAt
+                }
+              }
+            }
+          }
+        }
+        mergeQueue {
+          entries(first: 10) {
+            nodes {
+              position
+              state
+              pullRequest { number }
+              headCommit {
+                oid
+                statusCheckRollup {
+                  contexts(first: 100) {
+                    nodes {
+                      ... on CheckRun {
+                        name
+                        status
+                        conclusion
+                        detailsUrl
+                        startedAt
+                        completedAt
+                        checkSuite {
+                          createdAt
+                          workflowRun { createdAt workflow { name } }
+                        }
+                      }
+                      ... on StatusContext {
+                        context
+                        state
+                        targetUrl
+                        createdAt
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -956,6 +992,27 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 			}));
 
 			const mqRaw = pr.mergeQueueEntry;
+			const toCheckSnaps = (nodes: readonly any[] | undefined) =>
+				parseCheckContextNodes(nodes).map((item) => ({
+					kind: "check_run" as const,
+					name: item.name,
+					workflowName: item.workflow,
+					status: item.status || "COMPLETED",
+					conclusion: item.conclusion || null,
+					detailsUrl: item.url,
+					startedAt: item.startedAt,
+					completedAt: item.completedAt,
+					runCreatedAt: item.runCreatedAt,
+				}));
+			const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw?.mergeQueue?.entries?.nodes ?? [])
+				.filter((p: any) => Boolean(p && typeof p.position === "number"))
+				.map((p: any) => ({
+					position: Number(p.position),
+					prNumber: typeof p.pullRequest?.number === "number" ? Number(p.pullRequest.number) : undefined,
+					state: String(p.state ?? "QUEUED"),
+					headCommitOid: typeof p.headCommit?.oid === "string" ? p.headCommit.oid : undefined,
+					checks: toCheckSnaps(p.headCommit?.statusCheckRollup?.contexts?.nodes),
+				}));
 			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw?.id
 				? {
 						position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
@@ -964,17 +1021,8 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 						estimatedTimeToMergeSec:
 							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
 						headCommitOid: typeof mqRaw.headCommit?.oid === "string" ? mqRaw.headCommit.oid : undefined,
-						checks: parseCheckContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes).map((item) => ({
-							kind: "check_run" as const,
-							name: item.name,
-							workflowName: item.workflow,
-							status: item.status || "COMPLETED",
-							conclusion: item.conclusion || null,
-							detailsUrl: item.url,
-							startedAt: item.startedAt,
-							completedAt: item.completedAt,
-							runCreatedAt: item.runCreatedAt,
-						})),
+						checks: toCheckSnaps(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
+						...(mqPeers.length > 0 ? { peers: mqPeers } : {}),
 					}
 				: undefined;
 

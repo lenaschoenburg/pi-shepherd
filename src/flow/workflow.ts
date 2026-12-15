@@ -713,14 +713,22 @@ export function createPRDeliveryTask(params: {
 		if (!getCiStats) return { ciEtaTag: "", mqTag: "" };
 		const stats = getCiStats();
 		const checkSnaps = toCheckSnapshots(snapshot.checks);
-		recordCheckObservations(stats, snapshot.headRefOid, checkSnaps, now);
-		if (snapshot.mergeQueueEntry && snapshot.mergeQueueEntry.checks.length > 0) {
-			recordCheckObservations(
-				stats,
-				snapshot.mergeQueueEntry.headCommitOid ?? `mq-${repo}-${snapshot.number}`,
-				snapshot.mergeQueueEntry.checks,
-				now,
-			);
+		recordCheckObservations(stats, snapshot.headRefOid, checkSnaps, now, { scope: "pr" });
+		if (snapshot.mergeQueueEntry) {
+			if (snapshot.mergeQueueEntry.checks.length > 0) {
+				recordCheckObservations(
+					stats,
+					snapshot.mergeQueueEntry.headCommitOid ?? `mq-${repo}-${snapshot.number}`,
+					snapshot.mergeQueueEntry.checks,
+					now,
+					{ scope: "mq" },
+				);
+			}
+			for (const peer of snapshot.mergeQueueEntry.peers ?? []) {
+				if (peer.checks.length > 0 && peer.headCommitOid && peer.headCommitOid !== snapshot.mergeQueueEntry.headCommitOid) {
+					recordCheckObservations(stats, peer.headCommitOid, peer.checks, now, { scope: "mq" });
+				}
+			}
 		}
 		onCiStatsUpdated?.();
 		const ciEta = estimateCiEta(stats, snapshot.headRefOid, checkSnaps, {
@@ -741,8 +749,10 @@ export function createPRDeliveryTask(params: {
 			snapshot.mergeQueueEntry?.position && snapshot.mergeQueueEntry.position > 1
 				? ` #${snapshot.mergeQueueEntry.position}`
 				: "";
+		const mqAheadWarn =
+			mqEta?.aheadFailingPosition !== undefined ? ` (⚠ #${mqEta.aheadFailingPosition} failing)` : "";
 		const mqTag = snapshot.inMergeQueue
-			? `${mqPos}${mqEta ? ` · ${formatEtaCountdown(mqEta.etaAt, now)}` : ""}`
+			? `${mqPos}${mqEta ? ` · ${formatEtaCountdown(mqEta.etaAt, now)}` : ""}${mqAheadWarn}`
 			: "";
 		return { ciEtaTag, mqTag };
 	}

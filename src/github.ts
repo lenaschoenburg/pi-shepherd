@@ -8,6 +8,7 @@ import type {
 	CheckItemSnapshot,
 	IssueCommentSnapshot,
 	MergeQueueEntrySnapshot,
+	MergeQueuePeerSnapshot,
 	PrSnapshot,
 	ReviewSnapshot,
 	ReviewThreadSnapshot,
@@ -71,6 +72,43 @@ fragment PrFields on PullRequest {
               state
               targetUrl
               createdAt
+            }
+          }
+        }
+      }
+    }
+    mergeQueue {
+      entries(first: 10) {
+        nodes {
+          position
+          state
+          pullRequest { number }
+          headCommit {
+            oid
+            statusCheckRollup {
+              contexts(first: 100) {
+                nodes {
+                  __typename
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    startedAt
+                    completedAt
+                    checkSuite {
+                      createdAt
+                      workflowRun { createdAt workflow { name } }
+                    }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                    createdAt
+                  }
+                }
+              }
             }
           }
         }
@@ -193,6 +231,20 @@ interface RawContextNode {
 	createdAt?: string;
 }
 
+interface RawMergeQueuePeer {
+	position?: number;
+	state?: string;
+	pullRequest?: { number?: number } | null;
+	headCommit?: {
+		oid?: string;
+		statusCheckRollup?: {
+			contexts?: {
+				nodes?: RawContextNode[];
+			};
+		} | null;
+	} | null;
+}
+
 interface RawMergeQueueEntry {
 	position?: number;
 	state?: string;
@@ -204,6 +256,11 @@ interface RawMergeQueueEntry {
 			contexts?: {
 				nodes?: RawContextNode[];
 			};
+		} | null;
+	} | null;
+	mergeQueue?: {
+		entries?: {
+			nodes?: RawMergeQueuePeer[];
 		} | null;
 	} | null;
 }
@@ -549,6 +606,15 @@ ${PR_FIELDS_FRAGMENT}`;
 				raw.state === "MERGED" ? "MERGED" : raw.state === "CLOSED" ? "CLOSED" : "OPEN";
 
 			const mqRaw = raw.mergeQueueEntry;
+			const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw?.mergeQueue?.entries?.nodes ?? [])
+				.filter((p): p is RawMergeQueuePeer => Boolean(p && typeof p.position === "number"))
+				.map((p) => ({
+					position: p.position!,
+					prNumber: typeof p.pullRequest?.number === "number" ? p.pullRequest.number : undefined,
+					state: p.state ?? "QUEUED",
+					headCommitOid: p.headCommit?.oid ?? undefined,
+					checks: parseContextNodes(p.headCommit?.statusCheckRollup?.contexts?.nodes),
+				}));
 			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw
 				? {
 						position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
@@ -558,6 +624,7 @@ ${PR_FIELDS_FRAGMENT}`;
 							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
 						headCommitOid: mqRaw.headCommit?.oid ?? undefined,
 						checks: parseContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
+						...(mqPeers.length > 0 ? { peers: mqPeers } : {}),
 					}
 				: undefined;
 

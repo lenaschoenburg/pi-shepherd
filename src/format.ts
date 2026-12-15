@@ -3,7 +3,7 @@
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { formatEtaCountdown } from "./ci-eta.ts";
+import { formatEtaCalibrationSummary, formatEtaCountdown } from "./ci-eta.ts";
 import { resolveWorktreeForBranch } from "./diff.ts";
 import type { BacklogItem, WatchStore, WorktreeInfo, WorktreeResolution } from "./types.ts";
 
@@ -199,7 +199,11 @@ export function formatStatusReport(
 			const draftTag = pr.isDraft ? " [draft]" : "";
 			const mqPos = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
 			const mqEta = pr.mergeQueueEta ? ` ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
-			const queueTag = pr.inMergeQueue ? ` [merge queue${mqPos}${mqEta}]` : "";
+			const mqAheadWarn =
+				pr.mergeQueueEta?.aheadFailingPosition !== undefined
+					? ` ⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing`
+					: "";
+			const queueTag = pr.inMergeQueue ? ` [merge queue${mqPos}${mqEta}${mqAheadWarn}]` : "";
 			const ciEtaPart = pr.ciEta
 				? ` ${formatEtaCountdown(pr.ciEta.etaAt)}${pr.ciEta.waitingForRunner ? " queued" : ""}${pr.ciEta.bottleneck ? ` · ${pr.ciEta.bottleneck}` : ""}`
 				: "";
@@ -259,6 +263,11 @@ export function formatStatusReport(
 			const note = item.resolutionNote ? ` — ${item.resolutionNote}` : "";
 			lines.push(`- #${item.id} [PR #${item.prNumber}] ${item.summary}${note}`);
 		}
+	}
+
+	const calLines = formatEtaCalibrationSummary(store.ciStats);
+	if (calLines.length > 0) {
+		lines.push("", ...calLines);
 	}
 
 	return lines.join("\n");

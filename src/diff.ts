@@ -6,11 +6,14 @@
  */
 
 import {
+	dropEtaPrediction,
 	ensureCiTimingStats,
 	estimateCiEta,
 	estimateMergeQueueEta,
 	recordCheckObservations,
 	recordMergeQueueCompletion,
+	settleEtaPrediction,
+	trackEtaPrediction,
 } from "./ci-eta.ts";
 import {
 	prKey,
@@ -482,18 +485,28 @@ export function applyPollSnapshots(
 		const watched = store.watchedPrs[key];
 		if (!watched) continue;
 
-		// Continuously learn job runtimes, runner queue waits, and workflow wall-clock totals from every poll
-		recordCheckObservations(ciStats, snap.headRefOid, snap.checks, now);
-		if (snap.mergeQueueEntry && snap.mergeQueueEntry.checks.length > 0) {
-			recordCheckObservations(
-				ciStats,
-				snap.mergeQueueEntry.headCommitOid ?? `mq-${snap.repo}-${snap.number}`,
-				snap.mergeQueueEntry.checks,
-				now
-			);
+		// Continuously learn job runtimes, runner queue waits, and scoped workflow wall-clock totals from every poll
+		recordCheckObservations(ciStats, snap.headRefOid, snap.checks, now, { scope: "pr" });
+		if (snap.mergeQueueEntry) {
+			if (snap.mergeQueueEntry.checks.length > 0) {
+				recordCheckObservations(
+					ciStats,
+					snap.mergeQueueEntry.headCommitOid ?? `mq-${snap.repo}-${snap.number}`,
+					snap.mergeQueueEntry.checks,
+					now,
+					{ scope: "mq" }
+				);
+			}
+			for (const peer of snap.mergeQueueEntry.peers ?? []) {
+				if (peer.checks.length > 0 && peer.headCommitOid && peer.headCommitOid !== snap.mergeQueueEntry.headCommitOid) {
+					recordCheckObservations(ciStats, peer.headCommitOid, peer.checks, now, { scope: "mq" });
+				}
+			}
 		}
 
 		const wasInMergeQueue = Boolean(watched.inMergeQueue || watched.watermark?.isInMergeQueue);
+		const priorMqEnqueuedAt = watched.mergeQueueEnqueuedAt;
+		const wasCiPending = Boolean(watched.lastRollupPending);
 
 		// Keep PR metadata fresh
 		watched.title = snap.title;
@@ -512,11 +525,26 @@ export function applyPollSnapshots(
 					ciStats,
 					snap.repo,
 					snap.baseRefName,
-					watched.mergeQueueEnqueuedAt,
+					priorMqEnqueuedAt,
 					watched.mergeQueueInitialPosition ?? watched.mergeQueuePosition,
 					now
 				);
+				if (priorMqEnqueuedAt) {
+					const settled = settleEtaPrediction(
+						ciStats,
+						`mq:${snap.repo}#${snap.number}@${priorMqEnqueuedAt}`,
+						now
+					);
+					if (settled?.bad) {
+						result.quietNotifications.push(
+							`⚠ ETA miss on PR #${snap.number} [mq${settled.position ? ` #${settled.position}` : ""}]: predicted ~${Math.round(settled.predictedMs / 60_000)}m, actual ~${Math.round(settled.actualMs / 60_000)}m`
+						);
+					}
+				}
+			} else if (priorMqEnqueuedAt) {
+				dropEtaPrediction(ciStats, `mq:${snap.repo}#${snap.number}@${priorMqEnqueuedAt}`);
 			}
+			dropEtaPrediction(ciStats, `ci:${snap.repo}#${snap.number}@${snap.headRefOid}`);
 			for (const item of store.items) {
 				if (item.repo === snap.repo && item.prNumber === snap.number && item.status !== "done") {
 					item.status = "done";
@@ -555,6 +583,14 @@ export function applyPollSnapshots(
 							ignoreChecks,
 						})
 					: undefined;
+			if (watched.ciEta) {
+				trackEtaPrediction(ciStats, `ci:${snap.repo}#${snap.number}@${snap.headRefOid}`, {
+					kind: "ci",
+					prNumber: snap.number,
+					eta: watched.ciEta,
+					now,
+				});
+			}
 			if (watched.inMergeQueue) {
 				watched.mergeQueuePosition = snap.mergeQueueEntry?.position ?? 1;
 				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry?.enqueuedAt ?? new Date(now).toISOString();
@@ -566,6 +602,12 @@ export function applyPollSnapshots(
 					snap.mergeQueueEntry,
 					{ now, enqueuedAtFallback: watched.mergeQueueEnqueuedAt, ignoreChecks }
 				);
+				trackEtaPrediction(ciStats, `mq:${snap.repo}#${snap.number}@${watched.mergeQueueEnqueuedAt}`, {
+					kind: "mq",
+					prNumber: snap.number,
+					eta: watched.mergeQueueEta,
+					now,
+				});
 			} else {
 				watched.mergeQueuePosition = undefined;
 				watched.mergeQueueEnqueuedAt = undefined;
@@ -588,6 +630,7 @@ export function applyPollSnapshots(
 
 		// 2. Head SHA changed -> supersede stale CI items and reset SHA-bound failure state
 		if (wm.headRefOid !== snap.headRefOid) {
+			dropEtaPrediction(ciStats, `ci:${snap.repo}#${snap.number}@${wm.headRefOid}`);
 			for (const item of store.items) {
 				if (
 					item.repo === snap.repo &&
@@ -879,7 +922,16 @@ export function applyPollSnapshots(
 				snap.mergeQueueEntry,
 				{ now, enqueuedAtFallback: watched.mergeQueueEnqueuedAt, ignoreChecks }
 			);
+			trackEtaPrediction(ciStats, `mq:${snap.repo}#${snap.number}@${watched.mergeQueueEnqueuedAt}`, {
+				kind: "mq",
+				prNumber: snap.number,
+				eta: watched.mergeQueueEta,
+				now,
+			});
 		} else {
+			if (priorMqEnqueuedAt) {
+				dropEtaPrediction(ciStats, `mq:${snap.repo}#${snap.number}@${priorMqEnqueuedAt}`);
+			}
 			watched.mergeQueuePosition = undefined;
 			watched.mergeQueueEnqueuedAt = undefined;
 			watched.mergeQueueInitialPosition = undefined;
@@ -903,6 +955,26 @@ export function applyPollSnapshots(
 						ignoreChecks,
 					})
 				: undefined;
+		const ciPredKey = `ci:${snap.repo}#${snap.number}@${snap.headRefOid}`;
+		if (watched.ciEta) {
+			trackEtaPrediction(ciStats, ciPredKey, {
+				kind: "ci",
+				prNumber: snap.number,
+				eta: watched.ciEta,
+				now,
+			});
+		} else if (wasCiPending && classified.pendingCount === 0) {
+			if (classified.failures.length === 0 && classified.passedCount > 0) {
+				const settled = settleEtaPrediction(ciStats, ciPredKey, now);
+				if (settled?.bad) {
+					result.quietNotifications.push(
+						`⚠ ETA miss on PR #${snap.number} [ci]: predicted ~${Math.round(settled.predictedMs / 60_000)}m, actual ~${Math.round(settled.actualMs / 60_000)}m`
+					);
+				}
+			} else {
+				dropEtaPrediction(ciStats, ciPredKey);
+			}
+		}
 
 		if (wm.seenFailedChecksSha !== snap.headRefOid) {
 			wm.seenFailedChecksSha = snap.headRefOid;

@@ -4,12 +4,15 @@ import {
 	createEmptyCiTimingStats,
 	estimateCiEta,
 	estimateMergeQueueEta,
+	formatEtaCalibrationSummary,
 	formatEtaCountdown,
 	makeJobFamilyKey,
 	makeJobKey,
 	normalizeJobBaseName,
 	recordCheckObservations,
 	recordMergeQueueCompletion,
+	settleEtaPrediction,
+	trackEtaPrediction,
 } from "../src/ci-eta.ts";
 import { applyPollSnapshots } from "../src/diff.ts";
 import { createEmptyStore } from "../src/store.ts";
@@ -268,33 +271,117 @@ describe("ci-eta — empirical CI & merge queue ETA estimator", () => {
 		assert.equal(pos1.queuePosition, 1);
 		assert.equal(Math.round((pos1.etaAt - now) / 60_000), 6); // 5m + 30s finalize
 
-		// 2. Position #3: speculative checks only need 5m, but GH estimates 18m ahead -> max(5.5m, 18m) = 18m!
-		const pos3 = estimateMergeQueueEta(
+		// 2. Position #4 in a 4-way parallel speculative batch (just like camunda/camunda):
+		//    All 4 entries started together with ~5m remaining; GitHub linearly claims 38m!
+		//    Our estimator ignores GitHub's bogus 38m and models parallel completion (~7m total).
+		const makePeer = (pos: number, startedSecAgo: number) => ({
+			position: pos,
+			prNumber: 73400 + pos,
+			state: "AWAITING_CHECKS",
+			headCommitOid: `mq-sha-${pos}`,
+			checks: [
+				{
+					kind: "check_run" as const,
+					name: "Java Checks",
+					workflowName: "CI",
+					status: "IN_PROGRESS",
+					conclusion: null,
+					startedAt: iso(now, -startedSecAgo),
+				},
+			],
+		});
+		const parallelPeers = [makePeer(1, 180), makePeer(2, 180), makePeer(3, 180), makePeer(4, 180)];
+		const pos4 = estimateMergeQueueEta(
 			stats,
 			"org/repo",
 			"main",
 			{
-				position: 3,
+				position: 4,
 				state: "AWAITING_CHECKS",
 				enqueuedAt: iso(now, -180),
-				estimatedTimeToMergeSec: 1_080, // 18m
-				headCommitOid: "mq-sha-3",
-				checks: [
-					{
-						kind: "check_run",
-						name: "Java Checks",
-						workflowName: "CI",
-						status: "IN_PROGRESS",
-						conclusion: null,
-						startedAt: iso(now, -180),
-					},
-				],
+				estimatedTimeToMergeSec: 2_280, // GH bogus 38m
+				headCommitOid: "mq-sha-4",
+				checks: parallelPeers[3]!.checks,
+				peers: parallelPeers,
 			},
 			{ now }
 		);
-		assert.ok(pos3);
-		assert.equal(pos3.queuePosition, 3);
-		assert.equal(Math.round((pos3.etaAt - now) / 60_000), 18);
+		assert.ok(pos4);
+		assert.equal(pos4.queuePosition, 4);
+		assert.equal(Math.round((pos4.etaAt - now) / 60_000), 7); // 5m + 4*30s finalize, NOT GH's 38m!
+		assert.equal(pos4.aheadFailingPosition, undefined);
+
+		// 2b. Position #5 is QUEUED behind 4 active speculative slots:
+		//     Must wait for slot #1 (~5.5m) + full mq::ci run (~30m) = ~36m (NOT GH's "+4m after #4"!)
+		recordCheckObservations(
+			stats,
+			"mq-hist-run",
+			[
+				{
+					kind: "check_run",
+					name: "Dist Tarball",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					runCreatedAt: iso(T0, 0),
+					startedAt: iso(T0, 60),
+					completedAt: iso(T0, 1_800), // 30m full merge_group CI
+				},
+			],
+			T0 + 1_800_000,
+			{ scope: "mq" }
+		);
+		const pos5 = estimateMergeQueueEta(
+			stats,
+			"org/repo",
+			"main",
+			{
+				position: 5,
+				state: "QUEUED",
+				enqueuedAt: iso(now, -60),
+				estimatedTimeToMergeSec: 2_520, // GH bogus 42m
+				checks: [],
+				peers: [...parallelPeers, { position: 5, prNumber: 73405, state: "QUEUED", checks: [] }],
+			},
+			{ now }
+		);
+		assert.ok(pos5);
+		assert.equal(pos5.queuePosition, 5);
+		assert.equal(Math.round((pos5.etaAt - now) / 60_000), 36); // ~5.5m for #1 + 30m mq::ci + 30s!
+
+		// 2c. Failing entry ahead (#1 has a failed check) -> surfaced as aheadFailingPosition: 1
+		const failingPeers = [
+			{
+				position: 1,
+				prNumber: 73401,
+				state: "AWAITING_CHECKS",
+				headCommitOid: "mq-sha-1",
+				checks: [
+					{
+						kind: "check_run" as const,
+						name: "Java Checks",
+						workflowName: "CI",
+						status: "COMPLETED",
+						conclusion: "FAILURE",
+					},
+				],
+			},
+			...parallelPeers.slice(1),
+		];
+		const pos4Warn = estimateMergeQueueEta(
+			stats,
+			"org/repo",
+			"main",
+			{
+				position: 4,
+				state: "AWAITING_CHECKS",
+				headCommitOid: "mq-sha-4",
+				checks: parallelPeers[3]!.checks,
+				peers: failingPeers,
+			},
+			{ now }
+		);
+		assert.equal(pos4Warn?.aheadFailingPosition, 1);
 
 		// 3. MERGEABLE at position #1 -> imminent (<1m)
 		const merging = estimateMergeQueueEta(
@@ -307,17 +394,102 @@ describe("ci-eta — empirical CI & merge queue ETA estimator", () => {
 		assert.ok(merging);
 		assert.equal(formatEtaCountdown(merging.etaAt, now), "<1m");
 
-		// 4. Historical fallback after recording completed MQ merges (when GH gives no estimate or checks yet)
-		recordMergeQueueCompletion(stats, "org/repo", "main", iso(T0, 0), 2, T0 + 20 * 60_000); // 10m per position
-		const pos2Hist = estimateMergeQueueEta(
+		// 4. Separate mq:: vs pr workflow buckets (PR CI 12m must NOT overwrite mq::ci 30m)
+		recordCheckObservations(
 			stats,
-			"org/repo",
-			"main",
-			{ position: 2, state: "QUEUED", enqueuedAt: iso(now, -120), checks: [] }, // 2m elapsed of 20m -> 18m
-			{ now }
+			"pr-fast-run",
+			[
+				{
+					kind: "check_run",
+					name: "Java Checks",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					runCreatedAt: iso(T0, 5_000),
+					startedAt: iso(T0, 5_020),
+					completedAt: iso(T0, 5_720), // 12m PR CI
+				},
+			],
+			T0 + 5_720_000,
+			{ scope: "pr" }
 		);
-		assert.ok(pos2Hist);
-		assert.equal(Math.round((pos2Hist.etaAt - now) / 60_000), 18);
+		assert.equal(stats.workflows["ci"]?.emaMs, 12 * 60_000);
+		assert.equal(stats.workflows["mq::ci"]?.emaMs, 30 * 60_000);
+	});
+
+	it("tracks ETA calibration feedback, flags bad misses, and gently self-corrects bias", () => {
+		const stats = createEmptyCiTimingStats();
+		// Record 3 consistent underestimations: predicted 10m, actual 14m (ratio 1.4)
+		for (let i = 1; i <= 3; i++) {
+			const start = T0 + i * 3_600_000;
+			const key = `ci:org/repo#${i}@sha${i}`;
+			trackEtaPrediction(stats, key, {
+				kind: "ci",
+				prNumber: i,
+				eta: { etaAt: start + 10 * 60_000, confidence: "observed", bottleneck: "CI / Tests" },
+				now: start,
+			});
+			const s = settleEtaPrediction(stats, key, start + 14 * 60_000);
+			assert.ok(s);
+			assert.equal(s.bad, false); // 4m error < 5m bad-miss floor
+		}
+		assert.equal(stats.calibration?.ci?.samples, 3);
+		assert.equal(stats.calibration?.ci?.scaleFactor, 1.4);
+
+		// Next bad miss: predicted 10m, actual 25m (15m off, 60% error -> flagged bad!)
+		const badStart = T0 + 10 * 3_600_000;
+		trackEtaPrediction(stats, "mq:org/repo#73488@t1", {
+			kind: "mq",
+			prNumber: 73488,
+			eta: { etaAt: badStart + 10 * 60_000, confidence: "observed", bottleneck: "ci merge_group", queuePosition: 4 },
+			now: badStart,
+		});
+		const badSample = settleEtaPrediction(stats, "mq:org/repo#73488@t1", badStart + 25 * 60_000);
+		assert.ok(badSample);
+		assert.equal(badSample.bad, true);
+		assert.equal(stats.calibration?.mq?.badCount, 1);
+
+		const lines = formatEtaCalibrationSummary(stats);
+		assert.ok(lines[0]?.includes("ETA calibration:"));
+		assert.ok(lines[0]?.includes("CI ±4.0m MAE"));
+		assert.ok(lines[0]?.includes("1 bad"));
+		assert.ok(lines.some((l) => l.includes("PR #73488 [mq #4]") && l.includes("predicted ~10m, actual ~25m")));
+
+		// Verify self-calibration scaleFactor (1.4x) is applied to subsequent PR CI estimates
+		recordCheckObservations(
+			stats,
+			"cal-job",
+			[
+				{
+					kind: "check_run",
+					name: "Unit",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					startedAt: iso(T0, 0),
+					completedAt: iso(T0, 600), // 10m
+				},
+			],
+			T0 + 600_000,
+			{ scope: "pr" }
+		);
+		const calEta = estimateCiEta(
+			stats,
+			"cal-live",
+			[
+				{
+					kind: "check_run",
+					name: "Unit",
+					workflowName: "CI",
+					status: "IN_PROGRESS",
+					conclusion: null,
+					startedAt: iso(T0, 1_000),
+				},
+			],
+			{ now: T0 + 1_000_000, scope: "pr" }
+		);
+		assert.ok(calEta);
+		assert.equal(Math.round((calEta.etaAt - (T0 + 1_000_000)) / 60_000), 14); // 10m * 1.4!
 	});
 
 	it("wires CI & Merge Queue ETA + completion learning end-to-end inside applyPollSnapshots", () => {
