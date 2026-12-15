@@ -198,8 +198,13 @@ export class SentinelDaemon {
 			const msg = err instanceof Error ? err.message : String(err);
 			if (generation !== this.#generation || this.#disposed) return;
 			this.#log(`VM sleep failed: ${msg}`);
-			// A transport error doesn't mean GCP rejected the operation.
-			void this.wakeNow(`sleep failed: ${msg}`).catch(this.#log);
+			// A transport error/timeout doesn't mean GCP rejected the suspend; keep the nap
+			// active so pollOnce watches both GitHub events and external RUNNING recovery.
+			this.#state.status = "sleeping";
+			this.#state.sleptAtMs = this.#now();
+			this.#state.lastPollError = `sleep error: ${msg}`;
+			this.#saveState();
+			this.#schedulePoll();
 		}
 	}
 
@@ -231,7 +236,7 @@ export class SentinelDaemon {
 
 	async #attemptWake(reason: string, timeoutMs?: number) {
 		try {
-			this.#saveState(true);
+			this.#saveState();
 			await this.#sleeping;
 			const res = await this.#gcp.wake({ waitUntilRunning: true, timeoutMs });
 			if (res.status !== "RUNNING") throw new Error(`VM not running: ${res.status}`);
@@ -499,7 +504,7 @@ export class SentinelDaemon {
 				}
 
 				if (method === "POST" && url.pathname === "/wake") {
-					const body = await readJsonBody<{ reason?: string }>(req);
+					const body = await readJsonBody<{ reason?: string }>(req).catch(() => ({ reason: undefined }));
 					const wait = url.searchParams.get("wait") === "1";
 					const reason = body?.reason?.trim() || "manual wake request";
 					const result = await this.wakeNow(reason, { waitUntilRunning: wait });

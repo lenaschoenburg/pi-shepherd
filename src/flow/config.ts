@@ -329,7 +329,9 @@ function liveLockPid(lockPath: string): number | null {
 		process.kill(pid, 0);
 		return pid;
 	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+		const code = (err as NodeJS.ErrnoException).code;
+		// ESRCH = dead PID; EPERM = PID reused by another user (e.g. root after reboot), never our Pi session
+		if (code !== "ESRCH" && code !== "EPERM") throw err;
 		return null;
 	}
 }

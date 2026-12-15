@@ -243,6 +243,18 @@ export async function requestSentinelNap(
 	return { ok: true, message: body.message ?? "Nap scheduled.", state: body.state };
 }
 
+export async function cancelSentinelNap(cfg: SentinelHostConfig): Promise<void> {
+	try {
+		await fetch(`${cfg.url}/cancel`, {
+			method: "POST",
+			headers: authHeaders(cfg),
+			signal: AbortSignal.timeout(8_000),
+		});
+	} catch {
+		// best-effort cancel
+	}
+}
+
 export async function fetchSentinelStatus(
 	cfg: SentinelHostConfig
 ): Promise<(SentinelState & { wakeIn?: string | null }) | null> {

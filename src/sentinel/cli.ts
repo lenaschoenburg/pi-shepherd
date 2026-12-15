@@ -61,9 +61,18 @@ function detectBindAddress(): string {
 	return "127.0.0.1";
 }
 
-const project = process.env.SENTINEL_GCP_PROJECT?.trim() || "zeebe-io";
-const zone = process.env.SENTINEL_GCP_ZONE?.trim() || "europe-west4-a";
-const instance = process.env.SENTINEL_GCP_INSTANCE?.trim() || "lena-pi-build-1";
+function requireEnv(name: string): string {
+	const value = process.env[name]?.trim();
+	if (!value) {
+		console.error(`[sentinel] missing required environment variable: ${name}`);
+		process.exit(1);
+	}
+	return value;
+}
+
+const project = requireEnv("SENTINEL_GCP_PROJECT");
+const zone = requireEnv("SENTINEL_GCP_ZONE");
+const instance = requireEnv("SENTINEL_GCP_INSTANCE");
 const bind = detectBindAddress();
 const port = Number(process.env.SENTINEL_PORT ?? 8090);
 const pollIntervalMs = Number(process.env.SENTINEL_POLL_MS ?? 180_000);

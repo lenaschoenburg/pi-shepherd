@@ -59,6 +59,7 @@ import {
 	type ExecFn,
 } from "./github.ts";
 import {
+	cancelSentinelNap,
 	checkLocalSafetyForNap,
 	computeAutoNapWakeAtMs,
 	evaluateIdleNap,
@@ -459,7 +460,11 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 		napInFlight = true;
 		const res = await requestSentinelNap(sentinelCfg, req).finally(() => { napInFlight = false; });
-		if (!options.auto || options.auto.sequence === idleSequence) disarmIdleNapTimer();
+		if (options.auto && options.auto.sequence !== idleSequence) {
+			void cancelSentinelNap(sentinelCfg);
+			throw new Error("Activity started while auto-nap was in flight; sent /cancel to sentinel");
+		}
+		disarmIdleNapTimer();
 
 		const wakeIn = formatRelativeDuration(wakeAtMs - Date.now());
 		const wakeClock = new Date(wakeAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

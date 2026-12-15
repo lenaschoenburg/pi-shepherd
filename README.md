@@ -5,27 +5,27 @@
 <h1 align="center">pi-shepherd</h1>
 
 <p align="center">
-  A self-contained <a href="https://pi.dev/">Pi</a> extension for shepherding GitHub epics and stacked PRs through CI, reviews, and merge queues up to each milestone deadline.
+  A <a href="https://pi.dev/">Pi</a> extension for watching GitHub PRs, viewing epics and stacked PRs in a sidebar, and running durable per-PR delivery workflows.
 </p>
 
-## Features
+## What it does
 
-- **Right-hand Epic & PR Sidebar** (`Alt+W` / `/sidebar`):
-  - Floating, non-capturing, mouse-wheel-scrollable overlay with clickable OSC 8 links.
-  - Two clickable views (`[stacks]` / `[epic]`):
-    - **`stacks`** (default when open PRs exist): groups PRs by actual git merge base (`main` first with nested child PRs, then each integration base branch as a flat bottom-to-top merge chain `1..N` with clickable right-aligned `#issue` tags).
-    - **`epic`**: renders your GitHub epic as a nested roadmap tree (`Epic → Feature → Task → Open PRs`) with native GitHub `Issue.status` and milestone deadline bars (`milestone.dueOn`).
-  - Works in plain git repos without an epic config too — displays your watched PRs directly.
-- **Idle-waking PR Backlog & Durable PR Delivery Flows** (unified `shepherd` tool + `/shepherd`):
-  - Polls GitHub via batched `gh api graphql` while Pi is idle (no background daemon) and wakes the agent one event at a time when `auto` is armed.
-  - Detects new PR reviews, threads, approvals, and comments (human, author, and bot — deduplicated by ID), real CI failures (ignoring `CANCELLED`-only rollups and configured `ignoreChecks`), merge conflicts, merge-queue ejections, merges (with stacked child detection), and one-shot `onGreen` wakes.
-  - Built-in `@earendil-works/pi-durable` single-PR delivery workflows (`start`, `inspect`, `reply`, `control`) with local build-slot serialization (`maxConcurrentLocalSteps`), empirical CI & merge-queue ETAs, and live status in the sidebar & above-editor widget.
-  - All per-project state lives under `~/.pi/agent/shepherd/` (`<slug>.json` + `<slug>.flows.sqlite`).
+Polling runs inside Pi via batched `gh api graphql`. `pi-shepherd` adds three things:
+
+1. **Sidebar (`Alt+W` / `/sidebar`)** — A floating right-hand overlay with clickable OSC 8 links and two views:
+   - **`stacks`**: groups open PRs by actual git merge base (`main` first, then each integration branch as a bottom-to-top merge chain `1..N`).
+   - **`epic`**: renders a GitHub epic as `Epic → Feature → Task → Open PRs` with issue statuses and milestone due dates.
+   Works in plain git repos without an epic config by showing your watched PRs.
+2. **Idle-waking PR backlog (`shepherd` tool + `/shepherd`)** — Polls watched PRs while Pi is idle and, with `/shepherd on`, wakes the session one event at a time: reviews, comments, CI failures, conflicts, merge-queue ejections, merges, and one-shot `onGreen`.
+3. **In-process PR delivery flows** — Optional single-PR workflows (`implement → simplify/review → draft PR → CI/bot loop → ready gate → human review loop`, ending when the PR is merged) checkpointed in SQLite via `@earendil-works/pi-durable`. Heavy local build steps can be serialized per machine with `maxConcurrentLocalSteps`.
+
+State is stored per project under `~/.pi/agent/shepherd/` (`<slug>.json` and `<slug>.flows.sqlite`).
 
 ## Requirements
 
 - [GitHub CLI (`gh`)](https://cli.github.com/) authenticated (`gh auth status`)
-- Pi `>= 1.8.0`
+- Pi `>= 1.10.0`
+- Node `>= 22.18` (for `npm test` / sentinel only)
 
 ## Install
 
@@ -33,92 +33,97 @@
 pi install git:github.com/lenaschoenburg/pi-shepherd
 ```
 
-Or clone locally and install from path:
+Or install from a local clone:
 
 ```bash
 pi install ./pi-shepherd
 ```
 
-## Project config (`.shepherd.json`) & per-host overrides (`~/.pi/agent/shepherd/host.json`)
+## Quick start
 
-Place `.shepherd.json` in a project directory (searched upward to `$HOME`) to configure the epic tree, check filters, and optional durable PR delivery defaults:
+In any git repo with open PRs:
+
+```text
+/shepherd #123 #124      Watch specific PRs (add --backfill for existing unresolved threads)
+/shepherd epic           Watch your open PRs in the epic (+ trackedPrs), or all your open PRs if no epic
+/shepherd on             Turn on idle auto-wake and durable flow scheduling
+Alt+W                    Toggle the right-hand sidebar
+```
+
+## Configuration
+
+### Project config: `.shepherd.json`
+
+Optional. Searched upward from the cwd, stopping before `$HOME`. Machine-independent, so you can commit it.
 
 ```json
 {
-  "label": "My Epic",
   "repo": "owner/repo",
   "epic": 12345,
   "trackedPrs": [12399],
-  "ignoreChecks": [
-    { "workflow": "License Check", "whenStacked": true }
-  ],
+  "ignoreChecks": [{ "workflow": "License Check", "whenStacked": true }],
   "flow": {
-    "defaultBranch": "main",
-    "maxReviewRounds": 4,
-    "maxBotFixRounds": 4,
-    "maxTurnsPerStep": 160,
-    "models": {
-      "implement": "github-copilot/gpt-6.3-astra:high",
-      "review": "github-copilot/claude-opus-5.5:high",
-      "describe": "github-copilot/gemini-4-neon:high",
-      "ciTriage": "github-copilot/claude-sonnet-5.5:medium"
-    },
-    "pr": {
-      "labels": ["component/core"],
-      "trimAutoReviewers": true,
-      "copilotReview": "ADAPTIVE"
-    }
+    "models": { "review": "github-copilot/claude-opus-5.5:high" },
+    "pr": { "labels": ["component/core"], "trimAutoReviewers": true }
   }
 }
 ```
 
-Keep machine-specific knobs out of `.shepherd.json` by placing them once in **`~/.pi/agent/shepherd/host.json`**:
+All keys are optional. Flow defaults (models, round limits) live in `src/flow/config.ts`.
+
+- `repo` + `epic`: enables the nested GitHub issue tree and `/shepherd epic`.
+- `trackedPrs`: extra PR numbers to track even if not linked from the epic.
+- `ignoreChecks`: checks to ignore by `workflow`, `name`, or `namePrefix` (add `"whenStacked": true` to ignore only on PRs not targeting `main`/`master`).
+- `flow`: overrides for durable PR delivery flows (`models`, `pr` metadata, `hooks`, and `ignoreChecks`).
+
+### Per-host overrides: `~/.pi/agent/shepherd/host.json`
+
+Optional. Machine-specific limits and environment variables that don't belong in `.shepherd.json`:
 
 ```json
 {
   "maxConcurrentLocalSteps": 3,
-  "defaultBashTimeoutSec": 900,
   "env": {
-    "JAVA_HOME": "/home/user/.local/share/mise/installs/java/25"
+    "JAVA_HOME": "/path/to/java-25"
   }
 }
 ```
 
-- `repo` + `epic` — enables the nested GitHub issue + PR tree and `/shepherd epic`.
-- `trackedPrs` *(optional)* — additional PR numbers to track even if not cross-referenced on the epic.
-- `ignoreChecks` *(optional)* — CI checks/workflows to ignore (`workflow`, `name`, or `namePrefix`, optionally scoped with `"whenStacked": true` for PRs not targeting `main`/`master`).
-- `flow` *(optional)* — project-specific PR delivery defaults (models, labels, projects, reviewers, Copilot review effort, native GitHub `Issue.status` IDs).
+`maxConcurrentLocalSteps` defaults to `0` (unlimited).
 
-## Controls
+## Commands & controls
 
-| Control | Action |
+| Control | What it does |
 | --- | --- |
 | `Alt+W` | Toggle the right-hand sidebar |
-| `/sidebar [stacks\|epic\|show\|hide\|toggle\|refresh]` | Switch view, control, or refresh the sidebar |
-| `/shepherd [on\|off\|status\|watch\|nap\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, live agent watch overlay, ETA calibration, and auto-wake |
-| `shepherd` LLM tool | `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control`, `nap` |
-| Header buttons `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
+| `/sidebar [stacks\|epic\|show\|hide\|toggle\|refresh]` | Switch sidebar view, show/hide, or refresh |
+| `/shepherd` | Open interactive menu (flows, parked items, watch/unwatch) |
+| `/shepherd on` / `off` | Enable or pause idle auto-wake and durable flow runner |
+| `/shepherd status [--poll] [--done]` | Show watched PRs, backlog, active flows, and sentinel status |
+| `/shepherd watch [flowId]` | Open live agent overlay for a running flow |
+| `/shepherd epic [--backfill]` | Watch your open PRs in the configured epic (+ `trackedPrs`), or your open PRs in the repo |
+| `/shepherd #123 [--backfill]` | Subscribe to one or more PR numbers |
+| `/shepherd refresh` | Poll watched PRs and refresh the epic tree immediately |
+| `/shepherd nap [duration]` | Request a remote build-VM nap (see [docs/sentinel.md](docs/sentinel.md)) |
+| Sidebar header `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
 
-## Optional build VM naps
+**Tool surface (`shepherd`):** `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control`, `nap`.
 
-Run `src/sentinel/cli.ts` on a separate always-on host with GitHub and Compute Engine access. Add a `sentinel` entry to the build VM's `~/.pi/agent/shepherd/host.json`, e.g. `{"sentinel":{"url":"http://pi-sentinel:8090","sleepMode":"suspend","autoNapIdleMin":0,"defaultNapDuration":"3h","overnightWakeHour":8}}`. Use a private network and set `token` to match `SENTINEL_TOKEN`.
+## Sidebar legend
 
-`/shepherd nap 45m` or `shepherd({action:"nap", duration:"08:30"})` requests a nap until a watched event or the deadline. `wakeOn` can be `any` (default), `ci_settled`, or `timer_only`. **Suspend** preserves live sessions; explicit **stop** terminates them and is never a fallback. Auto-nap is disabled by default. A positive `autoNapIdleMin` enables it for the armed runner owner after both Shepherd and terminal input are idle, subject to build checks. An attached but idle terminal does not block sleep.
+- **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `◕` in review (blue) · `✓` done (purple)
+- **PR review state** (color of `PR`/`↳`/`1..N` + `#number`): bold green = approved · bold red = changes requested · blue = in review · gray = draft
+- **PR CI state** (icon): `✓` passing (green) · `✗` failing (red) · `◔` running (yellow)
+- **Second line** (shown only when relevant): `merge conflict`, merge-queue position/ETA, CI ETA, `needs ack`, live flow step, or stack base (`epic` view).
 
-## Sidebar cues (GitHub color coding)
+Running Pi on a GCE build VM? See [docs/sentinel.md](docs/sentinel.md) to suspend it while idle.
 
-- **Views:** **`[stacks]`** groups PRs by real git merge base (`main` first, then each integration base branch as a flat `1..N` chain); **`[epic]`** shows the milestone-grouped Epic → Feature → Task → PR tree.
-- **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `◕` in review (blue) · `✓` done/closed (purple)
-- **PRs (two orthogonal channels on line 1):**
-  - **Review state (`PR`/`↳`/`1..N` + `#number` color):** **bold green** = approved · **bold red** = changes requested · **blue** = in review · **gray** = draft
-  - **CI state (icon):** `✓` passing (green) · `✗` failing (red) · `◔` running (yellow)
-  - A muted second line appears only for rare states not covered by those two channels (`merge conflict`, `in merge queue`, `needs ack`, and in `epic` view `stacked on #…` / `on <base>`).
-
-## Tests
+## Development
 
 ```bash
-npm test
+npm ci
+npm test   # runs tsc --noEmit and node --test
 ```
 
 ## License
