@@ -83,7 +83,9 @@ export interface PollDiffOptions {
 
 export interface ClassifyChecksOptions {
 	baseRefName?: string;
-	ignoreChecks?: IgnoreCheckRule[];
+	ignoreChecks?: readonly IgnoreCheckRule[];
+	rollupState?: string;
+	checksTruncated?: boolean;
 }
 
 export function isStackedBase(baseRefName: string | undefined): boolean {
@@ -95,7 +97,7 @@ export function isStackedBase(baseRefName: string | undefined): boolean {
 export function matchesIgnoreCheckRule(
 	check: CheckItemSnapshot,
 	baseRefName: string | undefined,
-	rules: IgnoreCheckRule[] | undefined
+	rules: readonly IgnoreCheckRule[] | undefined
 ): boolean {
 	if (!rules || rules.length === 0) return false;
 	const stacked = isStackedBase(baseRefName);
@@ -171,6 +173,17 @@ export function deduplicateChecks(checks: CheckItemSnapshot[]): CheckItemSnapsho
 			byKey.set(key, c);
 			continue;
 		}
+		// An active/queued rerun ALWAYS supersedes a completed historical attempt on the same commit,
+		// even when the newly queued rerun has no startedAt/completedAt timestamp yet!
+		const prevPending = isCheckPending(existing);
+		const nextPending = isCheckPending(c);
+		if (nextPending && !prevPending) {
+			byKey.set(key, c);
+			continue;
+		}
+		if (prevPending && !nextPending) {
+			continue;
+		}
 		const prevTs = checkTimestamp(existing);
 		const nextTs = checkTimestamp(c);
 		if (nextTs > prevTs) {
@@ -192,9 +205,16 @@ export function classifyChecks(
 	checks: CheckItemSnapshot[],
 	options: ClassifyChecksOptions = {}
 ): ClassifiedChecks {
-	const deduped = deduplicateChecks(checks).filter(
-		(c) => !matchesIgnoreCheckRule(c, options.baseRefName, options.ignoreChecks)
-	);
+	const allDeduped = deduplicateChecks(checks);
+	let ignoredPendingCount = 0;
+	const deduped: CheckItemSnapshot[] = [];
+	for (const c of allDeduped) {
+		if (matchesIgnoreCheckRule(c, options.baseRefName, options.ignoreChecks)) {
+			if (isCheckPending(c)) ignoredPendingCount++;
+			continue;
+		}
+		deduped.push(c);
+	}
 	const failures: FailedCheckInfo[] = [];
 	let pendingCount = 0;
 	let passedCount = 0;
@@ -223,6 +243,18 @@ export function classifyChecks(
 				passedCount++;
 			}
 		}
+	}
+
+	// Guard against rerun transition windows & missing required checks (e.g. `check-results` expected
+	// right after `gh run rerun --failed`, or pending checks beyond pagination): if GitHub's aggregate
+	// statusCheckRollup is still PENDING/EXPECTED and no pending checks were ignored, CI is NOT green!
+	const rollupUpper = (options.rollupState ?? "").toUpperCase();
+	if (
+		pendingCount === 0 &&
+		ignoredPendingCount === 0 &&
+		(rollupUpper === "PENDING" || rollupUpper === "EXPECTED")
+	) {
+		pendingCount = 1;
 	}
 
 	const cancelledOnly = failures.length === 0 && pendingCount === 0 && cancelledCount > 0 && passedCount === 0;
@@ -506,7 +538,12 @@ export function applyPollSnapshots(
 		// Initialize baseline if missing
 		if (!watched.watermark) {
 			watched.watermark = createInitialWatermark(snap, { backfill: false, ignoreChecks });
-			const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
+			const classified = classifyChecks(snap.checks, {
+				baseRefName: snap.baseRefName,
+				ignoreChecks,
+				rollupState: snap.rollupState,
+				checksTruncated: snap.checksTruncated,
+			});
 			watched.lastRollupPending = classified.pendingCount > 0;
 			watched.checkState = summarizeCheckState(classified);
 			watched.inMergeQueue = Boolean(snap.isInMergeQueue);
@@ -850,7 +887,12 @@ export function applyPollSnapshots(
 		}
 
 		// 6. CI checks: deduplicate, ignore CANCELLED-only & configured ignoreChecks, debounce failures while pending
-		const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
+		const classified = classifyChecks(snap.checks, {
+			baseRefName: snap.baseRefName,
+			ignoreChecks,
+			rollupState: snap.rollupState,
+			checksTruncated: snap.checksTruncated,
+		});
 		watched.lastRollupPending = classified.pendingCount > 0;
 		watched.checkState = summarizeCheckState(classified);
 		watched.ciEta =

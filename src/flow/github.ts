@@ -236,7 +236,8 @@ const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "
 const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"]);
 
 function deduplicatePrChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
-	// Deduplicate re-runs by (workflow, name), keeping the latest timestamp (preferring active runs on ties)
+	// Deduplicate re-runs by (workflow, name): pending/queued reruns ALWAYS beat completed attempts
+	// (even when a newly queued rerun has no startedAt/completedAt timestamp yet).
 	const latestByKey = new Map<string, PrCheckItem>();
 	for (const check of checks) {
 		const key = `${(check.workflow ?? "").toLowerCase()}\0${check.name.toLowerCase()}`;
@@ -245,15 +246,19 @@ function deduplicatePrChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
 			latestByKey.set(key, check);
 			continue;
 		}
+		const prevPending = isPrCheckPending(prev);
+		const curPending = isPrCheckPending(check);
+		if (curPending && !prevPending) {
+			latestByKey.set(key, check);
+			continue;
+		}
+		if (prevPending && !curPending) {
+			continue;
+		}
 		const prevTs = prev.timestamp ?? "";
 		const curTs = check.timestamp ?? "";
 		if (curTs > prevTs) {
 			latestByKey.set(key, check);
-		} else if (curTs === prevTs) {
-			const curPending =
-				PENDING_STATUSES.has(check.status.toUpperCase()) ||
-				(!check.conclusion && check.status.toUpperCase() !== "COMPLETED");
-			if (curPending) latestByKey.set(key, check);
 		}
 	}
 	return [...latestByKey.values()];
@@ -325,8 +330,16 @@ export function classifyPrChecks(
 	ignoreChecks: readonly IgnoreCheckRule[],
 	options?: { rollupState?: string; checksTruncated?: boolean },
 ): CheckSummary {
-	const filtered = checks.filter((c) => !ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r)));
-	const relevant = deduplicatePrChecks(filtered);
+	const allDeduped = deduplicatePrChecks(checks);
+	let ignoredPendingCount = 0;
+	const relevant: PrCheckItem[] = [];
+	for (const c of allDeduped) {
+		if (ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r))) {
+			if (isPrCheckPending(c)) ignoredPendingCount++;
+			continue;
+		}
+		relevant.push(c);
+	}
 	if (relevant.length === 0) {
 		return { state: "pending", failedChecks: [], pendingCount: 0, totalChecks: 0 };
 	}
@@ -346,12 +359,13 @@ export function classifyPrChecks(
 		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
 	}
 
-	// Guard: if pagination hit its cap while GitHub's aggregate rollup is still PENDING/EXPECTED, stay pending
+	// Guard: if GitHub's aggregate rollup is still PENDING/EXPECTED (missing expected required check
+	// during a rerun transition, or pending checks past pagination) and no pending checks were ignored, stay pending
 	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
 	if (
-		options?.checksTruncated &&
-		(rollupUpper === "PENDING" || rollupUpper === "EXPECTED") &&
-		pendingCount === 0
+		pendingCount === 0 &&
+		ignoredPendingCount === 0 &&
+		(rollupUpper === "PENDING" || rollupUpper === "EXPECTED")
 	) {
 		pendingCount = 1;
 	}

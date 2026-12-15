@@ -693,7 +693,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			}
 			const key = prKey(snap.repo, snap.number);
 			const existing = store.watchedPrs[key];
-			const classified = classifyChecks(snap.checks, { baseRefName: snap.baseRefName, ignoreChecks });
+			const classified = classifyChecks(snap.checks, {
+				baseRefName: snap.baseRefName,
+				ignoreChecks,
+				rollupState: snap.rollupState,
+				checksTruncated: snap.checksTruncated,
+			});
 			const conflicting = snap.mergeStateStatus === "DIRTY";
 			const inMergeQueue = Boolean(snap.isInMergeQueue);
 			const ciEta =

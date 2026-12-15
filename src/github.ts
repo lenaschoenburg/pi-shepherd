@@ -121,6 +121,7 @@ fragment PrFields on PullRequest {
       commit {
         oid
         statusCheckRollup {
+          state
           contexts(first: 100) {
             pageInfo { hasNextPage endCursor }
             nodes {
@@ -248,6 +249,7 @@ interface RawPrNode {
 			commit?: {
 				oid?: string;
 				statusCheckRollup?: {
+					state?: string;
 					contexts?: {
 						pageInfo?: { hasNextPage?: boolean; endCursor?: string | null };
 						nodes?: RawContextNode[];
@@ -380,7 +382,7 @@ async function fetchRemainingChecks(
 	prNumber: number,
 	initialCursor: string,
 	signal?: AbortSignal
-): Promise<CheckItemSnapshot[]> {
+): Promise<{ checks: CheckItemSnapshot[]; truncated: boolean }> {
 	const extra: CheckItemSnapshot[] = [];
 	let cursor: string | null = initialCursor;
 
@@ -435,7 +437,7 @@ async function fetchRemainingChecks(
 		cursor = contexts?.pageInfo?.hasNextPage ? (contexts.pageInfo.endCursor ?? null) : null;
 	}
 
-	return extra;
+	return { checks: extra, truncated: Boolean(cursor) };
 }
 
 export async function fetchPrSnapshots(
@@ -523,7 +525,9 @@ ${PR_FIELDS_FRAGMENT}`;
 				}));
 
 			const rollup = raw.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+			const rollupState = typeof rollup?.state === "string" ? rollup.state : undefined;
 			const checks = parseContextNodes(rollup?.contexts?.nodes);
+			let checksTruncated = false;
 			if (rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor) {
 				try {
 					const more = await fetchRemainingChecks(
@@ -534,9 +538,10 @@ ${PR_FIELDS_FRAGMENT}`;
 						rollup.contexts.pageInfo.endCursor,
 						signal
 					);
-					checks.push(...more);
+					checks.push(...more.checks);
+					checksTruncated = more.truncated;
 				} catch {
-					// Keep first page on transient pagination error
+					checksTruncated = true;
 				}
 			}
 
@@ -573,6 +578,8 @@ ${PR_FIELDS_FRAGMENT}`;
 				reviews,
 				reviewThreads: threads,
 				issueComments,
+				...(rollupState ? { rollupState } : {}),
+				...(checksTruncated ? { checksTruncated: true } : {}),
 				checks,
 			});
 		}

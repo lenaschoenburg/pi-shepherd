@@ -1417,4 +1417,98 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 		);
 		assert.equal(task14Prs[1]!.externalBaseBranch, "integ/wave2");
 	});
+
+	it("does not fire onGreen during a rerun transition when a QUEUED rerun lacks timestamps or rollupState is PENDING/EXPECTED", () => {
+		const store = createEmptyStore("/tmp/proj", "acme/app");
+		const baseline = baseSnapshot({
+			number: 73233,
+			checks: [
+				{
+					kind: "check_run",
+					name: "Root Acceptance Tests ITs (1)",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "FAILURE",
+					startedAt: "2026-12-15T06:00:00Z",
+					completedAt: "2026-12-15T06:20:00Z",
+				},
+			],
+		});
+		addWatched(store, baseline);
+		store.watchedPrs[prKey("acme/app", 73233)]!.onGreen = "enqueue merge";
+
+		// 1. Newly QUEUED rerun with NO startedAt/completedAt alongside an older SUCCESS check -> must NOT drop the QUEUED rerun!
+		const queuedRerun = baseSnapshot({
+			number: 73233,
+			rollupState: "PENDING",
+			checks: [
+				{
+					kind: "check_run",
+					name: "Root Acceptance Tests ITs (1)",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					startedAt: "2026-12-15T06:00:00Z",
+					completedAt: "2026-12-15T06:20:00Z",
+				},
+				{
+					kind: "check_run",
+					name: "Root Acceptance Tests ITs (1)",
+					workflowName: "CI",
+					status: "QUEUED",
+					conclusion: null,
+				},
+			],
+		});
+		const d1 = applyPollSnapshots(store, [queuedRerun], { now: 2000, viewerLogin: "alice" });
+		assert.equal(d1.newItems.filter((i) => i.kind === "ci_passed").length, 0);
+		assert.equal(store.watchedPrs[prKey("acme/app", 73233)]!.checkState, "pending");
+		assert.equal(store.watchedPrs[prKey("acme/app", 73233)]!.onGreen, "enqueue merge");
+
+		// 2. All visible checks SUCCESS, but required `check-results` not created yet -> rollupState="EXPECTED" must block onGreen!
+		const missingRequired = baseSnapshot({
+			number: 73233,
+			rollupState: "EXPECTED",
+			checks: [
+				{
+					kind: "check_run",
+					name: "Java Checks",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					completedAt: "2026-12-15T07:30:00Z",
+				},
+			],
+		});
+		const d2 = applyPollSnapshots(store, [missingRequired], { now: 3000, viewerLogin: "alice" });
+		assert.equal(d2.newItems.filter((i) => i.kind === "ci_passed").length, 0);
+		assert.equal(store.watchedPrs[prKey("acme/app", 73233)]!.checkState, "pending");
+
+		// 3. Once rollupState turns SUCCESS -> onGreen fires cleanly!
+		const allGreenSnap = baseSnapshot({
+			number: 73233,
+			rollupState: "SUCCESS",
+			checks: [
+				{
+					kind: "check_run",
+					name: "Java Checks",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					completedAt: "2026-12-15T07:30:00Z",
+				},
+				{
+					kind: "check_run",
+					name: "check-results",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+					completedAt: "2026-12-15T07:39:00Z",
+				},
+			],
+		});
+		const d3 = applyPollSnapshots(store, [allGreenSnap], { now: 4000, viewerLogin: "alice" });
+		assert.equal(d3.newItems.filter((i) => i.kind === "ci_passed").length, 1);
+		assert.equal(store.watchedPrs[prKey("acme/app", 73233)]!.checkState, "green");
+	});
 });
