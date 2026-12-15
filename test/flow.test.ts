@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
 	fauxProvider,
@@ -39,7 +40,7 @@ import {
 	parseTriageVerdict,
 	sanitizePrDescription,
 } from "../src/flow/prompts.ts";
-import { parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
+import { FlowLedgerDoc, parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
 import {
 	PrFlowEngine,
 	assertNoBlockingWaitCommand,
@@ -1976,6 +1977,171 @@ describe("prompt & config papercut guards", () => {
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["coppar"]?.phase === "awaiting_ready_ack");
 			// Requested immediately on poll 1 while CI was IN_PROGRESS, and NEVER duplicated!
 			assert.deepEqual(copilotCalls, ["PR_505:ADAPTIVE@poll1"]);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("retries transient GitHub poll errors with backoff without faulting the durable task", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-poll-err-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { models } = makeModelsWithFaux();
+		let pollAttempts = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-net";
+			},
+			async getDiffStat() {
+				return "1 file";
+			},
+			async getCommitLog() {
+				return "- sha-net feat: net";
+			},
+			async openDraftPr() {
+				return { number: 606, url: "https://github.com/org/repo/pull/606", nodeId: "PR_606", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollAttempts++;
+				if (pollAttempts <= 2) {
+					throw new Error('Post "https://api.github.com/graphql": dial tcp 20.250.119.72:443: connect: no route to host');
+				}
+				return baseSnapshot({ number: 606, headRefOid: "sha-net" });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "netblip",
+					startPhase: "bot_review_loop",
+					prNumber: 606,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["netblip"]?.phase === "awaiting_ready_ack");
+			assert.equal(pollAttempts, 3);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("catches unexpected phase errors via guardPhase (parks with retry instead of faulting) and reconciles dead tasks", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-guard-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+		let openAttempts = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-guard";
+			},
+			async getDiffStat() {
+				return "1 file";
+			},
+			async getCommitLog() {
+				return "- sha-guard feat: g";
+			},
+			async openDraftPr() {
+				openAttempts++;
+				if (openAttempts === 1) {
+					throw new Error("ssh: Could not resolve hostname github.com: Temporary failure in name resolution");
+				}
+				return { number: 707, url: "https://github.com/org/repo/pull/707", nodeId: "PR_707", reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				return baseSnapshot({ number: 707, headRefOid: "sha-guard" });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		faux.setResponses([async () => fauxAssistantMessage("Clean PR description.")]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "guard1",
+					startPhase: "open_draft",
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					prConfig: { ...makeInput(tmpDir).prConfig, copilotReview: false },
+				}),
+			);
+
+			// First pushBranch throws -> guardPhase parks safely in awaiting_human_decision (NOT faulted!)
+			await waitForCondition(async () => {
+				const f = (await eng!.snapshotLedger()).flows["guard1"];
+				return f?.phase === "awaiting_human_decision" && f.pendingAttention?.kind === "stuck_or_failed";
+			});
+			const parked = (await eng.snapshotLedger()).flows["guard1"]!;
+			assert.match(parked.statusLine, /error in open_draft/i);
+
+			// Retry recovers cleanly and reaches awaiting_ready_ack!
+			await eng.replyFlow({ flowId: "guard1", decision: "retry" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["guard1"]?.phase === "awaiting_ready_ack");
+			assert.equal(openAttempts, 2);
+
+			// Verify reconcileFaultedFlows catches a zombie flow pointing to a missing/terminated task and allows restart!
+			const root = await eng.harness.root(BACKGROUND_CONTEXT);
+			await root.commit(async (tx) => {
+				const doc = await tx.doc(FlowLedgerDoc);
+				doc.flows["zombie1"] = {
+					flowId: "zombie1",
+					taskId: 999999,
+					title: "feat: zombie",
+					repo: "org/repo",
+					worktree: tmpDir,
+					branch: "ls/zombie",
+					baseBranch: "main",
+					prNumber: 808,
+					phase: "bot_review_loop",
+					statusLine: "waiting on CI (25 pending)",
+					reviewRound: 0,
+					botFixRound: 0,
+					createdAt: Date.now(),
+					updatedAt: Date.now(),
+					totalCostUsd: 1.5,
+				};
+			}, BACKGROUND_CONTEXT);
+
+			const reconciled = await eng.reconcileFaultedFlows();
+			assert.equal(reconciled, 1);
+			const after = await eng.snapshotLedger();
+			assert.equal(after.flows["zombie1"]?.phase, "faulted");
+			assert.match(after.flows["zombie1"]?.statusLine ?? "", /faulted in bot_review_loop/i);
+			assert.ok(after.pendingNotifications.some((n) => n.flowId === "zombie1" && n.kind === "error"));
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

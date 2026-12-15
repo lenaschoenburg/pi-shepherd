@@ -16,6 +16,7 @@ export const FLOW_PHASES = [
 	"paused",
 	"done",
 	"aborted",
+	"faulted",
 ] as const;
 
 export type FlowPhase = (typeof FLOW_PHASES)[number];
@@ -366,6 +367,8 @@ export type PRDeliveryCheckpoint = {
 	revisionNote?: string;
 	/** Optional reviewers override supplied when approving `awaiting_ready_ack` */
 	reviewersOverride?: string[];
+	/** Consecutive transient GitHub poll errors in bot_review_loop / human_review_loop (reset to 0 on success). */
+	consecutivePollErrors?: number;
 };
 
 export type PRDeliveryResult = {

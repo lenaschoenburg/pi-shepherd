@@ -139,6 +139,8 @@ function humanPhaseLabel(phase: string): string {
 	}
 }
 
+const TERMINAL_PHASES = new Set(["done", "aborted", "faulted"]);
+
 export function buildActiveFlowViews(
 	ledger: FlowLedgerState,
 	liveMap: ReadonlyMap<string, LiveFlowActivity>,
@@ -147,7 +149,7 @@ export function buildActiveFlowViews(
 	const flows = Object.values(ledger.flows).sort((a, b) => b.updatedAt - a.updatedAt);
 
 	for (const f of flows) {
-		if (f.phase === "done" || f.phase === "aborted") continue;
+		if (TERMINAL_PHASES.has(f.phase)) continue;
 		const live = liveMap.get(f.flowId);
 		const costUsd = Number((f.totalCostUsd + (live?.liveCostUsd ?? 0)).toFixed(4));
 
@@ -223,8 +225,8 @@ function formatStatusReport(
 	liveMap: ReadonlyMap<string, LiveFlowActivity>,
 ): string {
 	const flows = Object.values(ledger.flows).sort((a, b) => b.updatedAt - a.updatedAt);
-	const active = flows.filter((f) => f.phase !== "done" && f.phase !== "aborted");
-	const finished = flows.filter((f) => f.phase === "done" || f.phase === "aborted").slice(0, 5);
+	const active = flows.filter((f) => !TERMINAL_PHASES.has(f.phase));
+	const finished = flows.filter((f) => TERMINAL_PHASES.has(f.phase)).slice(0, 5);
 
 	const lines = [
 		`shepherd flows: ${armed ? "ON (in-process)" : "OFF"} | active: ${active.length} | store: ${dbPath}`,
@@ -569,7 +571,7 @@ export class FlowController {
 	getOwnedPrNumbers(): Set<number> {
 		const owned = new Set<number>();
 		for (const f of Object.values(this.#ledger.flows)) {
-			if (f.phase !== "done" && f.phase !== "aborted" && f.prNumber !== undefined) {
+			if (!TERMINAL_PHASES.has(f.phase) && f.prNumber !== undefined) {
 				owned.add(f.prNumber);
 			}
 		}
@@ -760,7 +762,7 @@ export class FlowController {
 		if (!ctx?.hasUI) return;
 
 		const flows = Object.values(this.#ledger.flows);
-		const active = flows.filter((f) => f.phase !== "done" && f.phase !== "aborted");
+		const active = flows.filter((f) => !TERMINAL_PHASES.has(f.phase));
 
 		if (active.length === 0) {
 			ctx.ui.setWidget(WIDGET_KEY, undefined);
@@ -961,7 +963,7 @@ export class FlowController {
 	#pickDefaultFlowId(ledger: FlowLedgerState, requested?: string): string | undefined {
 		if (requested) return requested;
 		const flows = Object.values(ledger.flows).sort((a, b) => b.updatedAt - a.updatedAt);
-		const active = flows.filter((f) => f.phase !== "done" && f.phase !== "aborted");
+		const active = flows.filter((f) => !TERMINAL_PHASES.has(f.phase));
 		return active[0]?.flowId ?? flows[0]?.flowId;
 	}
 
@@ -1115,6 +1117,7 @@ export class FlowController {
 							if (!this.#armed) await this.#closeEngine();
 						}
 					}
+					await this.#engine.reconcileFaultedFlows();
 					const ledger = await this.#engine.snapshotLedger();
 					this.#ledger = ledger;
 					await this.#refreshLive();

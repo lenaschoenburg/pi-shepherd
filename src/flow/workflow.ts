@@ -132,6 +132,13 @@ function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
 
 const INFRA_FLAKE_CONCLUSIONS = new Set<string>(["TIMED_OUT", "STARTUP_FAILURE"]);
 const MAX_FLAKE_RERUNS_PER_SHA = 2;
+const MAX_CONSECUTIVE_POLL_ERRORS = 12;
+const MAX_POLL_BACKOFF_MS = 5 * 60_000;
+const TERMINAL_FLOW_PHASES = new Set<string>(["done", "aborted", "faulted"]);
+
+function formatErrorMessage(err: unknown): string {
+	return err instanceof Error ? err.message : String(err);
+}
 
 const BLOCKING_WAIT_CMD_RE =
 	/\bgh\s+(?:event\s+listen|run\s+watch|pr\s+checks\b[^\n;|&]*--watch)\b/i;
@@ -1039,22 +1046,127 @@ export function createPRDeliveryTask(params: {
 		notify();
 	}
 
-	return defineTask<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult>({
-		name: "pr_flow.delivery",
-		version: 1,
-		initial: (input) => ({
-			phase: input.startPhase,
-			seq: 0,
-			...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
-			...(input.prUrl !== undefined ? { prUrl: input.prUrl } : {}),
-			...(input.prNodeId !== undefined ? { prNodeId: input.prNodeId } : {}),
-			reviewRound: 0,
-			botFixRound: 0,
-			watermark: createEmptyWatermark(),
-		}),
+	async function pollPrSnapshotOrBackoff(
+		taskId: TaskId<PRDeliveryResult>,
+		input: PRDeliveryInput,
+		cp: PRDeliveryCheckpoint,
+		loopPhase: "bot_review_loop" | "human_review_loop",
+		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
+		context: Context,
+	): Promise<{ ok: true; snapshot: PrSnapshot; cp: PRDeliveryCheckpoint } | { ok: false }> {
+		try {
+			const snapshot = await gateway.pollPrSnapshot(input.repo, cp.prNumber!);
+			const cleanCp =
+				cp.consecutivePollErrors !== undefined
+					? stripUndefined<PRDeliveryCheckpoint>({ ...cp, consecutivePollErrors: undefined })
+					: cp;
+			return { ok: true, snapshot, cp: cleanCp };
+		} catch (err) {
+			const msg = formatErrorMessage(err);
+			const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 140);
+			const nextErrs = (cp.consecutivePollErrors ?? 0) + 1;
 
-		phases: {
-			implement: async (task, runtime, context) => {
+			if (nextErrs >= MAX_CONSECUTIVE_POLL_ERRORS) {
+				await parkForAttention(
+					taskId,
+					input,
+					{ ...cp, consecutivePollErrors: nextErrs },
+					runtime,
+					context,
+					{
+						targetPhase: "awaiting_human_decision",
+						kind: "stuck_or_failed",
+						statusLine: `GitHub poll failed ${nextErrs}x in a row — needs attention`,
+						summary: `Failed to poll PR #${cp.prNumber} (${input.repo}) ${nextErrs} consecutive times. Last error: ${shortMsg}`,
+						error: msg,
+						retryPhase: loopPhase,
+						notificationText: [
+							`[pr-flow:${input.flowId}] Failed to poll PR #${cp.prNumber} (${input.repo}) ${nextErrs} times in a row:`,
+							shortMsg,
+							`Reply with \`pr_flow({ action: "reply", id: "${input.flowId}", decision: "retry" })\` once connectivity/GitHub recovers.`,
+						].join("\n"),
+					},
+				);
+				return { ok: false };
+			}
+
+			const nextSeq = cp.seq + 1;
+			const nextCtl = `ctl-${nextSeq}`;
+			const backoffMs = Math.min(
+				MAX_POLL_BACKOFF_MS,
+				Math.max(20, input.pollActiveMs) * Math.pow(2, Math.min(nextErrs - 1, 3)),
+			);
+			const secs = Math.max(1, Math.round(backoffMs / 1000));
+			const nextCp = stripUndefined<PRDeliveryCheckpoint>({
+				...cp,
+				seq: nextSeq,
+				consecutivePollErrors: nextErrs,
+			});
+
+			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+					phase: loopPhase,
+					prNumber: cp.prNumber,
+					prUrl: cp.prUrl,
+					statusLine: `transient GitHub poll error (#${nextErrs}, retry in ${secs}s): ${shortMsg}`,
+					controlKey: nextCtl,
+				});
+				return {
+					status: "sleeping",
+					until: runtime.now() + backoffMs,
+					signals: [ControlSignal.key(nextCtl)],
+					checkpoint: nextCp,
+				};
+			}, context);
+			notify();
+			return { ok: false };
+		}
+	}
+
+	type PhaseFn = (
+		task: { readonly id: TaskId<PRDeliveryResult>; readonly input: PRDeliveryInput; readonly state: { readonly checkpoint: PRDeliveryCheckpoint } },
+		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
+		context: Context,
+	) => Promise<void>;
+
+	/**
+	 * Safety-net phase wrapper: no unexpected runtime/network/gh error may escape a phase
+	 * and permanently brick the durable task into `terminal / faulted` with a silent zombie ledger.
+	 * Instead, park cleanly in `awaiting_human_decision` with an attention wake and `decision: "retry"`.
+	 */
+	function guardPhase(phaseName: string, fallbackRetryPhase: JumpablePhase, fn: PhaseFn): PhaseFn {
+		return async (task, runtime, context) => {
+			try {
+				await fn(task, runtime, context);
+			} catch (err) {
+				const msg = formatErrorMessage(err);
+				const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 160);
+				const cp = task.state.checkpoint;
+				const retryPhase: JumpablePhase =
+					phaseName === "wait_agent" && cp.waitReturnPhase
+						? cp.waitReturnPhase
+						: phaseName === "awaiting_human_decision" && cp.pendingRetryPhase
+							? cp.pendingRetryPhase
+							: fallbackRetryPhase;
+				await parkForAttention(task.id, task.input, cp, runtime, context, {
+					targetPhase: "awaiting_human_decision",
+					kind: "stuck_or_failed",
+					statusLine: `error in ${phaseName}: ${shortMsg}`,
+					summary: `Unexpected error in phase \`${phaseName}\`: ${shortMsg}`,
+					error: msg,
+					retryPhase,
+					notificationText: [
+						`[pr-flow:${task.input.flowId}] Unexpected error in phase \`${phaseName}\`: ${shortMsg}`,
+						`The flow is safely parked (not faulted). Reply with \`pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "retry" })\` or jump phases via \`pr_flow({ action: "control", ... })\`.`,
+					].join("\n"),
+				});
+			}
+		};
+	}
+
+	const rawPhases: Record<PRDeliveryCheckpoint["phase"], PhaseFn> = {
+		implement: async (task, runtime, context) => {
 				const cp = task.state.checkpoint;
 				await startAgentStep(task.id, task.input, cp, runtime, context, {
 					step: "implement",
@@ -1663,13 +1775,23 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				const snapshot = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+				const polled = await pollPrSnapshotOrBackoff(
+					task.id,
+					task.input,
+					cp,
+					"bot_review_loop",
+					runtime,
+					context,
+				);
+				if (!polled.ok) return;
+				const { snapshot } = polled;
+				const activeCp = polled.cp;
 				if (snapshot.state === "MERGED") {
-					await runtime.commit(() => ({ status: "running", checkpoint: { ...cp, phase: "done" } }), context);
+					await runtime.commit(() => ({ status: "running", checkpoint: { ...activeCp, phase: "done" } }), context);
 					return;
 				}
 
-				let wm = markAllSnapshotNoiseSeen(snapshot, cp.watermark);
+				let wm = markAllSnapshotNoiseSeen(snapshot, activeCp.watermark);
 				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
 				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks, {
 					rollupState: snapshot.rollupState,
@@ -1755,7 +1877,7 @@ export function createPRDeliveryTask(params: {
 									status: "sleeping",
 									until: runtime.now() + task.input.pollActiveMs,
 									signals: [ControlSignal.key(nextCtl)],
-									checkpoint: { ...cp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: nextWm },
+									checkpoint: { ...activeCp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: nextWm },
 								};
 							}, context);
 							notify();
@@ -1956,7 +2078,7 @@ export function createPRDeliveryTask(params: {
 						status: "sleeping",
 						until: runtime.now() + delayMs,
 						signals: [ControlSignal.key(nextCtl)],
-						checkpoint: { ...cp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: wm },
+						checkpoint: { ...activeCp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: wm },
 					};
 				}, context);
 				notify();
@@ -2108,10 +2230,20 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				const snapshot = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+				const polled = await pollPrSnapshotOrBackoff(
+					task.id,
+					task.input,
+					cp,
+					"human_review_loop",
+					runtime,
+					context,
+				);
+				if (!polled.ok) return;
+				const { snapshot } = polled;
+				const activeCp = polled.cp;
 				if (snapshot.state === "MERGED") {
 					await runtime.commit(
-						() => ({ status: "running", checkpoint: { ...cp, phase: "done", prUrl: snapshot.url } }),
+						() => ({ status: "running", checkpoint: { ...activeCp, phase: "done", prUrl: snapshot.url } }),
 						context,
 					);
 					return;
@@ -2266,7 +2398,7 @@ export function createPRDeliveryTask(params: {
 						status: "sleeping",
 						until: runtime.now() + delayMs,
 						signals: [ControlSignal.key(nextCtl)],
-						checkpoint: { ...cp, seq: nextSeq, prUrl: snapshot.url, watermark: wm },
+						checkpoint: { ...activeCp, seq: nextSeq, prUrl: snapshot.url, watermark: wm },
 					};
 				}, context);
 				notify();
@@ -2451,13 +2583,14 @@ export function createPRDeliveryTask(params: {
 					await runtime.commit(
 						() => ({
 							status: "running",
-							checkpoint: {
+							checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 								...cp,
 								phase: retryPhase,
+								consecutivePollErrors: undefined,
 								watermark: { ...cp.watermark, seenFailedSha: undefined },
 								revisionNote: decision.message,
 								pendingError: undefined,
-							},
+							}),
 						}),
 						context,
 					);
@@ -2590,7 +2723,44 @@ export function createPRDeliveryTask(params: {
 				}, context);
 				notify();
 			},
-		},
+		};
+
+	const guardedPhases: Record<PRDeliveryCheckpoint["phase"], PhaseFn> = {
+		implement: guardPhase("implement", "implement", rawPhases.implement),
+		wait_local_slot: guardPhase("wait_local_slot", "implement", rawPhases.wait_local_slot),
+		wait_agent: guardPhase("wait_agent", "implement", rawPhases.wait_agent),
+		simplify: guardPhase("simplify", "simplify", rawPhases.simplify),
+		review: guardPhase("review", "review", rawPhases.review),
+		describe_draft: guardPhase("describe_draft", "open_draft", rawPhases.describe_draft),
+		open_draft: guardPhase("open_draft", "open_draft", rawPhases.open_draft),
+		bot_review_loop: guardPhase("bot_review_loop", "bot_review_loop", rawPhases.bot_review_loop),
+		awaiting_ready_ack: guardPhase("awaiting_ready_ack", "awaiting_ready_ack", rawPhases.awaiting_ready_ack),
+		ready_for_human: guardPhase("ready_for_human", "ready_for_human", rawPhases.ready_for_human),
+		human_review_loop: guardPhase("human_review_loop", "human_review_loop", rawPhases.human_review_loop),
+		awaiting_human_decision: guardPhase(
+			"awaiting_human_decision",
+			"human_review_loop",
+			rawPhases.awaiting_human_decision,
+		),
+		paused: guardPhase("paused", "implement", rawPhases.paused),
+		done: guardPhase("done", "human_review_loop", rawPhases.done),
+	};
+
+	return defineTask<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult>({
+		name: "pr_flow.delivery",
+		version: 1,
+		initial: (input) => ({
+			phase: input.startPhase,
+			seq: 0,
+			...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
+			...(input.prUrl !== undefined ? { prUrl: input.prUrl } : {}),
+			...(input.prNodeId !== undefined ? { prNodeId: input.prNodeId } : {}),
+			reviewRound: 0,
+			botFixRound: 0,
+			watermark: createEmptyWatermark(),
+		}),
+
+		phases: guardedPhases,
 
 		abort: async (task, runtime, context) => {
 			await runtime.commit(async (tx) => {
@@ -2897,7 +3067,11 @@ export class PrFlowEngine {
 					},
 				},
 				onReport: (err, info) => {
-					callbacks.onReportError?.(`${info.kind}: ${err instanceof Error ? err.message : String(err)}`);
+					const errMsg = formatErrorMessage(err);
+					callbacks.onReportError?.(`${info.kind}: ${errMsg}`);
+					if (info.kind === "task_faulted" && engineRef && !engineRef.#closed) {
+						void engineRef.reconcileFaultedFlows(errMsg);
+					}
 				},
 			},
 			BACKGROUND_CONTEXT,
@@ -2906,6 +3080,7 @@ export class PrFlowEngine {
 		await harness.root(BACKGROUND_CONTEXT);
 		const engine = new PrFlowEngine(harness, deliveryTask, callbacks, options.lockPath);
 		engineRef = engine;
+		await engine.reconcileFaultedFlows();
 
 		if (options.startScheduling) {
 			harness.resume();
@@ -2953,10 +3128,102 @@ export class PrFlowEngine {
 		if (!this.#closed) this.harness.resume();
 	}
 
+	/**
+	 * Reconcile `FlowLedgerDoc` against actual `pi-durable` task states so any task that
+	 * already terminated/faulted (e.g. from an earlier crash or pre-fix transient error)
+	 * never lingers as a silent zombie in `pr_flow status`.
+	 */
+	async reconcileFaultedFlows(reportReason?: string): Promise<number> {
+		if (this.#closed) return 0;
+		const ledger = await this.snapshotLedger();
+		const activeFlows = Object.values(ledger.flows).filter((f) => !TERMINAL_FLOW_PHASES.has(f.phase));
+		if (activeFlows.length === 0) return 0;
+
+		const dead: Array<{ flow: FlowSummaryRecord; nextPhase: "faulted" | "aborted" | "done"; reason: string }> = [];
+		for (const flow of activeFlows) {
+			const rec = await this.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
+			if (!rec) {
+				dead.push({ flow, nextPhase: "faulted", reason: "underlying durable task missing" });
+				continue;
+			}
+			if (rec.state.status === "terminal") {
+				const outcome = rec.state.outcome as { status?: string; reason?: string; error?: unknown } | undefined;
+				const outcomeStatus = outcome?.status ?? "faulted";
+				if (outcomeStatus === "completed") {
+					dead.push({ flow, nextPhase: "done", reason: "task completed" });
+				} else if (outcomeStatus === "aborted") {
+					dead.push({ flow, nextPhase: "aborted", reason: outcome?.reason ?? "task aborted" });
+				} else {
+					const errDetail =
+						outcome?.error !== undefined
+							? formatErrorMessage(outcome.error)
+							: outcome?.reason || reportReason || "unexpected task fault";
+					dead.push({ flow, nextPhase: "faulted", reason: errDetail });
+				}
+			}
+		}
+
+		if (dead.length === 0) return 0;
+		const root = await this.harness.root(BACKGROUND_CONTEXT);
+		const now = Date.now();
+		await root.commit(async (tx) => {
+			const doc = await tx.doc(FlowLedgerDoc);
+			for (const item of dead) {
+				const f = doc.flows[item.flow.flowId];
+				if (!f || TERMINAL_FLOW_PHASES.has(f.phase)) continue;
+				const prevPhase = f.phase;
+				const shortReason = item.reason.replace(/\s+/g, " ").trim().slice(0, 180);
+				f.phase = item.nextPhase;
+				f.statusLine =
+					item.nextPhase === "faulted"
+						? `faulted in ${prevPhase}: ${shortReason}`
+						: item.nextPhase === "aborted"
+							? `aborted (${shortReason})`
+							: `PR #${f.prNumber ?? "?"} merged`;
+				delete f.activeConversationId;
+				delete f.waitingForLocalSlot;
+				delete f.controlKey;
+				delete f.gateKey;
+				f.completedAt = now;
+				f.updatedAt = now;
+
+				if (item.nextPhase === "faulted") {
+					const notifId = `faulted-${f.flowId}-${f.taskId}`;
+					f.pendingAttention = {
+						id: notifId,
+						kind: "stuck_or_failed",
+						flowId: f.flowId,
+						phase: "faulted",
+						summary: `Task #${f.taskId} faulted during \`${prevPhase}\`: ${shortReason}`,
+						askedAt: now,
+					};
+					if (!doc.pendingNotifications.some((n) => n.id === notifId)) {
+						doc.pendingNotifications.push({
+							id: notifId,
+							flowId: f.flowId,
+							kind: "error",
+							message: [
+								`[pr-flow:${f.flowId}] Durable task #${f.taskId}${f.prNumber ? ` (PR #${f.prNumber})` : ""} faulted during \`${prevPhase}\`: ${shortReason}`,
+								`You can re-attach cleanly with \`pr_flow({ action: "start", worktree: "${f.worktree}", branch: "${f.branch}", baseBranch: "${f.baseBranch}", title: "${f.title.replace(/"/g, '\\"')}", task: "...", startPhase: "${f.prNumber ? "bot_review_loop" : "implement"}"${f.prNumber ? `, prNumber: ${f.prNumber}` : ""} })\`.`,
+							].join("\n"),
+							createdAt: now,
+						});
+					}
+				} else {
+					delete f.pendingAttention;
+				}
+			}
+		}, BACKGROUND_CONTEXT);
+
+		this.#callbacks.onLedgerUpdated?.(await this.snapshotLedger());
+		return dead.length;
+	}
+
 	async startFlow(input: PRDeliveryInput): Promise<FlowSummaryRecord> {
 		const root = await this.harness.root(BACKGROUND_CONTEXT);
+		await this.reconcileFaultedFlows();
 		const existing = await this.snapshotLedger();
-		if (existing.flows[input.flowId] && !["done", "aborted"].includes(existing.flows[input.flowId]!.phase)) {
+		if (existing.flows[input.flowId] && !TERMINAL_FLOW_PHASES.has(existing.flows[input.flowId]!.phase)) {
 			throw new Error(`Flow "${input.flowId}" is already active in phase ${existing.flows[input.flowId]!.phase}`);
 		}
 
@@ -2964,7 +3231,7 @@ export class PrFlowEngine {
 		const canonicalWt = path.resolve(input.worktree);
 		for (const f of Object.values(existing.flows)) {
 			if (
-				!["done", "aborted"].includes(f.phase) &&
+				!TERMINAL_FLOW_PHASES.has(f.phase) &&
 				path.resolve(f.worktree) === canonicalWt
 			) {
 				throw new Error(
@@ -2980,8 +3247,17 @@ export class PrFlowEngine {
 			});
 			const ledger = await tx.doc(FlowLedgerDoc);
 			return upsertFlowInLedger(ledger, safeInput, taskId, Date.now(), {
+				taskId: Number(taskId),
 				phase: safeInput.startPhase,
 				statusLine: `starting (${safeInput.startPhase})`,
+				...(safeInput.prNumber !== undefined ? { prNumber: safeInput.prNumber } : {}),
+				...(safeInput.prUrl !== undefined ? { prUrl: safeInput.prUrl } : {}),
+				activeConversationId: undefined,
+				waitingForLocalSlot: undefined,
+				controlKey: undefined,
+				gateKey: undefined,
+				pendingAttention: undefined,
+				completedAt: undefined,
 			});
 		}, BACKGROUND_CONTEXT);
 
