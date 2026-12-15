@@ -38,6 +38,7 @@ import {
 	formatEtaCountdown,
 	recordCheckObservations,
 } from "../ci-eta.ts";
+import { scalePollDelayForRateLimit } from "../github.ts";
 import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
 import { loadProjectFlowConfig } from "./config.ts";
 import {
@@ -1138,7 +1139,15 @@ export function createPRDeliveryTask(params: {
 		context: Context,
 	): Promise<{ ok: true; snapshot: PrSnapshot; cp: PRDeliveryCheckpoint } | { ok: false }> {
 		try {
-			const snapshot = await gateway.pollPrSnapshot(input.repo, cp.prNumber!);
+			const knownGreenSha =
+				loopPhase === "human_review_loop" && cp.watermark.lastSha && cp.watermark.seenFailedSha !== cp.watermark.lastSha
+					? cp.watermark.lastSha
+					: undefined;
+			const snapshot = await gateway.pollPrSnapshot(
+				input.repo,
+				cp.prNumber!,
+				knownGreenSha ? { knownGreenSha } : undefined,
+			);
 			const cleanCp =
 				cp.consecutivePollErrors !== undefined
 					? stripUndefined<PRDeliveryCheckpoint>({ ...cp, consecutivePollErrors: undefined })
@@ -2314,10 +2323,11 @@ export function createPRDeliveryTask(params: {
 				// 4. Otherwise sleep durably and poll again
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
-				const delayMs =
+				const baseDelayMs =
 					checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
+				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
 				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, liveIgnoreChecks, runtime.now());
 				const statusMsg =
 					checks.state === "pending"
@@ -2545,10 +2555,34 @@ export function createPRDeliveryTask(params: {
 					checksTruncated: snapshot.checksTruncated,
 				});
 				const mqEjected = Boolean(cp.watermark.wasInMergeQueue && !snapshot.inMergeQueue);
+				// Second-pass trim for late CODEOWNERS auto-reviewers added asynchronously after `gh pr ready`
+				let trimmedLateReviewers = cp.watermark.reviewersTrimmedInHumanLoop;
+				if (!trimmedLateReviewers) {
+					const effectiveReviewers = cp.reviewersOverride ?? task.input.prConfig.reviewers;
+					if (
+						task.input.prConfig.trimAutoReviewers &&
+						effectiveReviewers.length > 0 &&
+						snapshot.requestedReviewers.length > 0 &&
+						gateway.trimRequestedReviewers
+					) {
+						try {
+							await gateway.trimRequestedReviewers(
+								task.input.repo,
+								snapshot.number,
+								snapshot.requestedReviewers,
+								effectiveReviewers,
+							);
+						} catch {
+							// Best-effort second-pass trim
+						}
+					}
+					trimmedLateReviewers = true;
+				}
 				let wm: BotWatermark = {
 					...cp.watermark,
 					lastSha: snapshot.headRefOid,
 					wasInMergeQueue: snapshot.inMergeQueue,
+					reviewersTrimmedInHumanLoop: trimmedLateReviewers,
 					...(checks.state === "pending" && cp.watermark.seenFailedSha === snapshot.headRefOid
 						? { seenFailedSha: undefined }
 						: {}),
@@ -2634,10 +2668,11 @@ export function createPRDeliveryTask(params: {
 				// 3. Quiet — sleep durably and poll again
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
-				const delayMs =
+				const baseDelayMs =
 					checks.state === "pending" || snapshot.inMergeQueue
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
+				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
 				const approved = snapshot.reviews.some((r) => r.actorKind === "human" && r.state === "APPROVED");
 				const { ciEtaTag, mqTag } = computeSnapshotEtas(
 					snapshot,

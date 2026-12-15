@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
 	CheckItemSnapshot,
+	GraphqlRateLimit,
 	IssueCommentSnapshot,
 	MergeQueueEntrySnapshot,
 	MergeQueuePeerSnapshot,
@@ -50,73 +51,8 @@ fragment PrFields on PullRequest {
     state
     enqueuedAt
     estimatedTimeToMerge
-    headCommit {
-      oid
-      statusCheckRollup {
-        contexts(first: 100) {
-          nodes {
-            __typename
-            ... on CheckRun {
-              name
-              status
-              conclusion
-              detailsUrl
-              startedAt
-              completedAt
-              checkSuite {
-                createdAt
-                workflowRun { createdAt workflow { name } }
-              }
-            }
-            ... on StatusContext {
-              context
-              state
-              targetUrl
-              createdAt
-            }
-          }
-        }
-      }
-    }
-    mergeQueue {
-      entries(first: 10) {
-        nodes {
-          position
-          state
-          pullRequest { number }
-          headCommit {
-            oid
-            statusCheckRollup {
-              contexts(first: 100) {
-                nodes {
-                  __typename
-                  ... on CheckRun {
-                    name
-                    status
-                    conclusion
-                    detailsUrl
-                    startedAt
-                    completedAt
-                    checkSuite {
-                      createdAt
-                      workflowRun { createdAt workflow { name } }
-                    }
-                  }
-                  ... on StatusContext {
-                    context
-                    state
-                    targetUrl
-                    createdAt
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
   }
-  reviews(last: 50) {
+  reviews(last: 30) {
     nodes {
       id
       state
@@ -126,7 +62,7 @@ fragment PrFields on PullRequest {
       author { __typename login }
     }
   }
-  reviewThreads(first: 100) {
+  reviewThreads(first: 50) {
     pageInfo { hasNextPage endCursor }
     nodes {
       id
@@ -135,7 +71,7 @@ fragment PrFields on PullRequest {
       path
       line
       originalLine
-      comments(first: 30) {
+      comments(first: 15) {
         nodes {
           id
           body
@@ -146,7 +82,7 @@ fragment PrFields on PullRequest {
       }
     }
   }
-  comments(last: 50) {
+  comments(last: 30) {
     nodes {
       id
       body
@@ -159,7 +95,7 @@ fragment PrFields on PullRequest {
     nodes {
       commit {
         oid
-        checkSuites(last: 100) {
+        checkSuites(last: 40) {
           nodes {
             status
             conclusion
@@ -552,12 +488,101 @@ async function fetchRemainingChecks(
 	return { checks: extra, truncated: Boolean(cursor) };
 }
 
+/**
+ * Scale a poll interval upward when GitHub GraphQL quota runs low so multiple active PRs
+ * gracefully slow down instead of exhausting the hourly 5,000-point budget.
+ * Never alters short synthetic test intervals (< 1s).
+ */
+export function scalePollDelayForRateLimit(
+	baseMs: number,
+	rateLimit: GraphqlRateLimit | undefined,
+	now = Date.now()
+): number {
+	if (!rateLimit || baseMs < 1_000) return baseMs;
+	const rem = rateLimit.remaining;
+	if (rem < 100) {
+		const resetMs = rateLimit.resetAt ? Date.parse(rateLimit.resetAt) : Number.NaN;
+		if (Number.isFinite(resetMs) && resetMs > now) {
+			return Math.min(Math.max(resetMs - now + 5_000, 60_000), 10 * 60_000);
+		}
+		return Math.max(baseMs, 5 * 60_000);
+	}
+	if (rem < 400) return Math.max(Math.round(baseMs * 4), 4 * 60_000);
+	if (rem < 1_000) return Math.max(Math.round(baseMs * 2.5), 2 * 60_000);
+	return baseMs;
+}
+
+async function fetchMergeQueueDetails(
+	exec: ExecFn,
+	owner: string,
+	name: string,
+	prNumber: number,
+	signal?: AbortSignal
+): Promise<RawMergeQueueEntry | undefined> {
+	const query = `query {
+		repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) {
+			pullRequest(number: ${prNumber}) {
+				mergeQueueEntry {
+					position state enqueuedAt estimatedTimeToMerge
+					headCommit {
+						oid
+						statusCheckRollup {
+							contexts(first: 100) {
+								nodes {
+									__typename
+									... on CheckRun {
+										name status conclusion detailsUrl startedAt completedAt
+										checkSuite { createdAt workflowRun { createdAt workflow { name } } }
+									}
+									... on StatusContext { context state targetUrl createdAt }
+								}
+							}
+						}
+					}
+					mergeQueue {
+						entries(first: 10) {
+							nodes {
+								position state
+								pullRequest { number }
+								headCommit {
+									oid
+									statusCheckRollup {
+										contexts(first: 100) {
+											nodes {
+												__typename
+												... on CheckRun {
+													name status conclusion detailsUrl startedAt completedAt
+													checkSuite { createdAt workflowRun { createdAt workflow { name } } }
+												}
+												... on StatusContext { context state targetUrl createdAt }
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}`;
+	const payload = await runGraphql(exec, query, signal);
+	return (payload.data as { repository?: { pullRequest?: { mergeQueueEntry?: RawMergeQueueEntry | null } } })
+		?.repository?.pullRequest?.mergeQueueEntry ?? undefined;
+}
+
 export async function fetchPrSnapshots(
 	exec: ExecFn,
 	repo: string,
 	prNumbers: number[],
-	signal?: AbortSignal
-): Promise<{ viewerLogin: string | null; snapshots: PrSnapshot[]; missing: number[] }> {
+	signal?: AbortSignal,
+	options?: { knownGreenShas?: ReadonlyMap<number, string> }
+): Promise<{
+	viewerLogin: string | null;
+	snapshots: PrSnapshot[];
+	missing: number[];
+	rateLimit?: GraphqlRateLimit;
+}> {
 	const [owner, name] = repo.split("/");
 	if (!owner || !name || prNumbers.length === 0) {
 		return { viewerLogin: null, snapshots: [], missing: [] };
@@ -565,6 +590,7 @@ export async function fetchPrSnapshots(
 
 	const uniquePrs = Array.from(new Set(prNumbers.filter((n) => Number.isInteger(n) && n > 0)));
 	let viewerLogin: string | null = null;
+	let rateLimit: GraphqlRateLimit | undefined;
 	const snapshots: PrSnapshot[] = [];
 	const missing: number[] = [];
 
@@ -572,6 +598,7 @@ export async function fetchPrSnapshots(
 		const batch = uniquePrs.slice(i, i + BATCH_SIZE);
 		const aliases = batch.map((n) => `pr_${n}: pullRequest(number: ${n}) { ...PrFields }`).join("\n    ");
 		const query = `query {
+  rateLimit { remaining resetAt cost }
   viewer { login }
   repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) {
     ${aliases}
@@ -581,9 +608,17 @@ ${PR_FIELDS_FRAGMENT}`;
 
 		const payload = await runGraphql(exec, query, signal);
 		const data = payload.data as {
+			rateLimit?: { remaining?: number; resetAt?: string; cost?: number };
 			viewer?: { login?: string };
 			repository?: Record<string, RawPrNode | null | undefined>;
 		};
+		if (typeof data?.rateLimit?.remaining === "number") {
+			rateLimit = {
+				remaining: data.rateLimit.remaining,
+				resetAt: data.rateLimit.resetAt,
+				cost: data.rateLimit.cost,
+			};
+		}
 		if (data?.viewer?.login) {
 			viewerLogin = data.viewer.login;
 		}
@@ -637,11 +672,33 @@ ${PR_FIELDS_FRAGMENT}`;
 				}));
 
 			const commitNode = raw.commits?.nodes?.[0]?.commit;
+			const headOid = raw.headRefOid ?? commitNode?.oid ?? "";
 			const rollup = commitNode?.statusCheckRollup;
 			const rollupState = typeof rollup?.state === "string" ? rollup.state : undefined;
 			const checks = parseContextNodes(rollup?.contexts?.nodes);
+			appendPendingSuiteChecks(checks, commitNode?.checkSuites?.nodes);
+
+			// Skip redundant page 2+ pagination when this PR is already known green on the exact same SHA
+			// and GitHub's aggregate rollup is SUCCESS with zero pending/failing items on page 1!
+			const page1CleanGreen =
+				rollupState === "SUCCESS" &&
+				Boolean(headOid) &&
+				options?.knownGreenShas?.get(prNum) === headOid &&
+				checks.every((c) => {
+					const st = c.status.toUpperCase();
+					const conc = (c.conclusion ?? "").toUpperCase();
+					return (
+						!PENDING_SUITE_STATUSES.has(st) &&
+						conc !== "FAILURE" &&
+						conc !== "TIMED_OUT" &&
+						conc !== "ACTION_REQUIRED" &&
+						conc !== "STARTUP_FAILURE" &&
+						conc !== "ERROR"
+					);
+				});
+
 			let checksTruncated = false;
-			if (rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor) {
+			if (!page1CleanGreen && rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor) {
 				try {
 					const more = await fetchRemainingChecks(
 						exec,
@@ -656,13 +713,22 @@ ${PR_FIELDS_FRAGMENT}`;
 				} catch {
 					checksTruncated = true;
 				}
+				appendPendingSuiteChecks(checks, commitNode?.checkSuites?.nodes);
 			}
-			appendPendingSuiteChecks(checks, commitNode?.checkSuites?.nodes);
 
 			const state =
 				raw.state === "MERGED" ? "MERGED" : raw.state === "CLOSED" ? "CLOSED" : "OPEN";
 
-			const mqRaw = raw.mergeQueueEntry;
+			// Lazily fetch merge-queue check runs & peer entries ONLY when this PR is actually in the merge queue!
+			let mqRaw = raw.mergeQueueEntry;
+			if (mqRaw || raw.isInMergeQueue) {
+				try {
+					const detailed = await fetchMergeQueueDetails(exec, owner, name, prNum, signal);
+					if (detailed) mqRaw = detailed;
+				} catch {
+					// Keep lightweight summary from batch query on transient error
+				}
+			}
 			const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw?.mergeQueue?.entries?.nodes ?? [])
 				.filter((p): p is RawMergeQueuePeer => Boolean(p && typeof p.position === "number"))
 				.map((p) => ({
@@ -694,7 +760,7 @@ ${PR_FIELDS_FRAGMENT}`;
 				isDraft: Boolean(raw.isDraft),
 				headRefName: raw.headRefName ?? "",
 				baseRefName: raw.baseRefName ?? "",
-				headRefOid: raw.headRefOid ?? raw.commits?.nodes?.[0]?.commit?.oid ?? "",
+				headRefOid: headOid,
 				mergeStateStatus: raw.mergeStateStatus ?? "UNKNOWN",
 				reviewDecision: raw.reviewDecision ?? null,
 				isInMergeQueue: Boolean(raw.isInMergeQueue || mergeQueueEntry),
@@ -709,7 +775,7 @@ ${PR_FIELDS_FRAGMENT}`;
 		}
 	}
 
-	return { viewerLogin, snapshots, missing };
+	return { viewerLogin, snapshots, missing, ...(rateLimit ? { rateLimit } : {}) };
 }
 
 /**

@@ -55,6 +55,7 @@ import {
 	discoverWorktrees,
 	fetchMyOpenPrNumbers,
 	fetchPrSnapshots,
+	scalePollDelayForRateLimit,
 	type ExecFn,
 } from "./github.ts";
 import { SidebarController } from "./sidebar.ts";
@@ -70,6 +71,7 @@ import {
 	prKey,
 	type EpicConfig,
 	type EpicTopology,
+	type GraphqlRateLimit,
 	type OnGreenTrigger,
 	type WatchStore,
 	type WorktreeInfo,
@@ -85,7 +87,7 @@ const WAKE_MESSAGE_TYPE = "shepherd";
 const STATUS_MESSAGE_TYPE = "shepherd-status";
 
 const POLL_FAST_MS = 15_000;
-const POLL_PENDING_MS = 35_000;
+const POLL_PENDING_MS = 45_000;
 const POLL_QUIET_MS = 120_000;
 const EPIC_CACHE_TTL_MS = 5 * 60 * 1000;
 const EPIC_AUTO_REFRESH_MS = 3 * 60 * 1000;
@@ -202,6 +204,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let compacting = false;
 	let polling = false;
 	let hasPendingCiBuffer = false;
+	let lastRateLimit: GraphqlRateLimit | undefined;
 	let widgetMode: "auto" | "pinned" | "hidden" = "auto";
 	let generation = 0;
 
@@ -384,9 +387,11 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	function nextPollIntervalMs(): number | null {
 		const watched = Object.values(store.watchedPrs);
 		if (watched.length === 0) return null;
-		if (hasPendingCiBuffer) return POLL_FAST_MS;
-		if (watched.some((p) => p.lastRollupPending || p.inMergeQueue)) return POLL_PENDING_MS;
-		return POLL_QUIET_MS;
+		let base: number;
+		if (hasPendingCiBuffer) base = POLL_FAST_MS;
+		else if (watched.some((p) => p.lastRollupPending || p.inMergeQueue)) base = POLL_PENDING_MS;
+		else base = POLL_QUIET_MS;
+		return scalePollDelayForRateLimit(base, lastRateLimit);
 	}
 
 	function scheduleNextPoll(myGen: number) {
@@ -404,21 +409,35 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	function scheduleEpicAutoRefresh(myGen: number) {
 		clearEpicRefreshTimer();
 		if (myGen !== generation || !epicConfig) return;
+		const delay = scalePollDelayForRateLimit(EPIC_AUTO_REFRESH_MS, lastRateLimit);
 		epicRefreshTimer = setTimeout(() => {
 			epicRefreshTimer = undefined;
 			if (myGen !== generation || !activeCtx || !epicConfig) return;
-			void refreshEpic(activeCtx, false);
-		}, EPIC_AUTO_REFRESH_MS);
+			void refreshEpic(activeCtx, false, undefined, false);
+		}, delay);
 	}
 
 	async function refreshEpic(
 		ctx: ExtensionContext,
 		notifyOnError: boolean,
-		signal?: AbortSignal
+		signal?: AbortSignal,
+		force = true
 	): Promise<EpicTopology | null> {
 		const cfg = epicConfig;
 		if (!cfg) return null;
 		const myGen = generation;
+
+		// Cross-session deduplication for background epic timer refreshes: if a sibling session
+		// already refreshed the shared disk cache recently, reuse it with 0 GitHub RPCs!
+		if (!force) {
+			store = reloadStoreFromDisk(store);
+			const ageMs = store.epic?.fetchedAt ? Date.now() - store.epic.fetchedAt : Number.POSITIVE_INFINITY;
+			if (ageMs < EPIC_AUTO_REFRESH_MS * 0.85) {
+				renderUI(ctx);
+				scheduleEpicAutoRefresh(myGen);
+				return store.epic ?? null;
+			}
+		}
 
 		if (activeEpicAbort) activeEpicAbort.abort();
 		const controller = new AbortController();
@@ -535,6 +554,24 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			return { newCount: 0, autoClosedCount: 0 };
 		}
 
+		// Cross-session poll deduplication: when multiple Pi sessions are open in the same project
+		// (e.g. armed Coordinator + unarmed sibling sessions), reuse a fresh poll written by a sibling
+		// instead of hitting GitHub N× per interval! Explicit `/shepherd refresh` (silent=false) always polls.
+		if (options.silent && store.lastSharedPollAt) {
+			const intervalMs = nextPollIntervalMs() ?? POLL_PENDING_MS;
+			const freshWindowMs = Math.round(intervalMs * (armed ? 0.5 : 0.85));
+			if (Date.now() - store.lastSharedPollAt < freshWindowMs) {
+				renderUI(ctx);
+				scheduleNextPoll(myGen);
+				if (armed && ctx.isIdle()) {
+					setTimeout(() => {
+						if (myGen === generation) tryDispatchNext(activeCtx);
+					}, 0);
+				}
+				return { newCount: 0, autoClosedCount: 0 };
+			}
+		}
+
 		let outcome: { newCount: number; autoClosedCount: number; error?: string } = {
 			newCount: 0,
 			autoClosedCount: 0,
@@ -551,16 +588,27 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 			try {
 				const byRepo = new Map<string, number[]>();
+				const knownGreenByRepo = new Map<string, Map<number, string>>();
 				for (const pr of watchedList) {
 					const list = byRepo.get(pr.repo) ?? [];
 					list.push(pr.number);
 					byRepo.set(pr.repo, list);
+					if (pr.checkState === "green" && !pr.lastRollupPending && pr.watermark?.headRefOid) {
+						let gm = knownGreenByRepo.get(pr.repo);
+						if (!gm) {
+							gm = new Map();
+							knownGreenByRepo.set(pr.repo, gm);
+						}
+						gm.set(pr.number, pr.watermark.headRefOid);
+					}
 				}
 
 				const [worktrees, ...repoResults] = await Promise.all([
 					discoverWorktrees(exec, projectRoot),
 					...Array.from(byRepo.entries()).map(([repo, nums]) =>
-						fetchPrSnapshots(exec, repo, nums, controller.signal)
+						fetchPrSnapshots(exec, repo, nums, controller.signal, {
+							knownGreenShas: knownGreenByRepo.get(repo),
+						})
 					),
 				]);
 
@@ -574,12 +622,14 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				const allSnapshots = [];
 				for (const res of repoResults) {
 					if (res.viewerLogin) store.viewerLogin = res.viewerLogin;
+					if (res.rateLimit) lastRateLimit = res.rateLimit;
 					allSnapshots.push(...res.snapshots);
 				}
 
 				const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
+				const pollNowMs = Date.now();
 				const diff = applyPollSnapshots(store, allSnapshots, {
-					now: Date.now(),
+					now: pollNowMs,
 					viewerLogin: store.viewerLogin,
 					dispatchedIds,
 					ignoreChecks,
@@ -590,6 +640,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					dispatchedIds.delete(closedId);
 				}
 
+				store.lastSharedPollAt = pollNowMs;
 				saveStore(store);
 
 				if (diff.unwatchedKeys.length > 0 && epicConfig) {

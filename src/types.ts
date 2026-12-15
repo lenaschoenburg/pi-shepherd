@@ -349,6 +349,12 @@ export interface EpicTopology {
 	discoveredPrs: Record<string, PrSummary>;
 }
 
+export interface GraphqlRateLimit {
+	remaining: number;
+	resetAt?: string;
+	cost?: number;
+}
+
 export interface WatchStore {
 	version: 1;
 	projectRoot: string;
@@ -359,6 +365,8 @@ export interface WatchStore {
 	items: BacklogItem[];
 	epic?: EpicTopology | null;
 	ciStats?: CiTimingStats;
+	/** Last poll timestamp across all sibling Pi sessions sharing this store (prevents N× duplicate polling). */
+	lastSharedPollAt?: number;
 }
 
 export interface WorktreeInfo {

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { MergeQueueEntrySnapshot, MergeQueuePeerSnapshot } from "../types.ts";
+import type { GraphqlRateLimit, MergeQueueEntrySnapshot, MergeQueuePeerSnapshot } from "../types.ts";
 import type { CopilotEffort, IgnoreCheckRule, PrMetadataConfig } from "./types.ts";
 
 export interface ExecResult {
@@ -110,6 +110,8 @@ export interface PrSnapshot {
 	rollupState?: string;
 	/** True if check pagination hit its safety page cap before exhausting all contexts. */
 	checksTruncated?: boolean;
+	/** GitHub GraphQL rate limit telemetry returned with this poll. */
+	rateLimit?: GraphqlRateLimit;
 	checks: PrCheckItem[];
 	reviews: PrReviewItem[];
 	threads: PrReviewThread[];
@@ -151,7 +153,7 @@ export interface GitHubGateway {
 	getCommitLog(worktree: string, baseRef: string): Promise<string>;
 	openDraftPr(params: OpenDraftParams): Promise<OpenDraftResult>;
 	updatePrBody(repo: string, prNumber: number, body: string): Promise<void>;
-	pollPrSnapshot(repo: string, prNumber: number): Promise<PrSnapshot>;
+	pollPrSnapshot(repo: string, prNumber: number, options?: { knownGreenSha?: string }): Promise<PrSnapshot>;
 	requestCopilotReview(prNodeId: string, effort: Exclude<CopilotEffort, false>): Promise<void>;
 	markPrReady(params: {
 		repo: string;
@@ -159,6 +161,12 @@ export interface GitHubGateway {
 		issueNumber?: number;
 		prConfig: PrMetadataConfig;
 	}): Promise<{ notes: string[] }>;
+	trimRequestedReviewers?(
+		repo: string,
+		prNumber: number,
+		currentRequested: readonly string[],
+		desiredReviewers: readonly string[],
+	): Promise<string[]>;
 	replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
 	replyToIssueComment(repo: string, prNumber: number, body: string): Promise<void>;
 	resolveReviewThread(threadId: string): Promise<void>;
@@ -454,6 +462,7 @@ async function runOrThrow(
 
 const POLL_PR_QUERY = `
 query($owner: String!, $name: String!, $number: Int!) {
+  rateLimit { remaining resetAt cost }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       id
@@ -466,6 +475,109 @@ query($owner: String!, $name: String!, $number: Int!) {
       baseRefName
       headRefOid
       mergeable
+      mergeQueueEntry {
+        id
+        position
+        state
+        enqueuedAt
+        estimatedTimeToMerge
+      }
+      author { login }
+      reviewRequests(first: 25) {
+        nodes {
+          requestedReviewer {
+            ... on User { login }
+          }
+        }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            checkSuites(last: 40) {
+              nodes {
+                status
+                conclusion
+                workflowRun {
+                  createdAt
+                  workflow { name }
+                }
+              }
+            }
+            statusCheckRollup {
+              state
+              contexts(first: 100) {
+                pageInfo { hasNextPage endCursor }
+                nodes {
+                  ... on CheckRun {
+                    name
+                    status
+                    conclusion
+                    detailsUrl
+                    startedAt
+                    completedAt
+                    checkSuite {
+                      createdAt
+                      workflowRun { createdAt workflow { name } }
+                    }
+                  }
+                  ... on StatusContext {
+                    context
+                    state
+                    targetUrl
+                    createdAt
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      reviews(last: 30) {
+        nodes {
+          id
+          state
+          body
+          submittedAt
+          commit { oid }
+          author { __typename login }
+        }
+      }
+      reviewThreads(last: 50) {
+        nodes {
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 15) {
+            nodes {
+              id
+              databaseId
+              body
+              createdAt
+              author { __typename login }
+            }
+          }
+        }
+      }
+      comments(last: 30) {
+        nodes {
+          id
+          databaseId
+          body
+          createdAt
+          author { __typename login }
+        }
+      }
+    }
+  }
+}
+`;
+
+const POLL_MERGE_QUEUE_QUERY = `
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
       mergeQueueEntry {
         id
         position
@@ -534,93 +646,6 @@ query($owner: String!, $name: String!, $number: Int!) {
               }
             }
           }
-        }
-      }
-      author { login }
-      reviewRequests(first: 25) {
-        nodes {
-          requestedReviewer {
-            ... on User { login }
-          }
-        }
-      }
-      commits(last: 1) {
-        nodes {
-          commit {
-            checkSuites(last: 100) {
-              nodes {
-                status
-                conclusion
-                workflowRun {
-                  createdAt
-                  workflow { name }
-                }
-              }
-            }
-            statusCheckRollup {
-              state
-              contexts(first: 100) {
-                pageInfo { hasNextPage endCursor }
-                nodes {
-                  ... on CheckRun {
-                    name
-                    status
-                    conclusion
-                    detailsUrl
-                    startedAt
-                    completedAt
-                    checkSuite {
-                      createdAt
-                      workflowRun { createdAt workflow { name } }
-                    }
-                  }
-                  ... on StatusContext {
-                    context
-                    state
-                    targetUrl
-                    createdAt
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-      reviews(last: 50) {
-        nodes {
-          id
-          state
-          body
-          submittedAt
-          commit { oid }
-          author { __typename login }
-        }
-      }
-      reviewThreads(last: 100) {
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          comments(first: 30) {
-            nodes {
-              id
-              databaseId
-              body
-              createdAt
-              author { __typename login }
-            }
-          }
-        }
-      }
-      comments(last: 50) {
-        nodes {
-          id
-          databaseId
-          body
-          createdAt
-          author { __typename login }
         }
       }
     }
@@ -744,7 +769,11 @@ function parseCheckContextNodes(nodes: readonly any[] | undefined): PrCheckItem[
 	return out;
 }
 
-export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
+export function createGitHubGateway(
+	exec: ExecFn = defaultExec,
+	options?: { codeownersSettleMs?: number },
+): GitHubGateway {
+	const codeownersSettleMs = options?.codeownersSettleMs ?? (exec === defaultExec ? 6_000 : 0);
 	async function graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
 		const payload = JSON.stringify({ query, variables });
 		const out = await runOrThrow(exec, "gh", ["api", "graphql", "--input", "-"], { stdin: payload });
@@ -984,12 +1013,24 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 			return { number, url, nodeId, reused, notes };
 		},
 
-		async pollPrSnapshot(repo: string, prNumber: number): Promise<PrSnapshot> {
+		async pollPrSnapshot(
+			repo: string,
+			prNumber: number,
+			pollOpts?: { knownGreenSha?: string },
+		): Promise<PrSnapshot> {
 			const { owner, name } = splitRepo(repo);
 			// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw response
 			const data = await graphql<any>(POLL_PR_QUERY, { owner, name, number: prNumber });
 			const pr = data?.repository?.pullRequest;
 			if (!pr) throw new Error(`PR #${prNumber} not found in ${repo}`);
+			const rateLimit: GraphqlRateLimit | undefined =
+				typeof data?.rateLimit?.remaining === "number"
+					? {
+							remaining: Number(data.rateLimit.remaining),
+							resetAt: typeof data.rateLimit.resetAt === "string" ? data.rateLimit.resetAt : undefined,
+							cost: typeof data.rateLimit.cost === "number" ? Number(data.rateLimit.cost) : undefined,
+						}
+					: undefined;
 			const prAuthor: string = pr.author?.login ?? "";
 
 			const requestedReviewers: string[] = [];
@@ -998,12 +1039,21 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				if (typeof login === "string" && login) requestedReviewers.push(login);
 			}
 
+			const headOid = String(pr.headRefOid ?? "");
 			const commitNode = pr.commits?.nodes?.[0]?.commit;
 			const rollup = commitNode?.statusCheckRollup;
 			const rollupState: string | undefined = typeof rollup?.state === "string" ? rollup.state : undefined;
 			const checks: PrCheckItem[] = parseCheckContextNodes(rollup?.contexts?.nodes);
+			appendPendingWorkflowSuites(checks, commitNode?.checkSuites?.nodes);
+
+			const page1CleanGreen =
+				rollupState === "SUCCESS" &&
+				Boolean(headOid) &&
+				pollOpts?.knownGreenSha === headOid &&
+				checks.every((c) => !isPrCheckPending(c) && !FAILED_CONCLUSIONS.has(c.conclusion.toUpperCase()));
+
 			let cursor: string | null =
-				rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor
+				!page1CleanGreen && rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor
 					? String(rollup.contexts.pageInfo.endCursor)
 					: null;
 			let checksTruncated = false;
@@ -1023,7 +1073,9 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 						: null;
 			}
 			if (cursor) checksTruncated = true;
-			appendPendingWorkflowSuites(checks, commitNode?.checkSuites?.nodes);
+			if (!page1CleanGreen) {
+				appendPendingWorkflowSuites(checks, commitNode?.checkSuites?.nodes);
+			}
 
 			const reviews: PrReviewItem[] = (pr.reviews?.nodes ?? []).map((r: any) => ({
 				id: String(r.id),
@@ -1060,7 +1112,19 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				createdAt: String(c.createdAt ?? ""),
 			}));
 
-			const mqRaw = pr.mergeQueueEntry;
+			// Lazily fetch merge-queue check runs & peer entries ONLY when this PR is actually in the merge queue!
+			let mqRaw = pr.mergeQueueEntry;
+			if (mqRaw?.id) {
+				try {
+					// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw response
+					const mqData = await graphql<any>(POLL_MERGE_QUEUE_QUERY, { owner, name, number: prNumber });
+					if (mqData?.repository?.pullRequest?.mergeQueueEntry?.id) {
+						mqRaw = mqData.repository.pullRequest.mergeQueueEntry;
+					}
+				} catch {
+					// Fall back to lightweight summary from main query
+				}
+			}
 			const toCheckSnaps = (nodes: readonly any[] | undefined) =>
 				parseCheckContextNodes(nodes).map((item) => ({
 					kind: "check_run" as const,
@@ -1104,7 +1168,7 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				isDraft: Boolean(pr.isDraft),
 				headRefName: String(pr.headRefName ?? ""),
 				baseRefName: String(pr.baseRefName ?? ""),
-				headRefOid: String(pr.headRefOid ?? ""),
+				headRefOid: headOid,
 				mergeable: String(pr.mergeable ?? "UNKNOWN"),
 				inMergeQueue: Boolean(pr.mergeQueueEntry?.id),
 				...(mergeQueueEntry ? { mergeQueueEntry } : {}),
@@ -1112,6 +1176,7 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				requestedReviewers,
 				rollupState,
 				checksTruncated,
+				...(rateLimit ? { rateLimit } : {}),
 				checks,
 				reviews,
 				threads,
@@ -1143,7 +1208,10 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 			const desiredLower = new Set(desired.map((r) => r.toLowerCase()));
 
 			if (params.prConfig.trimAutoReviewers && desired.length > 0) {
-				// Re-poll after marking ready in case CODEOWNERS auto-requested reviewers
+				// GitHub's async CODEOWNERS bot typically adds auto-reviewers 2-5s AFTER `gh pr ready`.
+				if (snap.isDraft && codeownersSettleMs > 0) {
+					await new Promise((r) => setTimeout(r, codeownersSettleMs));
+				}
 				const refreshed = await this.pollPrSnapshot(params.repo, params.prNumber);
 				const toRemove = refreshed.requestedReviewers.filter((r) => !desiredLower.has(r.toLowerCase()));
 				if (toRemove.length > 0) {
@@ -1183,6 +1251,27 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 			}
 
 			return { notes };
+		},
+
+		async trimRequestedReviewers(
+			repo: string,
+			prNumber: number,
+			currentRequested: readonly string[],
+			desiredReviewers: readonly string[],
+		): Promise<string[]> {
+			const desiredLower = new Set(
+				desiredReviewers.map((r) => r.replace(/^@/, "").trim().toLowerCase()).filter(Boolean),
+			);
+			if (desiredLower.size === 0) return [];
+			const toRemove = currentRequested.filter((r) => !desiredLower.has(r.toLowerCase()));
+			if (toRemove.length === 0) return [];
+			const { owner, name } = splitRepo(repo);
+			await exec(
+				"gh",
+				["api", "-X", "DELETE", `repos/${owner}/${name}/pulls/${prNumber}/requested_reviewers`, "--input", "-"],
+				{ stdin: JSON.stringify({ reviewers: toRemove }) },
+			);
+			return toRemove;
 		},
 
 		async replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {

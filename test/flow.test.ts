@@ -51,6 +51,7 @@ import {
 	formatErrorMessage,
 	formatStepCostBreakdown,
 } from "../src/flow/workflow.ts";
+import { scalePollDelayForRateLimit } from "../src/github.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 
 function makeModelsWithFaux() {
@@ -2636,5 +2637,141 @@ describe("prompt & config papercut guards", () => {
 		// But if truncated, still fail closed even if a superseded failure was seen on page 1
 		const clsSupersededTrunc = classifyPrChecks(supersededChecks, false, [], { rollupState: "FAILURE", checksTruncated: true });
 		assert.equal(clsSupersededTrunc.state, "failure");
+	});
+
+	it("scales poll delays when GraphQL quota is low, skips page-2 on known green SHAs, and trims late CODEOWNERS reviewers on first human_review_loop poll", async () => {
+		const T0 = 1_700_000_000_000;
+		assert.equal(scalePollDelayForRateLimit(45_000, { remaining: 2500 }, T0), 45_000);
+		assert.equal(scalePollDelayForRateLimit(45_000, { remaining: 800 }, T0), 120_000);
+		assert.equal(scalePollDelayForRateLimit(45_000, { remaining: 300 }, T0), 240_000);
+		assert.equal(
+			scalePollDelayForRateLimit(45_000, { remaining: 20, resetAt: new Date(T0 + 180_000).toISOString() }, T0),
+			185_000,
+		);
+		// Synthetic <1s test poll intervals stay untouched
+		assert.equal(scalePollDelayForRateLimit(30, { remaining: 10 }, T0), 30);
+
+		// Verify pollPrSnapshot skips page 2 when knownGreenSha matches & rollupState is SUCCESS
+		let gqlCalls = 0;
+		const mockExec: ExecFn = async (_cmd, _args, opts) => {
+			gqlCalls++;
+			const body = JSON.parse(opts?.stdin ?? "{}") as { query?: string };
+			assert.ok(!body.query?.includes("after: $cursor"), "should not paginate page 2 on known-green unchanged SHA");
+			return {
+				exitCode: 0,
+				stderr: "",
+				stdout: JSON.stringify({
+					data: {
+						rateLimit: { remaining: 4200, cost: 1, resetAt: "2026-12-15T16:00:00Z" },
+						repository: {
+							pullRequest: {
+								id: "PR_1",
+								number: 73490,
+								url: "https://github.com/org/repo/pull/73490",
+								title: "test",
+								state: "OPEN",
+								isDraft: false,
+								headRefName: "b",
+								baseRefName: "main",
+								headRefOid: "sha-green",
+								mergeable: "MERGEABLE",
+								author: { login: "alice" },
+								reviewRequests: { nodes: [] },
+								commits: {
+									nodes: [
+										{
+											commit: {
+												checkSuites: { nodes: [] },
+												statusCheckRollup: {
+													state: "SUCCESS",
+													contexts: {
+														pageInfo: { hasNextPage: true, endCursor: "MTAw" },
+														nodes: [{ name: "Lint", status: "COMPLETED", conclusion: "SUCCESS" }],
+													},
+												},
+											},
+										},
+									],
+								},
+								reviews: { nodes: [] },
+								reviewThreads: { nodes: [] },
+								comments: { nodes: [] },
+							},
+						},
+					},
+				}),
+			};
+		};
+		const gwMock = createGitHubGateway(mockExec);
+		const snap = await gwMock.pollPrSnapshot("org/repo", 73490, { knownGreenSha: "sha-green" });
+		assert.equal(gqlCalls, 1);
+		assert.equal(snap.rateLimit?.remaining, 4200);
+		assert.equal(snap.checksTruncated, false);
+
+		// Verify second-pass trimRequestedReviewers runs once on human_review_loop entry
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-trim-late-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { models } = makeModelsWithFaux();
+		const trimmedCalls: string[][] = [];
+		let polls = 0;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() { return "sha-1"; },
+			async getDiffStat() { return "1 file"; },
+			async getCommitLog() { return "- sha-1 feat"; },
+			async openDraftPr() { return { number: 700, url: "u", nodeId: "N", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				polls++;
+				return baseSnapshot({
+					number: 700,
+					id: "N",
+					state: polls >= 3 ? "MERGED" : "OPEN",
+					isDraft: false,
+					headRefOid: "sha-1",
+					requestedReviewers: ["npepinpe", "mkavanagh", "deepthidevaki"],
+				});
+			},
+			async requestCopilotReview() {},
+			async markPrReady() { return { notes: [] }; },
+			async trimRequestedReviewers(_repo, _pr, current, desired) {
+				const desiredSet = new Set(desired);
+				const removed = current.filter((r) => !desiredSet.has(r));
+				trimmedCalls.push(removed);
+				return removed;
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({ storage, projectRoot: tmpDir, models, gateway, startScheduling: true });
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "late-trim",
+					startPhase: "human_review_loop",
+					prNumber: 700,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					prConfig: {
+						...makeInput(tmpDir).prConfig,
+						reviewers: ["npepinpe"],
+						trimAutoReviewers: true,
+					},
+				}),
+			);
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["late-trim"]?.phase === "done");
+			assert.equal(trimmedCalls.length, 1);
+			assert.deepEqual(trimmedCalls[0], ["mkavanagh", "deepthidevaki"]);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });
