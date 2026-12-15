@@ -48,6 +48,7 @@ import {
 import {
 	PrFlowEngine,
 	formatStepCostBreakdown,
+	selectWidgetFlows,
 	type HungToolAlert,
 	type LiveFlowActivity,
 } from "./workflow.ts";
@@ -825,17 +826,16 @@ export class FlowController {
 		const ctx = this.#ctx;
 		if (!ctx?.hasUI) return;
 
-		const flows = Object.values(this.#ledger.flows);
-		const active = flows.filter((f) => !TERMINAL_PHASES.has(f.phase));
+		const { visible, overflowCount } = selectWidgetFlows(Object.values(this.#ledger.flows), 4);
 
-		if (active.length === 0) {
+		if (visible.length === 0) {
 			ctx.ui.setWidget(WIDGET_KEY, undefined);
 			return;
 		}
 
 		const theme = ctx.ui.theme;
 		const widgetLines: string[] = [];
-		for (const f of active.slice(0, 4)) {
+		for (const f of visible) {
 			const tag = f.prNumber ? `#${f.prNumber}` : f.flowId;
 			const tagUrl = f.prNumber
 				? f.prUrl || (f.repo ? `https://github.com/${f.repo}/pull/${f.prNumber}` : undefined)
@@ -876,6 +876,9 @@ export class FlowController {
 					theme.fg("dim", "shepherd ") + styledTag + theme.fg("dim", " · ") + styledStatus + warn,
 				);
 			}
+		}
+		if (overflowCount > 0) {
+			widgetLines.push(theme.fg("dim", `shepherd +${overflowCount} more active`));
 		}
 		ctx.ui.setWidget(WIDGET_KEY, widgetLines, { placement: "aboveEditor" });
 	}

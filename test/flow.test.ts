@@ -50,6 +50,7 @@ import {
 	deriveLiveActivity,
 	formatErrorMessage,
 	formatStepCostBreakdown,
+	selectWidgetFlows,
 } from "../src/flow/workflow.ts";
 import { scalePollDelayForRateLimit } from "../src/github.ts";
 import { buildWorkspaceView } from "../src/view.ts";
@@ -2773,5 +2774,49 @@ describe("prompt & config papercut guards", () => {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+
+	it("prioritizes working and needs-attention flows in the above-editor widget and omits quiet human_review_loop PRs", () => {
+		const mk = (id: string, phase: string, extra: Record<string, unknown> = {}) => ({
+			flowId: id,
+			taskId: 1,
+			title: id,
+			repo: "org/repo",
+			worktree: "/tmp/wt",
+			branch: id,
+			baseBranch: "main",
+			phase,
+			statusLine: phase,
+			reviewRound: 0,
+			botFixRound: 0,
+			createdAt: 1000,
+			updatedAt: 1000,
+			totalCostUsd: 0,
+			...extra,
+		});
+
+		const flows = [
+			mk("hr-quiet-1", "human_review_loop", { updatedAt: 9000 }),
+			mk("hr-quiet-2", "human_review_loop", { updatedAt: 8000 }),
+			mk("hr-quiet-3", "human_review_loop", { updatedAt: 7000 }),
+			mk("hr-quiet-4", "human_review_loop", { updatedAt: 6000 }),
+			mk("draft-poll", "bot_review_loop", { updatedAt: 5000 }),
+			mk("queued-build", "wait_local_slot", { updatedAt: 4000 }),
+			mk("needs-ack", "awaiting_ready_ack", { updatedAt: 3000 }),
+			mk("working-impl", "implement", { activeConversationId: 42, updatedAt: 2000 }),
+			mk("hr-working", "human_fix", { activeConversationId: 43, updatedAt: 2500 }),
+		] as any;
+
+		const { visible, overflowCount } = selectWidgetFlows(flows, 4);
+		assert.deepEqual(
+			visible.map((f) => f.flowId),
+			["hr-working", "working-impl", "needs-ack", "queued-build"],
+		);
+		assert.equal(overflowCount, 1); // only draft-poll overflowed; all 4 quiet human_review_loop PRs were omitted!
+
+		// When all flows are quiet human_review_loop, widget hides completely
+		const allQuiet = selectWidgetFlows(flows.slice(0, 4), 4);
+		assert.equal(allQuiet.visible.length, 0);
+		assert.equal(allQuiet.overflowCount, 0);
 	});
 });
