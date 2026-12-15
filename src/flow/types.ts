@@ -70,6 +70,8 @@ export interface FlowModelsConfig {
 	describe: string;
 	fix: string;
 	triage: string;
+	/** Optional cheap read-only model for CI-only failure triage (outside the local build slot); "" disables. */
+	ciTriage?: string;
 }
 
 export interface FlowHooksConfig {
@@ -346,10 +348,19 @@ export type PRDeliveryCheckpoint = {
 		| "review"
 		| "describe_draft"
 		| "describe_ready"
+		| "ci_triage"
 		| "bot_fix"
 		| "revise"
 		| "human_triage"
 		| "human_fix";
+	/** Failed CI checks carried from read-only `ci_triage` into `bot_fix` if a code fix is needed. */
+	pendingCiChecks?: Array<{
+		name: string;
+		workflow?: string;
+		status: string;
+		conclusion: string;
+		url?: string;
+	}>;
 	waitModel?: string;
 	waitStartedAt?: number;
 	waitConversationId?: ConversationId;

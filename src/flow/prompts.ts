@@ -19,13 +19,18 @@ export interface TriageVerdict {
 
 export type BotFixOutcome = "FIXED" | "RERAN_FLAKE" | "UNRELATED_FLAKE" | "WAIT_CI";
 
+export type CiTriageOutcome = "CODE_FIX_NEEDED" | "RERAN_FLAKE" | "UNRELATED_FLAKE" | "WAIT_CI";
+
 const BUILD_WARNINGS_RULE =
 	"- Ignore pre-existing upstream build, annotation-processor, JVM, or dependency warnings outside your changed files — only fix warnings introduced by your diff, and do NOT call `ask_coordinator` to ask permission over unchanged upstream warnings.";
 
 function toolHygieneRule(baseBranch: string, readOnly: boolean): string {
 	const diffBase = baseBranch.startsWith("origin/") ? baseBranch : `origin/${baseBranch}`;
 	const fileTools = readOnly ? "`read`" : "`read`/`edit`/`write`";
-	return `- Tool hygiene: \`bash\` already runs with \`cwd\` set to the worktree (no need to run \`cd\`/\`pwd\` on every call). Prefer ${fileTools} over \`cat\`/\`sed\`/\`python3\` loops in \`bash\`, and diff against \`${diffBase}...HEAD\` (never local \`${baseBranch}\`).`;
+	const syncBuild = readOnly
+		? ""
+		: " Run build/test commands (e.g. `./gradlew`) synchronously with a generous `timeout` (e.g. 600s) instead of backgrounding with `&` and polling `tail`/`sleep` across turns.";
+	return `- Tool hygiene: \`bash\` already runs with \`cwd\` set to the worktree (no need to run \`cd\`/\`pwd\` on every call). Prefer ${fileTools} over \`cat\`/\`sed\`/\`python3\` loops in \`bash\`, and diff against \`${diffBase}...HEAD\` (never local \`${baseBranch}\`).${syncBuild}`;
 }
 
 export function buildImplementPrompt(input: PRDeliveryInput, extraNote?: string): string {
@@ -128,12 +133,44 @@ export function buildReviewPrompt(
 		.join("\n");
 }
 
+export function buildCiTriagePrompt(params: {
+	input: PRDeliveryInput;
+	prNumber: number;
+	failedChecks: readonly PrCheckItem[];
+	priorFlakeReruns: number;
+}): string {
+	const diffBase = params.input.baseBranch.startsWith("origin/")
+		? params.input.baseBranch
+		: `origin/${params.input.baseBranch}`;
+	return [
+		`You are performing a fast READ-ONLY CI failure triage on Draft PR #${params.prNumber} (${params.input.repo}).`,
+		`Worktree: ${params.input.worktree} | Branch: ${params.input.branch} | Prior flake reruns on this SHA: ${params.priorFlakeReruns}`,
+		"Do NOT edit files, do NOT run local Gradle/Maven builds, and do NOT wait/poll CI (`gh event listen` / `gh run watch` / `sleep` are forbidden).",
+		"",
+		"## Failing CI Checks",
+		...params.failedChecks.map(
+			(c) => `- ${c.name}${c.workflow ? ` (${c.workflow})` : ""}: ${c.conclusion}${c.url ? ` — ${c.url}` : ""}`,
+		),
+		"",
+		"## Instructions",
+		`1. Inspect the failed job logs via \`gh run view --job <id> --log-failed --repo ${params.input.repo}\` (or \`gh api repos/${params.input.repo}/actions/jobs/<id>/logs\`) and compare against this PR's changed modules (\`git diff --stat ${diffBase}...HEAD\`).`,
+		"2. Classify cleanly:",
+		"   - **Real PR failure** (compile/Spotless/Checkstyle/ArchUnit/NullAway/test failure caused by or touching this PR's changes): output a crisp diagnosis (exact failing test/check, file, error snippet) so the code-fixer can jump straight to fixing without re-downloading logs, and end with `CI_TRIAGE_VERDICT: CODE_FIX_NEEDED`.",
+		`   - **Unrelated infra/timeout/main-branch flake (first time):** if the failure is clearly unrelated (e.g. 0 test failures in Failsafe fork timeout, runner/network error, unrelated module timeout) and \`Prior flake reruns\` is 0, trigger \`gh run rerun <run-id> --failed --repo ${params.input.repo}\` once and end with \`CI_TRIAGE_VERDICT: RERAN_FLAKE\`. If \`gh run rerun\` says the workflow is still running, exit immediately with \`CI_TRIAGE_VERDICT: WAIT_CI\`.`,
+		"   - **Persistent upstream/main flake:** if already rerun or clearly a broken `main`-branch test unrelated to this PR, summarize the evidence concisely and end with `CI_TRIAGE_VERDICT: UNRELATED_FLAKE`.",
+		"",
+		"## Verdict Contract (exact marker on its own line)",
+		"`CI_TRIAGE_VERDICT: CODE_FIX_NEEDED` | `CI_TRIAGE_VERDICT: RERAN_FLAKE` | `CI_TRIAGE_VERDICT: WAIT_CI` | `CI_TRIAGE_VERDICT: UNRELATED_FLAKE`",
+	].join("\n");
+}
+
 export function buildBotFixPrompt(params: {
 	input: PRDeliveryInput;
 	prNumber: number;
 	failedChecks: readonly PrCheckItem[];
 	botFeedback: readonly HumanFeedbackItem[];
 	round: number;
+	triageDiagnosis?: string;
 }): string {
 	const sections: string[] = [
 		`You are fixing automated CI / bot review feedback on Draft PR #${params.prNumber} (${params.input.repo}).`,
@@ -148,6 +185,10 @@ export function buildBotFixPrompt(params: {
 				(c) => `- ${c.name}${c.workflow ? ` (${c.workflow})` : ""}: ${c.conclusion}${c.url ? ` — ${c.url}` : ""}`,
 			),
 		);
+	}
+
+	if (params.triageDiagnosis) {
+		sections.push("", "## Pre-Fetched CI Failure Diagnosis (from read-only triage)", params.triageDiagnosis);
 	}
 
 	if (params.botFeedback.length > 0) {
@@ -404,6 +445,15 @@ export function parseReviewVerdict(text: string): ReviewVerdict {
 	// Default conservatively to NEEDS_CHANGES if marker is missing so silent failures can't slip through
 	const verdict = match && match[1]!.toUpperCase() === "HAPPY" ? "HAPPY" : "NEEDS_CHANGES";
 	return { verdict, summary: text.trim().slice(0, 32_000) };
+}
+
+export function parseCiTriageVerdict(text: string): { verdict: CiTriageOutcome; summary: string } {
+	const match = text.match(/CI_TRIAGE_VERDICT:\s*(CODE_FIX_NEEDED|RERAN_FLAKE|UNRELATED_FLAKE|WAIT_CI)/i);
+	// Default conservatively to CODE_FIX_NEEDED if marker is missing so real failures are never dropped
+	const raw = match?.[1]?.toUpperCase();
+	const verdict: CiTriageOutcome =
+		raw === "RERAN_FLAKE" || raw === "UNRELATED_FLAKE" || raw === "WAIT_CI" ? raw : "CODE_FIX_NEEDED";
+	return { verdict, summary: text.trim().slice(0, 16_000) };
 }
 
 export function parseBotFixVerdict(text: string): BotFixOutcome {

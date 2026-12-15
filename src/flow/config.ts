@@ -19,6 +19,7 @@ export const DEFAULT_MODELS: FlowModelsConfig = {
 	describe: "github-copilot/gemini-4-neon:high",
 	fix: "github-copilot/gpt-6.3-astra:high",
 	triage: "github-copilot/claude-opus-5.5:high",
+	ciTriage: "github-copilot/claude-sonnet-5.5:medium",
 };
 
 export const DEFAULT_PR_CONFIG: PrMetadataConfig = {
@@ -140,6 +141,8 @@ export function loadProjectFlowConfig(projectRoot: string): ProjectFlowConfig {
 		describe: flow?.models?.describe?.trim() || DEFAULT_MODELS.describe,
 		fix: flow?.models?.fix?.trim() || DEFAULT_MODELS.fix,
 		triage: flow?.models?.triage?.trim() || DEFAULT_MODELS.triage,
+		ciTriage:
+			flow?.models?.ciTriage !== undefined ? flow.models.ciTriage.trim() : DEFAULT_MODELS.ciTriage,
 	};
 
 	const ignoreChecks = Array.isArray(flow?.ignoreChecks)
@@ -205,6 +208,8 @@ export function applyFlowOverrides(
 		describe: overrides?.models?.describe?.trim() || base.models.describe,
 		fix: overrides?.models?.fix?.trim() || base.models.fix,
 		triage: overrides?.models?.triage?.trim() || base.models.triage,
+		ciTriage:
+			overrides?.models?.ciTriage !== undefined ? overrides.models.ciTriage.trim() : base.models.ciTriage,
 	};
 
 	const pr: PrMetadataConfig = {

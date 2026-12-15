@@ -39,6 +39,7 @@ import {
 	recordCheckObservations,
 } from "../ci-eta.ts";
 import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
+import { loadProjectFlowConfig } from "./config.ts";
 import {
 	classifyPrChecks,
 	composePrBody,
@@ -52,6 +53,7 @@ import {
 } from "./github.ts";
 import {
 	buildBotFixPrompt,
+	buildCiTriagePrompt,
 	buildDescribePrPrompt,
 	buildHumanFixPrompt,
 	buildHumanTriagePrompt,
@@ -60,6 +62,7 @@ import {
 	buildReviewPrompt,
 	buildSimplifyPrompt,
 	parseBotFixVerdict,
+	parseCiTriageVerdict,
 	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
 	parseSimplifyVerdict,
@@ -104,6 +107,8 @@ export interface PrFlowEngineOptions {
 	callbacks?: EngineCallbacks;
 	/** Optional shell environment merged for sub-agent bash tools (e.g. JAVA_HOME from .pr-flow.json). */
 	shellEnv?: NodeJS.ProcessEnv;
+	/** Env variable names pre-exported from project config (surfaced to sub-agents so they skip wrapper scripts). */
+	configuredEnvKeys?: readonly string[];
 	/** Max concurrent heavy local build steps across flows in this engine (0 = unlimited). */
 	maxConcurrentLocalSteps?: number;
 	/** Poll interval while waiting for a local build slot (defaults to 5000ms; overridable in tests). */
@@ -112,10 +117,10 @@ export interface PrFlowEngineOptions {
 	now?: () => number;
 }
 
+/** Heavy write/build steps serialized by `maxConcurrentLocalSteps`. Read-only steps (`review`, `describe_*`, `ci_triage`, `human_triage`) run freely in parallel. */
 const LOCAL_BUILD_STEPS = new Set<string>([
 	"implement",
 	"simplify",
-	"review",
 	"bot_fix",
 	"revise",
 	"human_fix",
@@ -200,7 +205,7 @@ function readOptionalFile(filePath: string, maxChars = 14_000): string | undefin
 	}
 }
 
-function buildContextSections(projectRoot: string): Extension {
+function buildContextSections(projectRoot: string, configuredEnvKeys?: readonly string[]): Extension {
 	const contextSection = section("project_instructions", (input) => {
 		const parts: string[] = [];
 		const globalAgents = readOptionalFile(path.join(os.homedir(), ".pi", "agent", "AGENTS.md"), 8_000);
@@ -208,6 +213,12 @@ function buildContextSections(projectRoot: string): Extension {
 
 		const projectAgents = readOptionalFile(path.join(projectRoot, "AGENTS.md"), 12_000);
 		if (projectAgents) parts.push(`## Project AGENTS.md (${projectRoot})\n${projectAgents}`);
+
+		if (configuredEnvKeys && configuredEnvKeys.length > 0) {
+			parts.push(
+				`## Pre-configured Shell Environment\nAlready exported in \`bash\` for this project: ${configuredEnvKeys.map((k) => `\`${k}\``).join(", ")} (no need to re-export or write \`/tmp\` wrapper scripts).`,
+			);
+		}
 
 		const cwd = input.agent.cwd;
 		if (cwd && path.resolve(cwd) !== path.resolve(projectRoot)) {
@@ -658,6 +669,26 @@ export function createPRDeliveryTask(params: {
 	const { gateway, contextExt, coordExt, notify, getCiStats, onCiStatsUpdated } = params;
 	const maxConcurrentLocalSteps = Math.max(0, params.maxConcurrentLocalSteps ?? 0);
 	const localSlotPollMs = Math.max(20, params.localSlotPollMs ?? 5_000);
+
+	/**
+	 * Dynamically reload `ignoreChecks` from `.pr-flow.json` / `.shepherd.json` on each poll so
+	 * temporarily ignoring (or un-ignoring) a broken upstream check takes effect immediately on
+	 * already-running flows without restarting them. Falls back to `input.ignoreChecks` if no
+	 * project config file exists on disk.
+	 */
+	function resolveLiveIgnoreChecks(input: PRDeliveryInput) {
+		try {
+			const hasConfigFile =
+				fs.existsSync(path.join(input.projectRoot, ".pr-flow.json")) ||
+				fs.existsSync(path.join(input.projectRoot, ".shepherd.json"));
+			if (hasConfigFile) {
+				return loadProjectFlowConfig(input.projectRoot).ignoreChecks;
+			}
+		} catch {
+			// Fall back to snapshot rules on transient read error
+		}
+		return input.ignoreChecks;
+	}
 
 	function toCheckSnapshots(items: readonly PrCheckItem[]): CheckItemSnapshot[] {
 		return items.map((c) => ({
@@ -1194,7 +1225,10 @@ export function createPRDeliveryTask(params: {
 				const ctlKey = `ctl-${cp.seq}`;
 				const queued = cp.queuedStep;
 				const fallbackPhase: JumpablePhase = queued
-					? queued.step === "bot_fix" || queued.step === "revise" || queued.step === "describe_ready"
+					? queued.step === "bot_fix" ||
+						queued.step === "revise" ||
+						queued.step === "describe_ready" ||
+						queued.step === "ci_triage"
 						? (queued.returnPhase ?? "bot_review_loop")
 						: queued.step === "human_triage" || queued.step === "human_fix"
 							? "human_review_loop"
@@ -1271,7 +1305,7 @@ export function createPRDeliveryTask(params: {
 				const step = cp.waitStep ?? "implement";
 				const ctlKey = `ctl-${cp.seq}`;
 				const fallbackPhase: JumpablePhase =
-					step === "bot_fix" || step === "revise" || step === "describe_ready"
+					step === "bot_fix" || step === "revise" || step === "describe_ready" || step === "ci_triage"
 						? (cp.waitReturnPhase ?? "bot_review_loop")
 						: step === "human_triage" || step === "human_fix"
 							? "human_review_loop"
@@ -1525,6 +1559,153 @@ export function createPRDeliveryTask(params: {
 								`Approve to mark Ready & assign reviewers: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
 								`Or request tweaks first: pr_flow({ action: "reply", id: "${task.input.flowId}", decision: "revise", message: "..." })`,
 							].join("\n"),
+						},
+					);
+					return;
+				}
+
+				if (step === "ci_triage") {
+					const target = cp.waitReturnPhase ?? "bot_review_loop";
+					const triaged = parseCiTriageVerdict(answerText);
+					const sha = cp.watermark.lastSha ?? "";
+					const failedChecks = cp.pendingCiChecks ?? [];
+					const cleanBase = stripUndefined<PRDeliveryCheckpoint>({
+						...baseNext,
+						pendingCiChecks: undefined,
+					});
+
+					if (triaged.verdict === "WAIT_CI") {
+						const nextSeq = cleanBase.seq + 1;
+						const nextCtl = `ctl-${nextSeq}`;
+						const nextWm = stripUndefined<BotWatermark>({
+							...cleanBase.watermark,
+							seenFailedSha: undefined,
+						});
+						await runtime.commit(async (tx) => {
+							const ledger = await tx.doc(FlowLedgerDoc);
+							upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+								phase: target,
+								statusLine: `waiting for in-progress CI workflow run to finish → ci_triage`,
+								controlKey: nextCtl,
+							});
+							return {
+								status: "sleeping",
+								until: runtime.now() + task.input.pollActiveMs,
+								signals: [ControlSignal.key(nextCtl)],
+								checkpoint: {
+									...cleanBase,
+									phase: target,
+									seq: nextSeq,
+									watermark: nextWm,
+									lastSummary: triaged.summary,
+								},
+							};
+						}, context);
+						notify();
+						return;
+					}
+
+					if (triaged.verdict === "RERAN_FLAKE") {
+						const prevCount =
+							cleanBase.watermark.flakeRerunSha === sha ? (cleanBase.watermark.flakeRerunCount ?? 0) : 0;
+						const nextCount = prevCount + 1;
+						if (nextCount <= MAX_FLAKE_RERUNS_PER_SHA) {
+							const nextWm = stripUndefined<BotWatermark>({
+								...cleanBase.watermark,
+								seenFailedSha: undefined,
+								flakeRerunSha: sha || undefined,
+								flakeRerunCount: nextCount,
+							});
+							await runtime.commit(async (tx) => {
+								const ledger = await tx.doc(FlowLedgerDoc);
+								upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+									phase: target,
+									statusLine: `re-ran flaky CI job (${nextCount}/${MAX_FLAKE_RERUNS_PER_SHA}) → CI`,
+								});
+								return {
+									status: "running",
+									checkpoint: {
+										...cleanBase,
+										phase: target,
+										watermark: nextWm,
+										lastSummary: triaged.summary,
+									},
+								};
+							}, context);
+							notify();
+							return;
+						}
+					}
+
+					if (triaged.verdict === "UNRELATED_FLAKE" || triaged.verdict === "RERAN_FLAKE") {
+						await parkForAttention(
+							task.id,
+							task.input,
+							{ ...cleanBase, lastSummary: triaged.summary },
+							runtime,
+							context,
+							{
+								targetPhase: "awaiting_human_decision",
+								kind: "stuck_or_failed",
+								statusLine: `unrelated CI flake on #${cleanBase.prNumber ?? "?"} — needs decision`,
+								summary: `ci_triage diagnosed an unrelated upstream CI flake on Draft PR #${cleanBase.prNumber ?? "?"} (${sha.slice(0, 7) || "?"}): ${triaged.summary.slice(0, 500)}`,
+								retryPhase: "bot_review_loop",
+								notificationText: [
+									`[pr-flow:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit an unrelated CI flake (triaged read-only without holding build slot):`,
+									"",
+									triaged.summary.slice(0, 4_000),
+									"",
+									`Reply with \`decision: "retry"\` (after rerun/main fix), \`decision: "approve"\` (proceed to Ready gate anyway), or \`decision: "revise"\` (custom guidance).`,
+								].join("\n"),
+							},
+						);
+						return;
+					}
+
+					// CODE_FIX_NEEDED -> check botFixRound cap and launch write-capable bot_fix with pre-fetched diagnosis
+					const nextFixRound = cleanBase.botFixRound + 1;
+					if (nextFixRound > task.input.maxBotFixRounds) {
+						await parkForAttention(task.id, task.input, cleanBase, runtime, context, {
+							targetPhase: "awaiting_human_decision",
+							kind: "stuck_or_failed",
+							statusLine: `bot/CI fix cap (${task.input.maxBotFixRounds}) reached on PR #${cleanBase.prNumber ?? "?"}`,
+							summary: `Reached maxBotFixRounds (${task.input.maxBotFixRounds}) on Draft PR #${cleanBase.prNumber ?? "?"}. Diagnosis: ${triaged.summary.slice(0, 400)}`,
+							retryPhase: "bot_review_loop",
+							notificationText: [
+								`[pr-flow:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
+								"",
+								triaged.summary.slice(0, 3_000),
+								"",
+								`Reply with \`decision: "revise"\` (guidance), \`decision: "retry"\` (fresh rounds), or \`decision: "approve"\` (move to Ready gate anyway).`,
+							].join("\n"),
+						});
+						return;
+					}
+
+					const nextWm = stripUndefined<BotWatermark>({
+						...cleanBase.watermark,
+						seenFailedSha: sha || cleanBase.watermark.seenFailedSha,
+					});
+					await startAgentStep(
+						task.id,
+						task.input,
+						{ ...cleanBase, botFixRound: nextFixRound, watermark: nextWm },
+						runtime,
+						context,
+						{
+							step: "bot_fix",
+							modelSpec: task.input.models.fix,
+							readOnly: false,
+							prompt: buildBotFixPrompt({
+								input: task.input,
+								prNumber: cleanBase.prNumber ?? 0,
+								failedChecks,
+								botFeedback: [],
+								round: nextFixRound,
+								triageDiagnosis: triaged.summary,
+							}),
+							statusLine: `fixing CI on Draft PR #${cleanBase.prNumber ?? "?"} (round ${nextFixRound})`,
+							returnPhase: "bot_review_loop",
 						},
 					);
 					return;
@@ -1805,7 +1986,8 @@ export function createPRDeliveryTask(params: {
 
 				let wm = markAllSnapshotNoiseSeen(snapshot, activeCp.watermark);
 				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
-				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks, {
+				const liveIgnoreChecks = resolveLiveIgnoreChecks(task.input);
+				const checks = classifyPrChecks(snapshot.checks, isStacked, liveIgnoreChecks, {
 					rollupState: snapshot.rollupState,
 					checksTruncated: snapshot.checksTruncated,
 				});
@@ -1899,6 +2081,41 @@ export function createPRDeliveryTask(params: {
 				}
 
 				if (hasNewCiFailure || botFeedback.length > 0) {
+					// Cheap read-only CI triage first when ONLY CI failed (0 bot review threads) and ciTriage model is configured:
+					// runs outside LOCAL_BUILD_STEPS so upstream flakes never block another PR's Gradle build or burn botFixRound!
+					const ciTriageModel = task.input.models.ciTriage?.trim();
+					if (hasNewCiFailure && botFeedback.length === 0 && ciTriageModel) {
+						const priorFlakeReruns =
+							wm.flakeRerunSha === snapshot.headRefOid ? (wm.flakeRerunCount ?? 0) : 0;
+						const triageCp = stripUndefined<PRDeliveryCheckpoint>({
+							...activeCp,
+							prNodeId: snapshot.id,
+							prUrl: snapshot.url,
+							watermark: { ...wm, seenFailedSha: snapshot.headRefOid },
+							pendingCiChecks: checks.failedChecks.map((c) => ({
+								name: c.name,
+								...(c.workflow ? { workflow: c.workflow } : {}),
+								status: c.status,
+								conclusion: c.conclusion,
+								...(c.url ? { url: c.url } : {}),
+							})),
+						});
+						await startAgentStep(task.id, task.input, triageCp, runtime, context, {
+							step: "ci_triage",
+							modelSpec: ciTriageModel,
+							readOnly: true,
+							prompt: buildCiTriagePrompt({
+								input: task.input,
+								prNumber: snapshot.number,
+								failedChecks: checks.failedChecks,
+								priorFlakeReruns,
+							}),
+							statusLine: `triaging CI failure on Draft PR #${snapshot.number}`,
+							returnPhase: "bot_review_loop",
+						});
+						return;
+					}
+
 					const nextFixRound = cp.botFixRound + 1;
 					if (nextFixRound > task.input.maxBotFixRounds) {
 						await parkForAttention(task.id, task.input, { ...cp, watermark: wm }, runtime, context, {
@@ -2061,7 +2278,7 @@ export function createPRDeliveryTask(params: {
 					checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
-				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, task.input.ignoreChecks, runtime.now());
+				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, liveIgnoreChecks, runtime.now());
 				const statusMsg =
 					checks.state === "pending"
 						? !copilotSatisfied && wm.copilotRequestedForSha
@@ -2282,7 +2499,8 @@ export function createPRDeliveryTask(params: {
 				}
 
 				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
-				const checks = classifyPrChecks(snapshot.checks, isStacked, task.input.ignoreChecks, {
+				const liveIgnoreChecks = resolveLiveIgnoreChecks(task.input);
+				const checks = classifyPrChecks(snapshot.checks, isStacked, liveIgnoreChecks, {
 					rollupState: snapshot.rollupState,
 					checksTruncated: snapshot.checksTruncated,
 				});
@@ -2384,7 +2602,7 @@ export function createPRDeliveryTask(params: {
 				const { ciEtaTag, mqTag } = computeSnapshotEtas(
 					snapshot,
 					task.input.repo,
-					task.input.ignoreChecks,
+					liveIgnoreChecks,
 					runtime.now(),
 				);
 				const statusMsg = snapshot.inMergeQueue
@@ -3032,7 +3250,7 @@ export class PrFlowEngine {
 			});
 		};
 
-		const contextExt = buildContextSections(options.projectRoot);
+		const contextExt = buildContextSections(options.projectRoot, options.configuredEnvKeys);
 		const coordExt = createAskCoordinatorExtension(
 			notify,
 			options.maxConcurrentLocalSteps,
@@ -3120,6 +3338,7 @@ export class PrFlowEngine {
 		gateway?: GitHubGateway;
 		callbacks?: EngineCallbacks;
 		shellEnv?: NodeJS.ProcessEnv;
+		configuredEnvKeys?: readonly string[];
 		maxConcurrentLocalSteps?: number;
 		localSlotPollMs?: number;
 		startScheduling?: boolean;
@@ -3136,6 +3355,7 @@ export class PrFlowEngine {
 				gateway: params.gateway,
 				callbacks: params.callbacks,
 				...(params.shellEnv ? { shellEnv: params.shellEnv } : {}),
+				...(params.configuredEnvKeys ? { configuredEnvKeys: params.configuredEnvKeys } : {}),
 				...(params.maxConcurrentLocalSteps !== undefined
 					? { maxConcurrentLocalSteps: params.maxConcurrentLocalSteps }
 					: {}),

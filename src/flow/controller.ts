@@ -114,6 +114,8 @@ function humanPhaseLabel(phase: string): string {
 			return "writing PR description";
 		case "open_draft":
 			return "opening draft";
+		case "ci_triage":
+			return "triaging CI";
 		case "bot_fix":
 			return "fixing bots/CI";
 		case "revise":
@@ -903,15 +905,15 @@ export class FlowController {
 		});
 
 		const cfg = loadProjectFlowConfig(this.#projectRoot);
-		const shellEnv =
-			Object.keys(cfg.env).length > 0 ? { ...process.env, ...cfg.env } : undefined;
+		const envKeys = Object.keys(cfg.env);
+		const shellEnv = envKeys.length > 0 ? { ...process.env, ...cfg.env } : undefined;
 
 		this.#engine = await PrFlowEngine.openSqlite({
 			dbPath: paths.dbPath,
 			lockPath: paths.lockPath,
 			projectRoot: this.#projectRoot,
 			models,
-			...(shellEnv ? { shellEnv } : {}),
+			...(shellEnv ? { shellEnv, configuredEnvKeys: envKeys } : {}),
 			maxConcurrentLocalSteps: cfg.maxConcurrentLocalSteps,
 			startScheduling,
 			callbacks: {

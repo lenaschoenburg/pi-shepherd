@@ -34,6 +34,7 @@ import {
 	buildReviewPrompt,
 	buildSimplifyPrompt,
 	parseBotFixVerdict,
+	parseCiTriageVerdict,
 	parseRefreshDescriptionVerdict,
 	parseReviewVerdict,
 	parseSimplifyVerdict,
@@ -2233,6 +2234,199 @@ describe("prompt & config papercut guards", () => {
 			await eng.replyFlow({ flowId: "retrycap", decision: "retry" });
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["retrycap"]?.phase === "awaiting_ready_ack");
 			assert.equal(failCount, 2);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("runs read-only ci_triage outside the build slot (UNRELATED_FLAKE + CODE_FIX_NEEDED handoff), reloads ignoreChecks dynamically, and enforces sync-build hygiene", async () => {
+		// 1. Prompt & config checks
+		const impl = buildImplementPrompt(makeInput("/tmp/wt"));
+		assert.match(impl, /synchronously/i);
+		assert.match(impl, /tail/i);
+		assert.equal(parseCiTriageVerdict("Flake.\nCI_TRIAGE_VERDICT: UNRELATED_FLAKE").verdict, "UNRELATED_FLAKE");
+		assert.equal(parseCiTriageVerdict("Reran.\nCI_TRIAGE_VERDICT: RERAN_FLAKE").verdict, "RERAN_FLAKE");
+		assert.equal(parseCiTriageVerdict("Broken test.\nCI_TRIAGE_VERDICT: CODE_FIX_NEEDED").verdict, "CODE_FIX_NEEDED");
+		assert.equal(parseCiTriageVerdict("No marker").verdict, "CODE_FIX_NEEDED");
+
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-citriage-"));
+		const wt1 = path.join(tmpDir, "wt1");
+		const wt2 = path.join(tmpDir, "wt2");
+		const wt3 = path.join(tmpDir, "wt3");
+		fs.mkdirSync(wt1);
+		fs.mkdirSync(wt2);
+		fs.mkdirSync(wt3);
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const { faux, models } = makeModelsWithFaux();
+
+		// Default config loads ciTriage model
+		fs.writeFileSync(path.join(tmpDir, ".shepherd.json"), JSON.stringify({ repo: "org/repo", ignoreChecks: [] }));
+		assert.equal(loadProjectFlowConfig(tmpDir).models.ciTriage, "github-copilot/claude-sonnet-5.5:medium");
+
+		let releaseHolder: (() => void) | undefined;
+		let notifyHolderStarted: (() => void) | undefined;
+		const holderStarted = new Promise<void>((r) => {
+			notifyHolderStarted = r;
+		});
+		let botFixReceivedDiagnosis = false;
+		let pr903Fixed = false;
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() {
+				return "sha-tri";
+			},
+			async getDiffStat() {
+				return "1 file";
+			},
+			async getCommitLog() {
+				return "- sha feat: tri";
+			},
+			async openDraftPr(p) {
+				const num = p.branch === "b1" ? 901 : p.branch === "b2" ? 902 : 903;
+				return { number: num, url: `https://github.com/org/repo/pull/${num}`, nodeId: `PR_${num}`, reused: false, notes: [] };
+			},
+			async updatePrBody() {},
+			async pollPrSnapshot(_repo, prNumber) {
+				if (prNumber === 902) {
+					return baseSnapshot({
+						number: 902,
+						headRefOid: "sha-flake-902",
+						checks: [
+							{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+							{ name: "Root Acceptance Tests ITs (1)", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" },
+						],
+					});
+				}
+				if (prNumber === 903 && !pr903Fixed) {
+					return baseSnapshot({
+						number: 903,
+						headRefOid: "sha-real-903",
+						checks: [{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+					});
+				}
+				return baseSnapshot({ number: prNumber, headRefOid: "sha-tri" });
+			},
+			async requestCopilotReview() {},
+			async markPrReady() {
+				return { notes: [] };
+			},
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		const smartResponder = async (ctx: { messages: readonly unknown[] }) => {
+			const prompt = JSON.stringify(ctx.messages);
+			if (prompt.includes("READ-ONLY CI failure triage")) {
+				if (prompt.includes("#902")) {
+					return fauxAssistantMessage(
+						"BackupRestoreIT 20m timeout (0 failures).\nCI_TRIAGE_VERDICT: UNRELATED_FLAKE",
+					);
+				}
+				return fauxAssistantMessage(
+					"NullAway error in Foo.java:42.\nCI_TRIAGE_VERDICT: CODE_FIX_NEEDED",
+				);
+			}
+			if (prompt.includes("Pre-Fetched CI Failure Diagnosis") && prompt.includes("NullAway error in Foo.java:42")) {
+				botFixReceivedDiagnosis = true;
+				pr903Fixed = true;
+				return fauxAssistantMessage("Fixed NullAway.\nBOT_FIX_VERDICT: FIXED");
+			}
+			return fauxAssistantMessage("PR description");
+		};
+
+		faux.setResponses([
+			// Flow 1 (holder): holds the sole local build slot in `implement`
+			async () => {
+				notifyHolderStarted?.();
+				await new Promise<void>((r) => {
+					releaseHolder = r;
+				});
+				return fauxAssistantMessage("Holder implemented");
+			},
+			smartResponder,
+			smartResponder,
+			smartResponder,
+			smartResponder,
+			smartResponder,
+		]);
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				maxConcurrentLocalSteps: 1,
+				localSlotPollMs: 30,
+				configuredEnvKeys: ["JAVA_HOME"],
+				startScheduling: true,
+			});
+
+			// Start Flow 1 to occupy the sole local build slot
+			await eng.startFlow(
+				makeInput(wt1, {
+					flowId: "tri-hold",
+					projectRoot: tmpDir,
+					branch: "b1",
+					simplify: false,
+					prConfig: { ...makeInput(wt1).prConfig, copilotReview: false },
+				}),
+			);
+			await holderStarted;
+
+			// Start Flow 2 (CI flake) WITH ciTriage enabled while Flow 1 holds the build slot!
+			// Flow 2 MUST complete ci_triage -> awaiting_human_decision WITHOUT waiting for Flow 1 AND with botFixRound === 0!
+			await eng.startFlow(
+				makeInput(wt2, {
+					flowId: "tri-flake",
+					projectRoot: tmpDir,
+					branch: "b2",
+					startPhase: "bot_review_loop",
+					prNumber: 902,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					models: { ...makeInput(wt2).models, ciTriage: "faux/reviewer:low" },
+					prConfig: { ...makeInput(wt2).prConfig, copilotReview: false },
+				}),
+			);
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["tri-flake"]?.phase === "awaiting_human_decision");
+			assert.equal((await eng.snapshotLedger()).flows["tri-flake"]!.botFixRound, 0);
+
+			// Dynamic ignoreChecks reload: write ignoreChecks into .shepherd.json while running and retry Flow 2 -> immediately goes green!
+			fs.writeFileSync(
+				path.join(tmpDir, ".shepherd.json"),
+				JSON.stringify({
+					repo: "org/repo",
+					ignoreChecks: [{ namePrefix: "Root Acceptance Tests" }],
+				}),
+			);
+			await eng.replyFlow({ flowId: "tri-flake", decision: "retry" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["tri-flake"]?.phase === "awaiting_ready_ack");
+
+			// Release Flow 1 and verify Flow 3 (real code failure) hands triage diagnosis straight into bot_fix!
+			releaseHolder?.();
+			await eng.startFlow(
+				makeInput(wt3, {
+					flowId: "tri-code",
+					projectRoot: tmpDir,
+					branch: "b3",
+					startPhase: "bot_review_loop",
+					prNumber: 903,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+					models: { ...makeInput(wt3).models, ciTriage: "faux/reviewer:low" },
+					prConfig: { ...makeInput(wt3).prConfig, copilotReview: false },
+				}),
+			);
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["tri-code"]?.phase === "awaiting_ready_ack");
+			assert.equal(botFixReceivedDiagnosis, true);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });
