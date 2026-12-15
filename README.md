@@ -64,7 +64,7 @@ Place `.shepherd.json` in a project or working directory (searched upward to `$H
 | --- | --- |
 | `Alt+W` | Toggle the right-hand sidebar |
 | `/sidebar [stacks\|epic\|show\|hide\|toggle\|refresh]` | Switch view, control, or refresh the sidebar |
-| `/shepherd [on\|off\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, and auto-wake |
+| `/shepherd [on\|off\|status\|epic\|refresh\|#pr]` | Manage watched PRs, backlog, ETA calibration, and auto-wake |
 | Header buttons `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
 

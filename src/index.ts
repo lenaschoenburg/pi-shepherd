@@ -82,6 +82,7 @@ const MODE_ENTRY_TYPE = "shepherd-mode";
 const LEGACY_MODE_ENTRY_TYPE = "pr-watch-mode";
 const SIDEBAR_VIEW_ENTRY_TYPE = "shepherd-sidebar-view";
 const WAKE_MESSAGE_TYPE = "shepherd";
+const STATUS_MESSAGE_TYPE = "shepherd-status";
 
 const POLL_FAST_MS = 15_000;
 const POLL_PENDING_MS = 35_000;
@@ -92,7 +93,7 @@ const EPIC_AUTO_REFRESH_MS = 3 * 60 * 1000;
 const IDLE_WAKE_SYMBOL = Symbol.for("pi.idle-wake.v1");
 const WAKE_PENDING_MS = 10_000;
 
-const WATCH_SUBCOMMANDS = ["on", "off", "watch", "epic", "refresh", "show", "hide"] as const;
+const WATCH_SUBCOMMANDS = ["on", "off", "status", "watch", "epic", "refresh", "show", "hide"] as const;
 const SIDEBAR_SUBCOMMANDS = ["stacks", "epic", "show", "hide", "toggle", "refresh"] as const;
 
 interface IdleWakeReservation {
@@ -974,6 +975,20 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		return new Text(`${header}${suffix}`, options.outputPad, 0);
 	});
 
+	pi.registerMessageRenderer(STATUS_MESSAGE_TYPE, (message, _options, theme) => {
+		const box = new Box(1, 0, (t) => theme.bg("customMessageBg", t));
+		box.addChild(new Text(theme.fg("accent", theme.bold("👁 shepherd status")), 0, 0));
+		box.addChild(new Text(String(message.content), 0, 0));
+		return box;
+	});
+
+	pi.on("context", (event) => {
+		if (!event.messages.some((m) => m.role === "custom" && m.customType === STATUS_MESSAGE_TYPE)) return;
+		return {
+			messages: event.messages.filter((m) => !(m.role === "custom" && m.customType === STATUS_MESSAGE_TYPE)),
+		};
+	});
+
 	// --- Tool: `shepherd` ---
 
 	pi.registerTool({
@@ -1355,7 +1370,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	// --- Command: `/shepherd` ---
 
 	pi.registerCommand("shepherd", {
-		description: "Shepherd GitHub epics, PRs & active agent flows (/shepherd [on|off|watch|epic|refresh|show|hide|#pr])",
+		description: "Shepherd GitHub epics, PRs & active agent flows (/shepherd [on|off|status|watch|epic|refresh|show|hide|#pr])",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
 			const parts = trimmed.split(/\s+/);
@@ -1425,6 +1440,26 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				}
 			} catch (err) {
 				ctx.ui.notify(`Shepherd flow error: ${err instanceof Error ? err.message : String(err)}`, "error");
+				return;
+			}
+
+			if (sub === "status") {
+				const includeDone = tokens.includes("--done");
+				if (tokens.includes("--poll")) {
+					await pollNow(ctx, { silent: true });
+				} else {
+					store = reloadStoreFromDisk(store);
+					cachedWorktrees = await discoverWorktrees(exec, projectRoot);
+				}
+				const text = formatStatusReport(store, cachedWorktrees, armed, dispatchedIds, { includeDone });
+				pi.sendMessage(
+					{
+						customType: STATUS_MESSAGE_TYPE,
+						content: text,
+						display: true,
+					},
+					{ triggerTurn: false }
+				);
 				return;
 			}
 
