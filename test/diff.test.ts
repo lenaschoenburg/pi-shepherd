@@ -1547,5 +1547,28 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 			rollupState: "FAILURE",
 		});
 		assert.equal(ignoredOk.allGreen, true);
+
+		// Superseded earlier failure replaced by newer passing rerun (not truncated) -> stays green!
+		const superseded = [
+			{
+				kind: "check_run" as const,
+				name: "check-results",
+				workflowName: "CI",
+				status: "COMPLETED",
+				conclusion: "FAILURE",
+				completedAt: "2026-12-15T11:07:48Z",
+			},
+			{
+				kind: "check_run" as const,
+				name: "check-results",
+				workflowName: "CI",
+				status: "COMPLETED",
+				conclusion: "SUCCESS",
+				completedAt: "2026-12-15T11:30:00Z",
+			},
+		];
+		const supOk = classifyChecks(superseded, { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(supOk.allGreen, true);
+		assert.equal(supOk.failures.length, 0);
 	});
 });

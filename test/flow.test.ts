@@ -2625,5 +2625,16 @@ describe("prompt & config papercut guards", () => {
 			{ rollupState: "FAILURE", checksTruncated: false },
 		);
 		assert.equal(clsIgnoredFail.state, "success");
+
+		// 4. Superseded historical failure (older FAILURE replaced by newer SUCCESS on same SHA, not truncated) -> green!
+		const supersededChecks = [
+			{ name: "check-results", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE", timestamp: "2026-12-15T11:07:48Z" },
+			{ name: "check-results", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS", timestamp: "2026-12-15T11:30:00Z" },
+		];
+		const clsSuperseded = classifyPrChecks(supersededChecks, false, [], { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(clsSuperseded.state, "success");
+		// But if truncated, still fail closed even if a superseded failure was seen on page 1
+		const clsSupersededTrunc = classifyPrChecks(supersededChecks, false, [], { rollupState: "FAILURE", checksTruncated: true });
+		assert.equal(clsSupersededTrunc.state, "failure");
 	});
 });

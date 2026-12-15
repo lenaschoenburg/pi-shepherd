@@ -208,6 +208,7 @@ export function classifyChecks(
 	checks: CheckItemSnapshot[],
 	options: ClassifyChecksOptions = {}
 ): ClassifiedChecks {
+	const hadRawFailure = checks.some((c) => !isCheckPending(c) && isCheckRealFailure(c));
 	const allDeduped = deduplicateChecks(checks);
 	let ignoredPendingCount = 0;
 	let ignoredFailedCount = 0;
@@ -251,11 +252,14 @@ export function classifyChecks(
 	}
 
 	// Fail-closed guards: never declare green if GitHub's aggregate rollup is PENDING/EXPECTED,
-	// if check pagination was truncated, or if GitHub's rollup is FAILURE/ERROR with no ignored failure!
+	// if check pagination was truncated, or if GitHub's rollup is FAILURE/ERROR that is NOT
+	// explained by an explicitly ignored check or a superseded earlier failed attempt!
 	const rollupUpper = (options.rollupState ?? "").toUpperCase();
+	const hasSupersededFailure = hadRawFailure && failures.length === 0;
 	if (
 		failures.length === 0 &&
 		ignoredFailedCount === 0 &&
+		(options.checksTruncated === true || !hasSupersededFailure) &&
 		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
 	) {
 		failures.push({

@@ -330,6 +330,7 @@ export function classifyPrChecks(
 	ignoreChecks: readonly IgnoreCheckRule[],
 	options?: { rollupState?: string; checksTruncated?: boolean },
 ): CheckSummary {
+	const hadRawFailure = checks.some((c) => !isPrCheckPending(c) && FAILED_CONCLUSIONS.has(c.conclusion.toUpperCase()));
 	const allDeduped = deduplicatePrChecks(checks);
 	let ignoredPendingCount = 0;
 	let ignoredFailedCount = 0;
@@ -362,11 +363,14 @@ export function classifyPrChecks(
 	}
 
 	// Fail-closed guards: never declare green if GitHub's aggregate rollup is still PENDING/EXPECTED,
-	// if check pagination was truncated, or if GitHub's rollup reports FAILURE/ERROR with no ignored failure!
+	// if check pagination was truncated, or if GitHub's rollup reports FAILURE/ERROR that is NOT
+	// explained by an explicitly ignored check or a superseded earlier failed attempt!
 	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
+	const hasSupersededFailure = hadRawFailure && failedChecks.length === 0;
 	if (
 		failedChecks.length === 0 &&
 		ignoredFailedCount === 0 &&
+		(options?.checksTruncated === true || !hasSupersededFailure) &&
 		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
 	) {
 		failedChecks.push({
