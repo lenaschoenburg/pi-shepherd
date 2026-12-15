@@ -1,6 +1,7 @@
 /**
  * Client helpers used by `pi-shepherd` on `pi-build-1` to read `host.json`'s `sentinel`
- * settings, enforce local safety rails before sleeping, and call `POST /nap` / `GET /status`.
+ * settings, measure PTY keyboard idle time, schedule exact remainder auto-nap timers,
+ * enforce local build safety rails, and call `POST /nap` / `GET /status`.
  */
 
 import { execFile } from "node:child_process";
@@ -50,31 +51,33 @@ function runQuiet(cmd: string, args: string[], timeoutMs = 4_000): Promise<{ cod
 
 export interface NapSafetyCheck {
 	safe: boolean;
+	hasActiveFlowWork: boolean;
+	hasExternalBuild: boolean;
 	blockers: string[];
 }
 
 /**
  * Verify it is safe to put the build VM to sleep:
  * - No active LLM or local build steps in any durable flow
- * - No running `gradlew` / `GradleWorkerMain` / `mvn` / `podman run` build processes
- * - Optionally (for automatic idle naps): no interactive SSH/Zellij clients attached
+ * - No running `gradlew` / `GradleWorkerMain` / `mvn` / `podman run|build` processes
  */
 export async function checkLocalSafetyForNap(options: {
 	activeFlows: ActiveFlowView[];
-	requireNoAttachedClients?: boolean;
 }): Promise<NapSafetyCheck> {
 	const blockers: string[] = [];
 
 	const working = options.activeFlows.filter(
 		(f) => f.live.isWorking || f.waitingForLocalSlot || f.phase === "open_draft" || f.phase === "ready_for_human"
 	);
-	if (working.length > 0) {
+	const hasActiveFlowWork = working.length > 0;
+	if (hasActiveFlowWork) {
 		blockers.push(
 			`${working.length} active flow step(s): ${working.map((f) => (f.prNumber ? `#${f.prNumber}` : f.flowId)).join(", ")}`
 		);
 	}
 
 	// Detect active Gradle/Maven/Podman builds (ignore idle GradleDaemon/KotlinCompileDaemon!)
+	let hasExternalBuild = false;
 	const psRes = await runQuiet("ps", ["-eo", "comm,args"]);
 	if (psRes.code === 0) {
 		const lines = psRes.stdout.split("\n");
@@ -86,30 +89,121 @@ export async function checkLocalSafetyForNap(options: {
 				/\bpodman\s+(run|build)\b/.test(l)
 		);
 		if (activeBuild) {
+			hasExternalBuild = true;
 			blockers.push(`active local build process (${activeBuild.trim().slice(0, 80)})`);
 		}
 	}
 
-	if (options.requireNoAttachedClients) {
-		const whoRes = await runQuiet("who", []);
-		if (whoRes.code === 0) {
-			const ptsLines = whoRes.stdout
-				.split("\n")
-				.map((l) => l.trim())
-				.filter((l) => /\bpts\/\d+\b/.test(l) && !/\(tmux|zellij/i.test(l));
-			// Also check active `zellij attach` or sshd/tailscaled interactive PTYs
-			const sshPty = psRes.code === 0
-				? psRes.stdout
-						.split("\n")
-						.filter((l) => /tailscaled be-child ssh.*has-tty=true|sshd:.*@pts\//.test(l))
-				: [];
-			if (sshPty.length > 0 || ptsLines.length > 0) {
-				blockers.push(`interactive SSH/terminal client attached`);
-			}
+	return { safe: blockers.length === 0, hasActiveFlowWork, hasExternalBuild, blockers };
+}
+
+/**
+ * Return the most recent keyboard-input timestamp (`atimeMs`) across all interactive
+ * user PTYs (`/dev/pts/*`) on Linux.
+ *
+ * Uses `atime` (updated by terminal INPUT, not screen output redraws like `btm`) and
+ * excludes `zellij` client transport PTYs (whose `atime` ticks every ~30s on nested-session
+ * Ping/Pong frames even when nobody is typing), while including every Zellij pane PTY
+ * (`pi`, `bash`, `fish`, `btm`, etc.) and any plain interactive SSH shell.
+ */
+export async function getLatestUserPtyInputAtMs(): Promise<number | null> {
+	const uid = typeof process.getuid === "function" ? process.getuid() : null;
+	if (uid === null) return null;
+
+	const psRes = await runQuiet("ps", ["-u", String(uid), "-o", "tty=,comm="]);
+	if (psRes.code !== 0) return null;
+
+	// Group running commands per pts/N so we exclude PTYs whose ONLY user process is `zellij` (`zellij attach`)
+	const commsByPty = new Map<string, Set<string>>();
+	for (const rawLine of psRes.stdout.split("\n")) {
+		const trimmed = rawLine.trim();
+		if (!trimmed) continue;
+		const match = /^(pts\/\d+)\s+(\S+)$/.exec(trimmed);
+		if (!match) continue;
+		const [, tty, comm] = match;
+		let set = commsByPty.get(tty!);
+		if (!set) {
+			set = new Set();
+			commsByPty.set(tty!, set);
 		}
+		set.add(comm!);
 	}
 
-	return { safe: blockers.length === 0, blockers };
+	let latestMs: number | null = null;
+	for (const [tty, comms] of commsByPty) {
+		// Skip `zellij attach` transport PTY (only runs `zellij` and receives automated nested Ping/Pong frames)
+		if (comms.size === 1 && comms.has("zellij")) continue;
+		try {
+			const st = fs.statSync(`/dev/${tty}`);
+			if (Number.isFinite(st.atimeMs) && (latestMs === null || st.atimeMs > latestMs)) {
+				latestMs = st.atimeMs;
+			}
+		} catch {
+			// PTY closed between ps and stat
+		}
+	}
+	return latestMs;
+}
+
+export interface IdleNapEvalInput {
+	nowMs: number;
+	idleWindowMs: number;
+	lastShepherdActivityMs: number;
+	lastPtyInputMs: number | null;
+	cooldownUntilMs: number;
+	hasActiveWork: boolean;
+	hasExternalBuild: boolean;
+}
+
+export interface IdleNapDecision {
+	action: "nap" | "arm" | "disarm";
+	delayMs?: number;
+	reason: string;
+}
+
+const EXTERNAL_BUILD_RECHECK_MS = 60_000;
+
+/**
+ * Pure dual-clock idle-nap evaluator:
+ * - Disarms immediately whenever Pi or any durable flow is active.
+ * - Re-checks in 60s when an external shell build (`gradlew`/`podman`) is running outside Pi.
+ * - Otherwise compares BOTH clocks (`lastShepherdActivityMs` and `lastPtyInputMs`); if less
+ *   than `idleWindowMs` has elapsed on either clock (or cooldown is active), arms a single
+ *   timer for the exact remainder. Once both clocks exceed `idleWindowMs`, triggers `nap`.
+ */
+export function evaluateIdleNap(input: IdleNapEvalInput): IdleNapDecision {
+	if (input.hasActiveWork) {
+		return { action: "disarm", reason: "active Pi/flow work" };
+	}
+	if (input.hasExternalBuild) {
+		return {
+			action: "arm",
+			delayMs: EXTERNAL_BUILD_RECHECK_MS,
+			reason: "external local build running",
+		};
+	}
+
+	const ptyMs = input.lastPtyInputMs ?? 0;
+	const latestActivityMs = Math.max(input.lastShepherdActivityMs, ptyMs);
+	const earliestByIdle = latestActivityMs + input.idleWindowMs;
+	const earliestNapMs = Math.max(earliestByIdle, input.cooldownUntilMs);
+	const remainingMs = earliestNapMs - input.nowMs;
+
+	if (remainingMs > 0) {
+		const limitingClock =
+			input.cooldownUntilMs > earliestByIdle
+				? "post-wake cooldown"
+				: ptyMs > input.lastShepherdActivityMs
+					? "PTY keyboard activity"
+					: "shepherd activity";
+		return {
+			action: "arm",
+			delayMs: remainingMs,
+			reason: `waiting for ${limitingClock} idle window`,
+		};
+	}
+
+	return { action: "nap", reason: "both shepherd and PTY clocks exceeded idle window" };
 }
 
 function authHeaders(cfg: SentinelHostConfig): Record<string, string> {
@@ -176,7 +270,6 @@ export function computeAutoNapWakeAtMs(cfg: SentinelHostConfig, nowMs = Date.now
 			label: `${String(wakeHour).padStart(2, "0")}:00`,
 		};
 	}
-	// Daytime: default 3h (will still wake immediately on any GitHub event!)
 	return {
 		wakeAtMs: nowMs + 3 * 3600_000,
 		label: cfg.defaultNapDuration ?? "3h",

@@ -62,7 +62,9 @@ import {
 import {
 	checkLocalSafetyForNap,
 	computeAutoNapWakeAtMs,
+	evaluateIdleNap,
 	fetchSentinelStatus,
+	getLatestUserPtyInputAtMs,
 	loadSentinelHostConfig,
 	requestSentinelNap,
 } from "./sentinel/client.ts";
@@ -283,9 +285,11 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let activeCtx: ExtensionContext | null = null;
 	let pollTimer: ReturnType<typeof setTimeout> | undefined;
 	let epicRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-	let idleNapTimer: ReturnType<typeof setInterval> | undefined;
-	let idleSinceMs: number | null = null;
-	let napRequestedAtMs = 0;
+	let idleNapTimer: ReturnType<typeof setTimeout> | undefined;
+	let idleNapTargetAtMs: number | null = null;
+	let lastShepherdActivityMs = Date.now();
+	let napCooldownUntilMs = 0;
+	let hadWorkingFlows = false;
 	let activePollAbort: AbortController | null = null;
 	let activeEpicAbort: AbortController | null = null;
 	let inFlightPoll: Promise<void> | null = null;
@@ -300,6 +304,24 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		},
 		onStateChanged: () => {
 			renderUI(activeCtx);
+			const workingNow = flowController
+				.getActiveFlowViews()
+				.some(
+					(f) =>
+						f.live.isWorking ||
+						f.waitingForLocalSlot ||
+						f.phase === "open_draft" ||
+						f.phase === "ready_for_human"
+				);
+			if (workingNow) {
+				hadWorkingFlows = true;
+				lastShepherdActivityMs = Date.now();
+				disarmIdleNapTimer();
+			} else if (hadWorkingFlows) {
+				hadWorkingFlows = false;
+				lastShepherdActivityMs = Date.now();
+				void scheduleIdleNapCheck(generation);
+			}
 		},
 		onPrOpened: () => {
 			if (activeCtx && epicConfig) {
@@ -372,12 +394,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	function clearIdleNapTimer() {
+	function disarmIdleNapTimer() {
 		if (idleNapTimer !== undefined) {
-			clearInterval(idleNapTimer);
+			clearTimeout(idleNapTimer);
 			idleNapTimer = undefined;
 		}
-		idleSinceMs = null;
+		idleNapTargetAtMs = null;
 	}
 
 	function buildFlowPrRefs(): FlowPrRef[] {
@@ -402,7 +424,6 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		wakeOn?: WakeOnMode;
 		reason?: string;
 		force?: boolean;
-		requireNoAttachedClients?: boolean;
 		overrideWakeAtMs?: number;
 	}): Promise<{ text: string; wakeAtMs: number }> {
 		const sentinelCfg = loadSentinelHostConfig();
@@ -413,10 +434,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 		const activeFlows = flowController.getActiveFlowViews();
 		if (!options.force) {
-			const safety = await checkLocalSafetyForNap({
-				activeFlows,
-				requireNoAttachedClients: options.requireNoAttachedClients,
-			});
+			const safety = await checkLocalSafetyForNap({ activeFlows });
 			if (!safety.safe) {
 				throw new Error(`Refusing to nap — active work detected: ${safety.blockers.join("; ")}`);
 			}
@@ -441,8 +459,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		};
 
 		const res = await requestSentinelNap(sentinelCfg, req);
-		napRequestedAtMs = Date.now();
-		idleSinceMs = null;
+		napCooldownUntilMs = Date.now() + 10 * 60_000;
+		disarmIdleNapTimer();
 
 		const wakeIn = formatRelativeDuration(wakeAtMs - Date.now());
 		const wakeClock = new Date(wakeAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -467,11 +485,15 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (!st) {
 			return `**Sentinel:** unreachable (${cfg.url})`;
 		}
-		const parts = [
-			`**Sentinel:** ${st.status} (${cfg.url})`,
-			`VM=${st.vmStatus}`,
-			cfg.autoNapIdleMin ? `auto-nap=${cfg.autoNapIdleMin}m idle` : "auto-nap=off",
-		];
+		let autoNapNote = "auto-nap=off";
+		if (cfg.autoNapIdleMin) {
+			const armedNote =
+				idleNapTargetAtMs !== null
+					? ` (armed: ~${formatRelativeDuration(Math.max(0, idleNapTargetAtMs - Date.now()))} left)`
+					: " (disarmed: active)";
+			autoNapNote = `auto-nap=${cfg.autoNapIdleMin}m idle${armedNote}`;
+		}
+		const parts = [`**Sentinel:** ${st.status} (${cfg.url})`, `VM=${st.vmStatus}`, autoNapNote];
 		if (st.lastWakeReason) {
 			const ago = st.lastWakeAtMs ? ` (${formatRelativeDuration(Date.now() - st.lastWakeAtMs)} ago)` : "";
 			parts.push(`last wake: ${st.lastWakeReason}${ago}`);
@@ -480,59 +502,78 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		return parts.join(" | ");
 	}
 
-	function startIdleNapWatchdog() {
-		clearIdleNapTimer();
+	/**
+	 * Event-driven dual-clock auto-nap scheduler:
+	 * Evaluates both `lastShepherdActivityMs` and live user PTY keyboard input (`atimeMs` on /dev/pts/*).
+	 * Arms a single exact `setTimeout` for the remaining time on whichever clock is newer, and is
+	 * disarmed immediately whenever new Pi/flow activity occurs.
+	 */
+	async function scheduleIdleNapCheck(myGen: number): Promise<void> {
+		disarmIdleNapTimer();
+		if (myGen !== generation) return;
 		const cfg = loadSentinelHostConfig();
 		if (!cfg || !cfg.autoNapIdleMin || cfg.autoNapIdleMin <= 0) return;
 
-		idleNapTimer = setInterval(() => {
-			void (async () => {
-				const curCfg = loadSentinelHostConfig();
-				if (!curCfg || !curCfg.autoNapIdleMin || curCfg.autoNapIdleMin <= 0) return;
-				const ctx = activeCtx;
-				if (!ctx || !ctx.isIdle() || compacting || polling) {
-					idleSinceMs = null;
-					return;
-				}
-				// Cooldown after a nap request or recent wake (10m)
-				if (Date.now() - napRequestedAtMs < 10 * 60_000) return;
+		const ctx = activeCtx;
+		if (!ctx || !ctx.isIdle() || compacting) return;
 
-				const hasOpenBacklog = store.items.some((i) => i.status === "open");
-				if (hasOpenBacklog && armed) {
-					idleSinceMs = null;
-					return;
-				}
+		const hasOpenBacklog = armed && store.items.some((i) => i.status === "open");
+		if (hasOpenBacklog) return;
 
-				const safety = await checkLocalSafetyForNap({
-					activeFlows: flowController.getActiveFlowViews(),
-					requireNoAttachedClients: true,
-				});
-				if (!safety.safe) {
-					idleSinceMs = null;
-					return;
-				}
+		const [safety, lastPtyInputMs] = await Promise.all([
+			checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews() }),
+			getLatestUserPtyInputAtMs(),
+		]);
+		if (myGen !== generation) return;
 
-				const now = Date.now();
-				if (idleSinceMs === null) {
-					idleSinceMs = now;
-					return;
-				}
-				if (now - idleSinceMs < curCfg.autoNapIdleMin * 60_000) return;
+		const now = Date.now();
+		const decision = evaluateIdleNap({
+			nowMs: now,
+			idleWindowMs: cfg.autoNapIdleMin * 60_000,
+			lastShepherdActivityMs,
+			lastPtyInputMs,
+			cooldownUntilMs: napCooldownUntilMs,
+			hasActiveWork: !ctx.isIdle() || compacting || safety.hasActiveFlowWork || hasOpenBacklog,
+			hasExternalBuild: safety.hasExternalBuild,
+		});
 
-				try {
-					const { wakeAtMs, label } = computeAutoNapWakeAtMs(curCfg, now);
-					await executeNap({
-						overrideWakeAtMs: wakeAtMs,
-						wakeOn: "any",
-						reason: `auto-nap after ${curCfg.autoNapIdleMin}m idle (wake by ${label})`,
-						requireNoAttachedClients: true,
-					});
-				} catch {
-					// Sentinel unreachable or safety check tripped — silently retry next window
-					idleSinceMs = null;
+		if (decision.action === "disarm") {
+			disarmIdleNapTimer();
+			return;
+		}
+
+		if (decision.action === "arm") {
+			const delayMs = Math.max(5_000, (decision.delayMs ?? 60_000) + 1_000);
+			idleNapTargetAtMs = now + delayMs;
+			idleNapTimer = setTimeout(() => {
+				idleNapTimer = undefined;
+				idleNapTargetAtMs = null;
+				if (myGen === generation) {
+					void scheduleIdleNapCheck(myGen);
 				}
-			})();
-		}, 60_000);
+			}, delayMs);
+			return;
+		}
+
+		// Both clocks exceeded idleWindowMs and no builds are active -> request nap!
+		try {
+			const { wakeAtMs, label } = computeAutoNapWakeAtMs(cfg, now);
+			await executeNap({
+				overrideWakeAtMs: wakeAtMs,
+				wakeOn: "any",
+				reason: `auto-nap after ${cfg.autoNapIdleMin}m idle (wake by ${label})`,
+			});
+		} catch {
+			// Sentinel unreachable or last-second safety blocker -> re-arm for 5m
+			if (myGen === generation) {
+				idleNapTargetAtMs = Date.now() + 5 * 60_000;
+				idleNapTimer = setTimeout(() => {
+					idleNapTimer = undefined;
+					idleNapTargetAtMs = null;
+					if (myGen === generation) void scheduleIdleNapCheck(myGen);
+				}, 5 * 60_000);
+			}
+		}
 	}
 
 	function abortInFlightRequests() {
@@ -1164,11 +1205,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				if (myGen === generation) cachedWorktrees = wts;
 			});
 		}
-		startIdleNapWatchdog();
+		lastShepherdActivityMs = Date.now();
+		void scheduleIdleNapCheck(myGen);
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
-		idleSinceMs = null;
+		lastShepherdActivityMs = Date.now();
+		disarmIdleNapTimer();
 		const res = getReservation(ctx);
 		res.sentAt = undefined;
 		flowController.onAgentStart();
@@ -1176,30 +1219,36 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 	pi.on("session_before_compact", () => {
 		compacting = true;
+		disarmIdleNapTimer();
 	});
 
 	pi.on("session_compact", (_event, ctx) => {
 		compacting = false;
+		lastShepherdActivityMs = Date.now();
+		const myGen = generation;
 		if (armed && ctx.isIdle()) {
-			const myGen = generation;
 			setTimeout(() => {
 				if (myGen === generation) tryDispatchNext(activeCtx);
 			}, 0);
 		}
+		void scheduleIdleNapCheck(myGen);
 	});
 
 	pi.on("session_compact_failed", (_event, ctx) => {
 		compacting = false;
+		lastShepherdActivityMs = Date.now();
+		const myGen = generation;
 		if (armed && ctx.isIdle()) {
-			const myGen = generation;
 			setTimeout(() => {
 				if (myGen === generation) tryDispatchNext(activeCtx);
 			}, 0);
 		}
+		void scheduleIdleNapCheck(myGen);
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
 		activeCtx = ctx;
+		lastShepherdActivityMs = Date.now();
 		flowController.onAgentEnd(ctx);
 
 		if (event.aborted) {
@@ -1211,22 +1260,24 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("Shepherd auto-wake paused (aborted). Run /shepherd on to resume.", "info");
 				}
 			}
+			void scheduleIdleNapCheck(generation);
 			return;
 		}
 
+		const myGen = generation;
 		if (armed) {
-			const myGen = generation;
 			setTimeout(() => {
 				if (myGen === generation) tryDispatchNext(activeCtx);
 			}, 0);
 		}
+		void scheduleIdleNapCheck(myGen);
 	});
 
 	pi.on("session_shutdown", async (event) => {
 		generation++;
 		clearPollTimer();
 		clearEpicRefreshTimer();
-		clearIdleNapTimer();
+		disarmIdleNapTimer();
 		abortInFlightRequests();
 		sidebar.unmount();
 		await flowController.onSessionShutdown();

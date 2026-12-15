@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { createInitialWatermark } from "../src/diff.ts";
 import type { ExecFn } from "../src/github.ts";
+import { evaluateIdleNap } from "../src/sentinel/client.ts";
 import type { GcpClient } from "../src/sentinel/gcp.ts";
 import { SentinelDaemon } from "../src/sentinel/server.ts";
 import { parseWakeAtMs, type GcpVmStatus, type NapRequest, type SleepMode } from "../src/sentinel/types.ts";
@@ -328,4 +329,89 @@ test("SentinelDaemon wakes at scheduled wakeAtMs even with timer_only and serves
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("evaluateIdleNap disarms on active work, arms for exact remainder across shepherd & PTY clocks, and naps once both exceed window", () => {
+	const now = 1_700_000_000_000;
+	const win = 20 * 60_000;
+
+	// 1. Active Pi/flow work -> disarms immediately
+	assert.equal(
+		evaluateIdleNap({
+			nowMs: now,
+			idleWindowMs: win,
+			lastShepherdActivityMs: now - 30 * 60_000,
+			lastPtyInputMs: now - 30 * 60_000,
+			cooldownUntilMs: 0,
+			hasActiveWork: true,
+			hasExternalBuild: false,
+		}).action,
+		"disarm"
+	);
+
+	// 2. Shepherd idle 25m, PTY keyboard typed 5m ago -> arm for exact 15m remainder
+	const ptyLimited = evaluateIdleNap({
+		nowMs: now,
+		idleWindowMs: win,
+		lastShepherdActivityMs: now - 25 * 60_000,
+		lastPtyInputMs: now - 5 * 60_000,
+		cooldownUntilMs: 0,
+		hasActiveWork: false,
+		hasExternalBuild: false,
+	});
+	assert.equal(ptyLimited.action, "arm");
+	assert.equal(ptyLimited.delayMs, 15 * 60_000);
+
+	// 3. PTY idle 30m, shepherd settled 8m ago -> arm for exact 12m remainder
+	const shepherdLimited = evaluateIdleNap({
+		nowMs: now,
+		idleWindowMs: win,
+		lastShepherdActivityMs: now - 8 * 60_000,
+		lastPtyInputMs: now - 30 * 60_000,
+		cooldownUntilMs: 0,
+		hasActiveWork: false,
+		hasExternalBuild: false,
+	});
+	assert.equal(shepherdLimited.action, "arm");
+	assert.equal(shepherdLimited.delayMs, 12 * 60_000);
+
+	// 4. External local build running -> re-arm for 60s recheck (never sleeps mid-build)
+	const extBuild = evaluateIdleNap({
+		nowMs: now,
+		idleWindowMs: win,
+		lastShepherdActivityMs: now - 40 * 60_000,
+		lastPtyInputMs: now - 40 * 60_000,
+		cooldownUntilMs: 0,
+		hasActiveWork: false,
+		hasExternalBuild: true,
+	});
+	assert.equal(extBuild.action, "arm");
+	assert.equal(extBuild.delayMs, 60_000);
+
+	// 5. Post-wake cooldown respected even if both clocks are old
+	const cooling = evaluateIdleNap({
+		nowMs: now,
+		idleWindowMs: win,
+		lastShepherdActivityMs: now - 40 * 60_000,
+		lastPtyInputMs: now - 40 * 60_000,
+		cooldownUntilMs: now + 4 * 60_000,
+		hasActiveWork: false,
+		hasExternalBuild: false,
+	});
+	assert.equal(cooling.action, "arm");
+	assert.equal(cooling.delayMs, 4 * 60_000);
+
+	// 6. Both clocks >= 20m idle and no builds -> nap!
+	assert.equal(
+		evaluateIdleNap({
+			nowMs: now,
+			idleWindowMs: win,
+			lastShepherdActivityMs: now - 20 * 60_000,
+			lastPtyInputMs: now - 25 * 60_000,
+			cooldownUntilMs: 0,
+			hasActiveWork: false,
+			hasExternalBuild: false,
+		}).action,
+		"nap"
+	);
 });
