@@ -1511,4 +1511,41 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 		assert.equal(d3.newItems.filter((i) => i.kind === "ci_passed").length, 1);
 		assert.equal(store.watchedPrs[prKey("acme/app", 73233)]!.checkState, "green");
 	});
+
+	it("fails closed in classifyChecks when checksTruncated is true or rollupState is FAILURE with no ignored failure", () => {
+		const onlyPassing = [
+			{
+				kind: "check_run" as const,
+				name: "Lint",
+				workflowName: "CI",
+				status: "COMPLETED",
+				conclusion: "SUCCESS",
+			},
+		];
+		const truncGreen = classifyChecks(onlyPassing, { rollupState: "SUCCESS", checksTruncated: true });
+		assert.equal(truncGreen.allGreen, false);
+		assert.equal(truncGreen.pendingCount, 1);
+
+		const rollupFail = classifyChecks(onlyPassing, { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(rollupFail.allGreen, false);
+		assert.equal(rollupFail.failures.length, 1);
+
+		// Explicitly ignored failure still permits allGreen when rollupState is FAILURE
+		const withIgnoredFail = [
+			...onlyPassing,
+			{
+				kind: "check_run" as const,
+				name: "License Check",
+				workflowName: "Check Licenses",
+				status: "COMPLETED",
+				conclusion: "FAILURE",
+			},
+		];
+		const ignoredOk = classifyChecks(withIgnoredFail, {
+			baseRefName: "feat/parent",
+			ignoreChecks: [{ workflow: "Check Licenses", whenStacked: true }],
+			rollupState: "FAILURE",
+		});
+		assert.equal(ignoredOk.allGreen, true);
+	});
 });

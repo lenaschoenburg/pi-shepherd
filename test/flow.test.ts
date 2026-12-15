@@ -14,6 +14,7 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { applyFlowOverrides, loadProjectFlowConfig } from "../src/flow/config.ts";
 import {
+	appendPendingWorkflowSuites,
 	classifyActorKind,
 	classifyPrChecks,
 	composePrBody,
@@ -2564,5 +2565,65 @@ describe("prompt & config papercut guards", () => {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
+	});
+
+	it("prevents false CI-green when a workflow CheckSuite is QUEUED with 0 CheckRuns, or when checks are truncated / rollup is FAILURE", () => {
+		// 1. Reproduce the exact camunda/camunda 3.5m post-push gap:
+		//    44 fast checks all SUCCESS + rollupState SUCCESS, while CI CheckSuite is QUEUED with 0 CheckRuns yet!
+		const checks = [
+			{ name: "PR-issue link", workflow: "Release-notes PR-gate", status: "COMPLETED", conclusion: "SUCCESS" },
+			{ name: "Gradle / Experimental Checks", workflow: "Gradle CI", status: "COMPLETED", conclusion: "SUCCESS" },
+		];
+		appendPendingWorkflowSuites(checks, [
+			// App-only suite with workflowRun: null must be IGNORED (never blocks green!)
+			{ status: "QUEUED", conclusion: null, workflowRun: null },
+			// Real Actions workflow suite queued with 0 CheckRuns yet -> MUST keep CI pending!
+			{ status: "QUEUED", conclusion: null, workflowRun: { createdAt: "2026-12-15T02:41:17Z", workflow: { name: "CI" } } },
+			// Completed workflow suite -> ignored
+			{ status: "COMPLETED", conclusion: "SUCCESS", workflowRun: { createdAt: "2026-12-15T02:41:17Z", workflow: { name: "Gradle CI" } } },
+		]);
+		const clsQueued = classifyPrChecks(checks, false, [], { rollupState: "SUCCESS", checksTruncated: false });
+		assert.equal(clsQueued.state, "pending");
+		assert.equal(clsQueued.pendingCount, 1);
+		assert.equal(checks.filter((c) => c.workflow === "CI").length, 1);
+
+		// Calling appendPendingWorkflowSuites when CI already has a pending check must not duplicate it
+		appendPendingWorkflowSuites(checks, [
+			{ status: "IN_PROGRESS", conclusion: null, workflowRun: { createdAt: "2026-12-15T02:41:17Z", workflow: { name: "CI" } } },
+		]);
+		assert.equal(checks.filter((c) => c.workflow === "CI").length, 1);
+
+		// Ignored workflow CheckSuite on a stacked PR still stays green
+		const stackedChecks = [{ name: "PR-issue link", workflow: "Release-notes PR-gate", status: "COMPLETED", conclusion: "SUCCESS" }];
+		appendPendingWorkflowSuites(stackedChecks, [
+			{ status: "QUEUED", conclusion: null, workflowRun: { createdAt: "2026-12-15T02:41:17Z", workflow: { name: "Check Licenses" } } },
+		]);
+		const clsStacked = classifyPrChecks(stackedChecks, true, [{ workflow: "Check Licenses", whenStacked: true }], {
+			rollupState: "SUCCESS",
+		});
+		assert.equal(clsStacked.state, "success");
+
+		// 2. Fail-closed on checksTruncated === true (never declare green!)
+		const greenPage = [{ name: "Lint", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" }];
+		const clsTruncPending = classifyPrChecks(greenPage, false, [], { rollupState: "SUCCESS", checksTruncated: true });
+		assert.equal(clsTruncPending.state, "pending");
+		const clsTruncFail = classifyPrChecks(greenPage, false, [], { rollupState: "FAILURE", checksTruncated: true });
+		assert.equal(clsTruncFail.state, "failure");
+
+		// 3. Fail-closed on rollupState FAILURE when no failing check was ignored, while still honoring explicit ignoreChecks
+		const clsRollupFail = classifyPrChecks(greenPage, false, [], { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(clsRollupFail.state, "failure");
+
+		const ignoredFailChecks = [
+			{ name: "Lint", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+			{ name: "License Check", workflow: "Check Licenses", status: "COMPLETED", conclusion: "FAILURE" },
+		];
+		const clsIgnoredFail = classifyPrChecks(
+			ignoredFailChecks,
+			true,
+			[{ workflow: "Check Licenses", whenStacked: true }],
+			{ rollupState: "FAILURE", checksTruncated: false },
+		);
+		assert.equal(clsIgnoredFail.state, "success");
 	});
 });

@@ -332,10 +332,12 @@ export function classifyPrChecks(
 ): CheckSummary {
 	const allDeduped = deduplicatePrChecks(checks);
 	let ignoredPendingCount = 0;
+	let ignoredFailedCount = 0;
 	const relevant: PrCheckItem[] = [];
 	for (const c of allDeduped) {
 		if (ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r))) {
 			if (isPrCheckPending(c)) ignoredPendingCount++;
+			else if (FAILED_CONCLUSIONS.has(c.conclusion.toUpperCase())) ignoredFailedCount++;
 			continue;
 		}
 		relevant.push(c);
@@ -359,13 +361,26 @@ export function classifyPrChecks(
 		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
 	}
 
-	// Guard: if GitHub's aggregate rollup is still PENDING/EXPECTED (missing expected required check
-	// during a rerun transition, or pending checks past pagination) and no pending checks were ignored, stay pending
+	// Fail-closed guards: never declare green if GitHub's aggregate rollup is still PENDING/EXPECTED,
+	// if check pagination was truncated, or if GitHub's rollup reports FAILURE/ERROR with no ignored failure!
 	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
 	if (
+		failedChecks.length === 0 &&
+		ignoredFailedCount === 0 &&
+		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
+	) {
+		failedChecks.push({
+			name: options?.checksTruncated
+				? "(truncated statusCheckRollup failure — check GitHub)"
+				: `(GitHub statusCheckRollup ${rollupUpper})`,
+			status: "COMPLETED",
+			conclusion: rollupUpper,
+		});
+	}
+	if (
 		pendingCount === 0 &&
-		ignoredPendingCount === 0 &&
-		(rollupUpper === "PENDING" || rollupUpper === "EXPECTED")
+		((ignoredPendingCount === 0 && (rollupUpper === "PENDING" || rollupUpper === "EXPECTED")) ||
+			options?.checksTruncated === true)
 	) {
 		pendingCount = 1;
 	}
@@ -528,6 +543,16 @@ query($owner: String!, $name: String!, $number: Int!) {
       commits(last: 1) {
         nodes {
           commit {
+            checkSuites(last: 100) {
+              nodes {
+                status
+                conclusion
+                workflowRun {
+                  createdAt
+                  workflow { name }
+                }
+              }
+            }
             statusCheckRollup {
               state
               contexts(first: 100) {
@@ -639,7 +664,45 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
 }
 `;
 
-const MAX_CHECK_PAGES = 8;
+const MAX_CHECK_PAGES = 10;
+const PENDING_SUITE_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "PENDING"]);
+
+/**
+ * GitHub's `statusCheckRollup` only aggregates created `CheckRun` / `StatusContext` nodes.
+ * Right after a push (or between DAG waves), a workflow `CheckSuite` (e.g. `CI`) can sit in
+ * `QUEUED` or `IN_PROGRESS` for several minutes with 0 `CheckRun`s yet — making `statusCheckRollup`
+ * temporarily look `SUCCESS` across only the fast sibling workflows.
+ *
+ * Synthesize a pending check item for any non-completed `workflowRun` CheckSuite that does not yet
+ * have an active pending CheckRun so CI is never declared green prematurely.
+ */
+// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw checkSuite nodes
+export function appendPendingWorkflowSuites(checks: PrCheckItem[], suiteNodes: readonly any[] | undefined): void {
+	if (!suiteNodes || suiteNodes.length === 0) return;
+	const pendingWorkflows = new Set<string>();
+	for (const c of checks) {
+		if (isPrCheckPending(c) && c.workflow) {
+			pendingWorkflows.add(c.workflow.trim().toLowerCase());
+		}
+	}
+	for (const s of suiteNodes) {
+		if (!s || !s.workflowRun) continue;
+		const status = String(s.status ?? "").toUpperCase();
+		if (!PENDING_SUITE_STATUSES.has(status)) continue;
+		const wfName = typeof s.workflowRun?.workflow?.name === "string" ? s.workflowRun.workflow.name.trim() : "";
+		if (!wfName) continue;
+		const wfLower = wfName.toLowerCase();
+		if (pendingWorkflows.has(wfLower)) continue;
+		pendingWorkflows.add(wfLower);
+		checks.push({
+			name: "(workflow queued)",
+			workflow: wfName,
+			status,
+			conclusion: "",
+			...(typeof s.workflowRun?.createdAt === "string" ? { runCreatedAt: s.workflowRun.createdAt } : {}),
+		});
+	}
+}
 
 // biome-ignore lint/suspicious/noExplicitAny: GraphQL raw context nodes
 function parseCheckContextNodes(nodes: readonly any[] | undefined): PrCheckItem[] {
@@ -931,7 +994,8 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 				if (typeof login === "string" && login) requestedReviewers.push(login);
 			}
 
-			const rollup = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+			const commitNode = pr.commits?.nodes?.[0]?.commit;
+			const rollup = commitNode?.statusCheckRollup;
 			const rollupState: string | undefined = typeof rollup?.state === "string" ? rollup.state : undefined;
 			const checks: PrCheckItem[] = parseCheckContextNodes(rollup?.contexts?.nodes);
 			let cursor: string | null =
@@ -955,6 +1019,7 @@ export function createGitHubGateway(exec: ExecFn = defaultExec): GitHubGateway {
 						: null;
 			}
 			if (cursor) checksTruncated = true;
+			appendPendingWorkflowSuites(checks, commitNode?.checkSuites?.nodes);
 
 			const reviews: PrReviewItem[] = (pr.reviews?.nodes ?? []).map((r: any) => ({
 				id: String(r.id),

@@ -29,7 +29,8 @@ export type ExecFn = (
 ) => Promise<ExecResult>;
 
 const BATCH_SIZE = 8;
-const MAX_PAGINATION_PAGES = 5;
+const MAX_PAGINATION_PAGES = 10;
+const PENDING_SUITE_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "PENDING"]);
 
 const PR_FIELDS_FRAGMENT = `
 fragment PrFields on PullRequest {
@@ -158,6 +159,16 @@ fragment PrFields on PullRequest {
     nodes {
       commit {
         oid
+        checkSuites(last: 100) {
+          nodes {
+            status
+            conclusion
+            workflowRun {
+              createdAt
+              workflow { name }
+            }
+          }
+        }
         statusCheckRollup {
           state
           contexts(first: 100) {
@@ -265,6 +276,12 @@ interface RawMergeQueueEntry {
 	} | null;
 }
 
+interface RawCheckSuiteNode {
+	status?: string;
+	conclusion?: string | null;
+	workflowRun?: { createdAt?: string; workflow?: { name?: string } | null } | null;
+}
+
 interface RawPrNode {
 	number?: number;
 	title?: string;
@@ -305,6 +322,9 @@ interface RawPrNode {
 		nodes?: Array<{
 			commit?: {
 				oid?: string;
+				checkSuites?: {
+					nodes?: RawCheckSuiteNode[];
+				} | null;
 				statusCheckRollup?: {
 					state?: string;
 					contexts?: {
@@ -372,6 +392,41 @@ function parseContextNodes(nodes: RawContextNode[] | undefined): CheckItemSnapsh
 		}
 	}
 	return out;
+}
+
+function appendPendingSuiteChecks(
+	checks: CheckItemSnapshot[],
+	suites: readonly RawCheckSuiteNode[] | undefined
+): void {
+	if (!suites || suites.length === 0) return;
+	const pendingWorkflows = new Set<string>();
+	for (const c of checks) {
+		const isPending =
+			c.kind === "status_context"
+				? c.conclusion === "PENDING" || c.conclusion === "EXPECTED"
+				: PENDING_SUITE_STATUSES.has(c.status.toUpperCase()) || (!c.conclusion && c.status.toUpperCase() !== "COMPLETED");
+		if (isPending && c.workflowName) {
+			pendingWorkflows.add(c.workflowName.trim().toLowerCase());
+		}
+	}
+	for (const s of suites) {
+		if (!s?.workflowRun) continue;
+		const status = (s.status ?? "").toUpperCase();
+		if (!PENDING_SUITE_STATUSES.has(status)) continue;
+		const wfName = s.workflowRun.workflow?.name?.trim();
+		if (!wfName) continue;
+		const wfLower = wfName.toLowerCase();
+		if (pendingWorkflows.has(wfLower)) continue;
+		pendingWorkflows.add(wfLower);
+		checks.push({
+			kind: "check_run",
+			name: "(workflow queued)",
+			workflowName: wfName,
+			status,
+			conclusion: null,
+			runCreatedAt: s.workflowRun.createdAt ?? undefined,
+		});
+	}
 }
 
 async function runGraphql(
@@ -581,7 +636,8 @@ ${PR_FIELDS_FRAGMENT}`;
 					authorType: c.author?.__typename ?? "User",
 				}));
 
-			const rollup = raw.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+			const commitNode = raw.commits?.nodes?.[0]?.commit;
+			const rollup = commitNode?.statusCheckRollup;
 			const rollupState = typeof rollup?.state === "string" ? rollup.state : undefined;
 			const checks = parseContextNodes(rollup?.contexts?.nodes);
 			let checksTruncated = false;
@@ -601,6 +657,7 @@ ${PR_FIELDS_FRAGMENT}`;
 					checksTruncated = true;
 				}
 			}
+			appendPendingSuiteChecks(checks, commitNode?.checkSuites?.nodes);
 
 			const state =
 				raw.state === "MERGED" ? "MERGED" : raw.state === "CLOSED" ? "CLOSED" : "OPEN";

@@ -210,10 +210,12 @@ export function classifyChecks(
 ): ClassifiedChecks {
 	const allDeduped = deduplicateChecks(checks);
 	let ignoredPendingCount = 0;
+	let ignoredFailedCount = 0;
 	const deduped: CheckItemSnapshot[] = [];
 	for (const c of allDeduped) {
 		if (matchesIgnoreCheckRule(c, options.baseRefName, options.ignoreChecks)) {
 			if (isCheckPending(c)) ignoredPendingCount++;
+			else if (isCheckRealFailure(c)) ignoredFailedCount++;
 			continue;
 		}
 		deduped.push(c);
@@ -248,14 +250,25 @@ export function classifyChecks(
 		}
 	}
 
-	// Guard against rerun transition windows & missing required checks (e.g. `check-results` expected
-	// right after `gh run rerun --failed`, or pending checks beyond pagination): if GitHub's aggregate
-	// statusCheckRollup is still PENDING/EXPECTED and no pending checks were ignored, CI is NOT green!
+	// Fail-closed guards: never declare green if GitHub's aggregate rollup is PENDING/EXPECTED,
+	// if check pagination was truncated, or if GitHub's rollup is FAILURE/ERROR with no ignored failure!
 	const rollupUpper = (options.rollupState ?? "").toUpperCase();
 	if (
+		failures.length === 0 &&
+		ignoredFailedCount === 0 &&
+		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
+	) {
+		failures.push({
+			name: options.checksTruncated
+				? "(truncated statusCheckRollup failure — check GitHub)"
+				: `(GitHub statusCheckRollup ${rollupUpper})`,
+			conclusion: rollupUpper,
+		});
+	}
+	if (
 		pendingCount === 0 &&
-		ignoredPendingCount === 0 &&
-		(rollupUpper === "PENDING" || rollupUpper === "EXPECTED")
+		((ignoredPendingCount === 0 && (rollupUpper === "PENDING" || rollupUpper === "EXPECTED")) ||
+			options.checksTruncated === true)
 	) {
 		pendingCount = 1;
 	}

@@ -279,7 +279,7 @@ export function recordCheckObservations(
 	}
 
 	for (const c of checks) {
-		if (c.kind !== "check_run") continue;
+		if (c.kind !== "check_run" || c.name === "(workflow queued)") continue;
 		const jobKey = makeJobKey(c.workflowName, c.name);
 		const familyKey = makeJobFamilyKey(c.workflowName, c.name);
 		const wfKey = makeWorkflowKey(c.workflowName);
