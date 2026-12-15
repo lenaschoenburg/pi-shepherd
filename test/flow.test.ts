@@ -25,6 +25,7 @@ import {
 	composePrBody,
 	countActiveSiblingsInFailedWorkflows,
 	createGitHubGateway,
+	detectNoIssueOptOutLine,
 	extractWorkflowRunId,
 	formatGitHubReply,
 	truncateDiffStat,
@@ -2973,6 +2974,26 @@ describe("prompt & config papercut guards", () => {
 			assert.equal(fs.readFileSync(paths.dbPath, "utf8"), "sqlite-bytes");
 			assert.equal(fs.readFileSync(`${paths.dbPath}-wal`, "utf8"), "wal-bytes");
 			assert.equal(fs.existsSync(legacyDir), false);
+		} finally {
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("auto-checks repo PR template no-issue opt-out checkbox for unlinked PRs in composePrBody", () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-tpl-"));
+		try {
+			fs.mkdirSync(path.join(tmpDir, ".github"), { recursive: true });
+			fs.writeFileSync(
+				path.join(tmpDir, ".github", "pull_request_template.md"),
+				"## Description\n\n## Related issues\n\n- [ ] This PR does not need a linked issue (no tracked issue)\n",
+			);
+			const optOut = detectNoIssueOptOutLine(tmpDir);
+			assert.equal(optOut, "- [x] This PR does not need a linked issue (no tracked issue)");
+			const unlinked = composePrBody("Small refactor.", "refactor: tidy", undefined, false, optOut);
+			assert.ok(unlinked.includes("## Related issues\n\n- [x] This PR does not need a linked issue (no tracked issue)"));
+			const linked = composePrBody("Fixes bug.", "fix: bug", 71705, false, optOut);
+			assert.ok(linked.includes("Relates to #71705"));
+			assert.ok(!linked.includes("does not need a linked issue"));
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}

@@ -1,4 +1,6 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import type { GraphqlRateLimit, MergeQueueEntrySnapshot, MergeQueuePeerSnapshot } from "../types.ts";
 import type { CopilotEffort, IgnoreCheckRule, PrMetadataConfig } from "./types.ts";
 
@@ -406,12 +408,44 @@ export function classifyPrChecks(
 	return { state: "success", failedChecks: [], pendingCount: 0, totalChecks: relevant.length };
 }
 
-/** Compose a clean GitHub PR body with `## Description` and (if linked) `## Related issues`. */
+const PR_TEMPLATE_CANDIDATES = [
+	".github/pull_request_template.md",
+	".github/PULL_REQUEST_TEMPLATE.md",
+	"pull_request_template.md",
+	"PULL_REQUEST_TEMPLATE.md",
+];
+
+/**
+ * Inspect the repo's PR template for a "no linked issue" opt-out checkbox
+ * (e.g. `- [ ] This PR does not need a linked issue (...)`) and return it checked (`- [x] ...`).
+ */
+export function detectNoIssueOptOutLine(worktree?: string): string | undefined {
+	if (!worktree) return undefined;
+	for (const rel of PR_TEMPLATE_CANDIDATES) {
+		const full = path.join(worktree, rel);
+		if (!fs.existsSync(full)) continue;
+		try {
+			const raw = fs.readFileSync(full, "utf8");
+			for (const line of raw.split(/\r?\n/)) {
+				const trimmed = line.trim();
+				if (/^-\s*\[\s*\]\s+.*(?:not need|no)\s+(?:a\s+)?(?:linked\s+)?issue/i.test(trimmed)) {
+					return trimmed.replace(/^-\s*\[\s*\]/, "- [x]");
+				}
+			}
+		} catch {
+			// ignore unreadable template
+		}
+	}
+	return undefined;
+}
+
+/** Compose a clean GitHub PR body with `## Description` and `## Related issues` (or template opt-out when unlinked). */
 export function composePrBody(
 	description: string,
 	fallbackTitle: string,
 	issueNumber?: number,
 	closesIssue = false,
+	noIssueLine?: string,
 ): string {
 	const cleaned = description
 		.replace(/^##\s*Description\s*\r?\n+/i, "")
@@ -421,6 +455,8 @@ export function composePrBody(
 	if (issueNumber) {
 		const keyword = closesIssue ? "Closes" : "Relates to";
 		lines.push("", "## Related issues", "", `${keyword} #${issueNumber}`);
+	} else if (noIssueLine) {
+		lines.push("", "## Related issues", "", noIssueLine);
 	}
 	return lines.join("\n");
 }
@@ -914,18 +950,20 @@ export function createGitHubGateway(
 				url = existing[0]!.url;
 				nodeId = existing[0]!.id;
 				reused = true;
+				const noIssueLine = params.issueNumber ? undefined : detectNoIssueOptOutLine(params.worktree);
 				if (params.summary.trim()) {
 					await this.updatePrBody(
 						params.repo,
 						number,
-						composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue),
+						composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue, noIssueLine),
 					);
 					notes.push(`Reused existing open PR #${number} and updated description`);
 				} else {
 					notes.push(`Reused existing open PR #${number}`);
 				}
 			} else {
-				const body = composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue);
+				const noIssueLine = params.issueNumber ? undefined : detectNoIssueOptOutLine(params.worktree);
+				const body = composePrBody(params.summary, params.title, params.issueNumber, params.closesIssue, noIssueLine);
 				const createArgs = [
 					"pr",
 					"create",

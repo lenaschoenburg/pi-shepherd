@@ -46,6 +46,7 @@ import {
 	composePrBody,
 	countActiveSiblingsInFailedWorkflows,
 	createGitHubGateway,
+	detectNoIssueOptOutLine,
 	extractWorkflowRunId,
 	isCopilotLogin,
 	type GitHubGateway,
@@ -1606,11 +1607,13 @@ export function createPRDeliveryTask(params: {
 					let updatedDesc = cp.prDescription;
 					let descNote = "";
 					if (refreshed.status === "UPDATED" && cp.prNumber !== undefined) {
+						const noIssueLine = task.input.issueNumber ? undefined : detectNoIssueOptOutLine(task.input.worktree);
 						const fullBody = composePrBody(
 							refreshed.description,
 							task.input.title,
 							task.input.issueNumber,
 							task.input.closesIssue,
+							noIssueLine,
 						);
 						await gateway.updatePrBody(task.input.repo, cp.prNumber, fullBody);
 						updatedDesc = refreshed.description;
@@ -1890,6 +1893,37 @@ export function createPRDeliveryTask(params: {
 								].join("\n"),
 							},
 						);
+						return;
+					}
+
+					// If bot_fix returned FIXED without changing HEAD SHA (e.g. `gh pr edit` fixed PR body/metadata
+					// or triggered a workflow rerun), give GitHub Actions a short grace window (~20s in prod)
+					// to spawn the `edited`/rerun CheckRun before polling and concluding "still red".
+					const headAfter = await gateway.getHeadSha(task.input.worktree).catch(() => sha);
+					if (headAfter && sha && headAfter === sha) {
+						const graceMs = Math.min(20_000, task.input.pollActiveMs);
+						const nextSeq = cp.seq + 1;
+						const nextCtl = `ctl-${nextSeq}`;
+						await runtime.commit(async (tx) => {
+							const ledger = await tx.doc(FlowLedgerDoc);
+							upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
+								phase: target,
+								statusLine: `waiting for GitHub checks to reflect PR update…`,
+								controlKey: nextCtl,
+							});
+							return {
+								status: "sleeping",
+								until: runtime.now() + graceMs,
+								signals: [ControlSignal.key(nextCtl)],
+								checkpoint: {
+									...baseNext,
+									phase: target,
+									seq: nextSeq,
+									lastSummary: answerText.slice(0, 16_000),
+								},
+							};
+						}, context);
+						notify();
 						return;
 					}
 
