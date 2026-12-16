@@ -105,14 +105,25 @@ export async function checkLocalSafetyForNap(options: {
 	return { safe: blockers.length === 0, hasActiveFlowWork, hasExternalBuild, blockers };
 }
 
+const ZELLIJ_TRANSPORT_COMMS = new Set(["zellij", "tailscaled", "sshd", "sshd-session", "mosh-server"]);
+
+export function isZellijTransportPty(comms: ReadonlySet<string>): boolean {
+	if (!comms.has("zellij")) return false;
+	for (const comm of comms) {
+		if (!ZELLIJ_TRANSPORT_COMMS.has(comm)) return false;
+	}
+	return true;
+}
+
 /**
  * Return the most recent keyboard-input timestamp (`atimeMs`) across all interactive
  * user PTYs (`/dev/pts/*`) on Linux.
  *
  * Uses `atime` (updated by terminal INPUT, not screen output redraws like `btm`) and
  * excludes `zellij` client transport PTYs (whose `atime` ticks every ~30s on nested-session
- * Ping/Pong frames even when nobody is typing), while including every Zellij pane PTY
- * (`pi`, `bash`, `fish`, `btm`, etc.) and any plain interactive SSH shell.
+ * Ping/Pong frames even when nobody is typing, including when wrapped by `tailscaled`/`sshd`),
+ * while including every Zellij pane PTY (`pi`, `bash`, `fish`, `btm`, etc.) and any plain
+ * interactive SSH shell.
  */
 export async function getLatestUserPtyInputAtMs(exec?: ExecFn): Promise<number | null> {
 	const uid = typeof process.getuid === "function" ? process.getuid() : null;
@@ -120,7 +131,7 @@ export async function getLatestUserPtyInputAtMs(exec?: ExecFn): Promise<number |
 
 	const processes = await inspectProcesses(["-u", String(uid), "-o", "tty=,comm="], exec);
 
-	// Group running commands per pts/N so we exclude PTYs whose ONLY user process is `zellij` (`zellij attach`)
+	// Group running commands per pts/N so we exclude `zellij attach` transport PTYs
 	const commsByPty = new Map<string, Set<string>>();
 	for (const rawLine of processes.split("\n")) {
 		const trimmed = rawLine.trim();
@@ -138,8 +149,7 @@ export async function getLatestUserPtyInputAtMs(exec?: ExecFn): Promise<number |
 
 	let latestMs: number | null = null;
 	for (const [tty, comms] of commsByPty) {
-		// Skip `zellij attach` transport PTY (only runs `zellij` and receives automated nested Ping/Pong frames)
-		if (comms.size === 1 && comms.has("zellij")) continue;
+		if (isZellijTransportPty(comms)) continue;
 		try {
 			const st = fs.statSync(`/dev/${tty}`);
 			if (Number.isFinite(st.atimeMs) && (latestMs === null || st.atimeMs > latestMs)) {

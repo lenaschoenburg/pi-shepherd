@@ -6,7 +6,7 @@ import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { createInitialWatermark } from "../src/diff.ts";
 import type { ExecFn } from "../src/github.ts";
-import { checkLocalSafetyForNap, computeAutoNapWakeAtMs, evaluateIdleNap, getLatestUserPtyInputAtMs, isActiveFlowWorking } from "../src/sentinel/client.ts";
+import { checkLocalSafetyForNap, computeAutoNapWakeAtMs, evaluateIdleNap, getLatestUserPtyInputAtMs, isActiveFlowWorking, isZellijTransportPty } from "../src/sentinel/client.ts";
 import { MetadataGcpClient, type GcpClient } from "../src/sentinel/gcp.ts";
 import { SentinelDaemon } from "../src/sentinel/server.ts";
 import { parseWakeAtMs, type GcpVmStatus, type NapRequest, type SleepMode } from "../src/sentinel/types.ts";
@@ -643,4 +643,16 @@ test("sentinel does not wake-loop on flow-only PR with pre-existing rollup FAILU
 	assert.equal(wakeReason, null);
 	assert.equal(daemon.getState().status, "sleeping");
 	assert.equal(gcp.wakeCalls, 0);
+});
+
+test("isZellijTransportPty excludes zellij attach PTYs even when wrapped by tailscaled/sshd while keeping real pane & shell PTYs", () => {
+	assert.equal(isZellijTransportPty(new Set(["zellij"])), true);
+	assert.equal(isZellijTransportPty(new Set(["tailscaled", "zellij"])), true);
+	assert.equal(isZellijTransportPty(new Set(["sshd-session", "zellij"])), true);
+	assert.equal(isZellijTransportPty(new Set(["mosh-server", "zellij"])), true);
+	assert.equal(isZellijTransportPty(new Set(["tailscaled", "bash"])), false);
+	assert.equal(isZellijTransportPty(new Set(["bash", "pi"])), false);
+	assert.equal(isZellijTransportPty(new Set(["bash", "btm"])), false);
+	assert.equal(isZellijTransportPty(new Set(["atuin"])), false);
+	assert.equal(isZellijTransportPty(new Set()), false);
 });
