@@ -42,6 +42,7 @@ class FakeGcpClient implements GcpClient {
 function makeRawGraphqlPr(overrides: {
 	number: number;
 	headRefOid?: string;
+	rollupState?: string;
 	checkStatus?: string;
 	checkConclusion?: string | null;
 	reviews?: Array<{ id: string; state: string; body: string; login: string }>;
@@ -78,7 +79,9 @@ function makeRawGraphqlPr(overrides: {
 						oid: overrides.headRefOid ?? "sha1",
 						checkSuites: { nodes: [] },
 						statusCheckRollup: {
-							state: overrides.checkConclusion === null ? "PENDING" : overrides.checkConclusion ?? "SUCCESS",
+							state:
+								overrides.rollupState ??
+								(overrides.checkConclusion === null ? "PENDING" : overrides.checkConclusion ?? "SUCCESS"),
 							contexts: {
 								pageInfo: { hasNextPage: false, endCursor: null },
 								nodes: [
@@ -613,4 +616,31 @@ test("isActiveFlowWorking and checkLocalSafetyForNap inspect real ActiveFlowView
 	assert.equal(resWorking.hasActiveFlowWork, true);
 	assert.equal(resWorking.safe, false);
 	assert.ok(resWorking.blockers.some((b) => b.includes("#73301")));
+});
+
+test("sentinel does not wake-loop on flow-only PR with pre-existing rollup FAILURE or CANCELLED check", async (t) => {
+	const { open, options, req, gcp } = setupNap(t);
+	const pr = makeRawGraphqlPr({
+		number: 73674,
+		rollupState: "FAILURE",
+		checkStatus: "COMPLETED",
+		checkConclusion: "SUCCESS",
+	});
+	options.exec = makeExecReturning(pr);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const daemon = open();
+	daemon.scheduleNap({
+		...req,
+		wakeOn: "any",
+		flowPrs: [{ repo: "camunda/camunda", number: 73674, pendingCi: false }],
+	});
+	t.mock.timers.tick(1);
+	await flush();
+	assert.equal(gcp.status, "SUSPENDED");
+
+	// Polling the exact same pre-existing rollup FAILURE must NOT wake the VM
+	const wakeReason = await daemon.pollOnce();
+	assert.equal(wakeReason, null);
+	assert.equal(daemon.getState().status, "sleeping");
+	assert.equal(gcp.wakeCalls, 0);
 });

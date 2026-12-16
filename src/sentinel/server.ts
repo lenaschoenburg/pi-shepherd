@@ -237,9 +237,11 @@ export class SentinelDaemon {
 	async #attemptWake(reason: string, timeoutMs?: number) {
 		try {
 			this.#saveState();
+			this.#log(`waking VM: ${reason}`);
 			await this.#sleeping;
 			const res = await this.#gcp.wake({ waitUntilRunning: true, timeoutMs });
 			if (res.status !== "RUNNING") throw new Error(`VM not running: ${res.status}`);
+			this.#log(`wake complete (action=${res.action}, status=${res.status}): ${reason}`);
 			this.#finishWake(reason);
 			return { action: res.action, state: this.getState() };
 		} catch (err) {
@@ -301,6 +303,7 @@ export class SentinelDaemon {
 					if (generation !== this.#generation) return null;
 					this.#state.vmStatus = vmStatus;
 					if (vmStatus === "RUNNING") {
+						this.#log("external wake detected (VM already RUNNING)");
 						this.#finishWake("external wake detected");
 						return "external wake detected";
 					}

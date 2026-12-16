@@ -1571,5 +1571,47 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 		const supOk = classifyChecks(superseded, { rollupState: "FAILURE", checksTruncated: false });
 		assert.equal(supOk.allGreen, true);
 		assert.equal(supOk.failures.length, 0);
+
+		// A CANCELLED check explains GitHub's aggregate rollupState="FAILURE" when checks aren't truncated
+		const withCancelled = [
+			...onlyPassing,
+			{
+				kind: "check_run" as const,
+				name: "PR-issue link",
+				workflowName: "PR-issue link",
+				status: "COMPLETED",
+				conclusion: "CANCELLED",
+			},
+		];
+		const cancelledOk = classifyChecks(withCancelled, { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(cancelledOk.failures.length, 0);
+		assert.equal(cancelledOk.allGreen, true);
+
+		// When truncated, CANCELLED on page 1 must NOT hide a potential failure on later pages
+		const cancelledTrunc = classifyChecks(withCancelled, { rollupState: "FAILURE", checksTruncated: true });
+		assert.equal(cancelledTrunc.failures.length, 1);
+		assert.equal(cancelledTrunc.allGreen, false);
+	});
+
+	it("createInitialWatermark baselines synthetic rollup failures so subsequent polls do not wake-loop", () => {
+		const store = createEmptyStore("/tmp/proj", "acme/app");
+		const snap = baseSnapshot({
+			number: 73674,
+			rollupState: "FAILURE",
+			checks: [
+				{
+					kind: "check_run",
+					name: "Lint",
+					workflowName: "CI",
+					status: "COMPLETED",
+					conclusion: "SUCCESS",
+				},
+			],
+		});
+		addWatched(store, snap);
+
+		// Baseline must already record the synthetic rollup failure so polling the same state emits nothing
+		const diff = applyPollSnapshots(store, [snap], { now: 2000, viewerLogin: "alice", ciSettleMs: 0 });
+		assert.equal(diff.newItems.length, 0);
 	});
 });

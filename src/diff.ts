@@ -212,10 +212,12 @@ export function classifyChecks(
 	const allDeduped = deduplicateChecks(checks);
 	let ignoredPendingCount = 0;
 	let ignoredFailedCount = 0;
+	let ignoredCancelledCount = 0;
 	const deduped: CheckItemSnapshot[] = [];
 	for (const c of allDeduped) {
 		if (matchesIgnoreCheckRule(c, options.baseRefName, options.ignoreChecks)) {
 			if (isCheckPending(c)) ignoredPendingCount++;
+			else if (c.conclusion === "CANCELLED" || c.conclusion === "STALE") ignoredCancelledCount++;
 			else if (isCheckRealFailure(c)) ignoredFailedCount++;
 			continue;
 		}
@@ -253,13 +255,15 @@ export function classifyChecks(
 
 	// Fail-closed guards: never declare green if GitHub's aggregate rollup is PENDING/EXPECTED,
 	// if check pagination was truncated, or if GitHub's rollup is FAILURE/ERROR that is NOT
-	// explained by an explicitly ignored check or a superseded earlier failed attempt!
+	// explained by an explicitly ignored check, a CANCELLED/STALE check (which GitHub maps to
+	// rollup FAILURE), or a superseded earlier failed attempt!
 	const rollupUpper = (options.rollupState ?? "").toUpperCase();
 	const hasSupersededFailure = hadRawFailure && failures.length === 0;
+	const hasExplainedRollupFailure =
+		ignoredFailedCount > 0 || ignoredCancelledCount > 0 || cancelledCount > 0 || hasSupersededFailure;
 	if (
 		failures.length === 0 &&
-		ignoredFailedCount === 0 &&
-		(options.checksTruncated === true || !hasSupersededFailure) &&
+		(options.checksTruncated === true || !hasExplainedRollupFailure) &&
 		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
 	) {
 		failures.push({
@@ -338,6 +342,8 @@ export function createInitialWatermark(
 	const classified = classifyChecks(snapshot.checks, {
 		baseRefName: snapshot.baseRefName,
 		ignoreChecks: options.ignoreChecks,
+		rollupState: snapshot.rollupState,
+		checksTruncated: snapshot.checksTruncated,
 	});
 	const seenFailedCheckNames = classified.failures.map(checkDisplayName);
 
