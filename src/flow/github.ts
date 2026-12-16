@@ -341,18 +341,17 @@ export function classifyPrChecks(
 	ignoreChecks: readonly IgnoreCheckRule[],
 	options?: { rollupState?: string; checksTruncated?: boolean },
 ): CheckSummary {
-	const hadRawFailure = checks.some((c) => !isPrCheckPending(c) && FAILED_CONCLUSIONS.has(c.conclusion.toUpperCase()));
+	const hadRawFailureOrCancelled = checks.some((c) => {
+		if (isPrCheckPending(c)) return false;
+		const conc = c.conclusion.toUpperCase();
+		return FAILED_CONCLUSIONS.has(conc) || conc === "CANCELLED" || conc === "STALE";
+	});
 	const allDeduped = deduplicatePrChecks(checks);
 	let ignoredPendingCount = 0;
-	let ignoredFailedCount = 0;
-	let ignoredCancelledCount = 0;
 	const relevant: PrCheckItem[] = [];
 	for (const c of allDeduped) {
 		if (ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r))) {
-			const conc = c.conclusion.toUpperCase();
 			if (isPrCheckPending(c)) ignoredPendingCount++;
-			else if (conc === "CANCELLED" || conc === "STALE") ignoredCancelledCount++;
-			else if (FAILED_CONCLUSIONS.has(conc)) ignoredFailedCount++;
 			continue;
 		}
 		relevant.push(c);
@@ -363,7 +362,6 @@ export function classifyPrChecks(
 
 	const failedChecks: PrCheckItem[] = [];
 	let pendingCount = 0;
-	let cancelledCount = 0;
 
 	for (const check of relevant) {
 		if (isPrCheckPending(check)) {
@@ -371,27 +369,19 @@ export function classifyPrChecks(
 			continue;
 		}
 		const conclusion = check.conclusion.toUpperCase();
-		if (conclusion === "CANCELLED" || conclusion === "STALE") {
-			cancelledCount++;
-			continue;
-		}
 		if (FAILED_CONCLUSIONS.has(conclusion)) {
 			failedChecks.push(check);
 		}
-		// SKIPPED, NEUTRAL, SUCCESS are non-failing
+		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
 	}
 
 	// Fail-closed guards: never declare green if GitHub's aggregate rollup is still PENDING/EXPECTED,
 	// if check pagination was truncated, or if GitHub's rollup reports FAILURE/ERROR that is NOT
-	// explained by an explicitly ignored check, a CANCELLED/STALE check (which GitHub maps to
-	// rollup FAILURE), or a superseded earlier failed attempt!
+	// explained by any raw failed/cancelled/stale check (active, ignored, or superseded by a rerun)!
 	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
-	const hasSupersededFailure = hadRawFailure && failedChecks.length === 0;
-	const hasExplainedRollupFailure =
-		ignoredFailedCount > 0 || ignoredCancelledCount > 0 || cancelledCount > 0 || hasSupersededFailure;
 	if (
 		failedChecks.length === 0 &&
-		(options?.checksTruncated === true || !hasExplainedRollupFailure) &&
+		(options?.checksTruncated === true || !hadRawFailureOrCancelled) &&
 		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
 	) {
 		failedChecks.push({

@@ -3033,6 +3033,16 @@ describe("prompt & config papercut guards", () => {
 		assert.equal(trunc.state, "failure");
 		assert.equal(trunc.failedChecks.length, 1);
 
+		// Exact PR #73674 reproduction: superseded CANCELLED run followed by newer SUCCESS run leaves GitHub rollupState="FAILURE"
+		const supersededCancelled = [
+			{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS", timestamp: "2026-12-15T22:30:00Z" },
+			{ name: "PR-issue link", workflow: "Release-notes PR-gate", status: "COMPLETED", conclusion: "CANCELLED", timestamp: "2026-12-15T22:29:33Z" },
+			{ name: "PR-issue link", workflow: "Release-notes PR-gate", status: "COMPLETED", conclusion: "SUCCESS", timestamp: "2026-12-15T22:29:58Z" },
+		];
+		const supCancel = classifyPrChecks(supersededCancelled, false, [], { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(supCancel.state, "success");
+		assert.equal(supCancel.failedChecks.length, 0);
+
 		// 2. Clean human APPROVED review + green CI wakes Coordinator once per SHA without blocking human_review_loop
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-approved-wake-"));
 		const dbPath = path.join(tmpDir, "flows.sqlite");
@@ -3120,6 +3130,112 @@ describe("prompt & config papercut guards", () => {
 			assert.ok(approvalNotes[0]!.message.includes("#73490"));
 			assert.ok(approvalNotes[0]!.message.includes("@nicpuppa"));
 			assert.equal(ledger.flows["approved-wake"]?.phase, "human_review_loop");
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("supports NO_ACTION in human_triage for celebratory APPROVED reviews and instructs rebase-only conflict resolution", async () => {
+		// 1. parseTriageVerdict supports NO_ACTION while defaulting missing markers conservatively to SUBSTANTIAL
+		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: NO_ACTION\nTRIAGE_SUMMARY:\nPure approval.\nDRAFT_REPLY:\n").classification, "NO_ACTION");
+		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo.\nDRAFT_REPLY:\nFixed.").classification, "SIMPLE_NIT");
+		assert.equal(parseTriageVerdict("No marker here").classification, "SUBSTANTIAL");
+
+		// 2. buildHumanFixPrompt mandates rebase --no-update-refs and forbids git merge on conflicts
+		const conflictPrompt = buildHumanFixPrompt({
+			input: makeInput("/tmp/wt"),
+			prNumber: 73483,
+			reason: "merge conflict",
+			hasConflict: true,
+		});
+		assert.ok(conflictPrompt.includes("git rebase --no-update-refs origin/main"));
+		assert.ok(conflictPrompt.includes("--force-with-lease"));
+		assert.ok(conflictPrompt.includes("NEVER run `git merge`"));
+
+		// 3. End-to-end: APPROVED review with celebratory body ("let's go 🚤 💸") goes through human_triage -> NO_ACTION -> skips human_fix -> wakes Coordinator as approved & CI green
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-triage-noaction-"));
+		const dbPath = path.join(tmpDir, "flows.sqlite");
+		const { models, faux } = makeModelsWithFaux();
+		const promptsSeen: string[] = [];
+		faux.setResponses([
+			(ctx) => {
+				const userText = ctx.messages
+					.filter((m) => m.role === "user")
+					.map((m) => (typeof m.content === "string" ? m.content : m.content.filter((b) => b.type === "text").map((b) => b.text).join("\n")))
+					.join("\n");
+				promptsSeen.push(userText);
+				return fauxAssistantMessage(
+					"TRIAGE_CLASSIFICATION: NO_ACTION\nTRIAGE_SUMMARY:\nCelebratory approval with no requested changes or remarks.\nDRAFT_REPLY:\n",
+				);
+			},
+		]);
+
+		const approvedSnap = baseSnapshot({
+			number: 73674,
+			id: "PR_73674",
+			isDraft: false,
+			headRefOid: "sha-73674",
+			reviewDecision: "APPROVED",
+			reviews: [
+				{
+					id: "rev-cmur2",
+					author: "cmur2",
+					actorKind: "human",
+					state: "APPROVED",
+					body: "let's go 🚤 💸",
+					commitOid: "sha-73674",
+				},
+			],
+		});
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() { return "sha-73674"; },
+			async getDiffStat() { return "1 file"; },
+			async getCommitLog() { return "- sha-73674"; },
+			async openDraftPr() { return { number: 73674, url: approvedSnap.url, nodeId: "PR_73674", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() { return approvedSnap; },
+			async requestCopilotReview() {},
+			async markPrReady() { return { notes: [] }; },
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "triage-no-action",
+					projectRoot: tmpDir,
+					startPhase: "human_review_loop",
+					prNumber: 73674,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+				}),
+			);
+			await waitForCondition(async () => {
+				const l = await eng!.snapshotLedger();
+				return l.pendingNotifications.some((n) => n.flowId === "triage-no-action" && n.message.includes("ready to merge"));
+			}, 5_000);
+
+			// Only 1 LLM call occurred (human_triage) — human_fix was NEVER launched!
+			assert.equal(promptsSeen.length, 1);
+			assert.ok(promptsSeen[0]!.includes("review_body · APPROVED"));
+			assert.ok(promptsSeen[0]!.includes("let's go"));
+			const ledger = await eng.snapshotLedger();
+			assert.equal(ledger.flows["triage-no-action"]?.phase, "human_review_loop");
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -642,6 +642,7 @@ function collectNewHumanAndSelfFeedback(
 			author: review.author,
 			body: review.body,
 			reviewId: review.id,
+			reviewState: review.state,
 		};
 		if (review.actorKind === "human") human.push(item);
 		else if (review.actorKind === "self") selfOrBot.push(item);
@@ -1966,6 +1967,24 @@ export function createPRDeliveryTask(params: {
 				if (step === "human_triage") {
 					const triaged = parseTriageVerdict(answerText);
 					const feedback = cp.pendingFeedback ?? [];
+					if (triaged.classification === "NO_ACTION") {
+						const markedWatermark = markItemsSeen(cp.watermark, feedback);
+						await runtime.commit(
+							() => ({
+								status: "running",
+								checkpoint: {
+									...baseNext,
+									phase: "human_review_loop",
+									watermark: markedWatermark,
+									pendingFeedback: undefined,
+									lastSummary: triaged.summary,
+								},
+							}),
+							context,
+						);
+						notify();
+						return;
+					}
 					if (triaged.classification === "SIMPLE_NIT" && cp.prNumber !== undefined) {
 						const markedWatermark = markItemsSeen(cp.watermark, feedback);
 						const fixCp: PRDeliveryCheckpoint = {
@@ -2706,6 +2725,7 @@ export function createPRDeliveryTask(params: {
 								reason: reasons,
 								failedChecks: hasNewCiFailure ? checks.failedChecks : [],
 								feedback: selfOrBot,
+								hasConflict,
 							}),
 							statusLine: `auto-handling ${reasons} on PR #${snapshot.number}`,
 							returnPhase: "human_review_loop",

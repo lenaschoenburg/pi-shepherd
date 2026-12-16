@@ -301,6 +301,7 @@ export type HumanFeedbackItem = {
 	commentId?: number;
 	threadId?: string;
 	reviewId?: string;
+	reviewState?: string;
 };
 
 export type QueuedAgentStep = {

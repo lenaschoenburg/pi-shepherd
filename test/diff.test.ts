@@ -1591,6 +1591,30 @@ describe("epic topology, watch selection & unified WorkspaceView", () => {
 		const cancelledTrunc = classifyChecks(withCancelled, { rollupState: "FAILURE", checksTruncated: true });
 		assert.equal(cancelledTrunc.failures.length, 1);
 		assert.equal(cancelledTrunc.allGreen, false);
+
+		// Superseded CANCELLED run replaced by newer SUCCESS rerun still leaves GitHub rollupState="FAILURE"
+		const supersededCancelled = [
+			...onlyPassing,
+			{
+				kind: "check_run" as const,
+				name: "PR-issue link",
+				workflowName: "Release-notes PR-gate",
+				status: "COMPLETED",
+				conclusion: "CANCELLED",
+				completedAt: "2026-12-15T22:29:33Z",
+			},
+			{
+				kind: "check_run" as const,
+				name: "PR-issue link",
+				workflowName: "Release-notes PR-gate",
+				status: "COMPLETED",
+				conclusion: "SUCCESS",
+				completedAt: "2026-12-15T22:29:58Z",
+			},
+		];
+		const supCancelOk = classifyChecks(supersededCancelled, { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(supCancelOk.failures.length, 0);
+		assert.equal(supCancelOk.allGreen, true);
 	});
 
 	it("createInitialWatermark baselines synthetic rollup failures so subsequent polls do not wake-loop", () => {

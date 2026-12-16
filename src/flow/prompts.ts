@@ -12,7 +12,7 @@ export interface ReviewVerdict {
 }
 
 export interface TriageVerdict {
-	classification: "SIMPLE_NIT" | "SUBSTANTIAL";
+	classification: "NO_ACTION" | "SIMPLE_NIT" | "SUBSTANTIAL";
 	summary: string;
 	draftReply: string;
 }
@@ -241,7 +241,8 @@ export function buildHumanTriagePrompt(params: {
 }): string {
 	const items = params.feedback.map((item, idx) => {
 		const loc = item.path ? ` (${item.path}${item.line ? `:${item.line}` : ""})` : "";
-		return `### Item ${idx + 1}: @${item.author} [${item.kind}]${loc}\n${item.body}`;
+		const kindTag = item.reviewState ? `${item.kind} · ${item.reviewState}` : item.kind;
+		return `### Item ${idx + 1}: @${item.author} [${kindTag}]${loc}\n${item.body}`;
 	});
 
 	return [
@@ -252,13 +253,14 @@ export function buildHumanTriagePrompt(params: {
 		...items,
 		"",
 		"## Classification Rules",
+		"- `NO_ACTION`: pure approval, praise, or acknowledgment with zero requested changes, nits, remarks, caveats, or open questions (e.g., \"LGTM!\", \"let's go\", \"Thanks!\"). NEVER choose `NO_ACTION` if there is ANY remark, nit, follow-up suggestion, caveat, or question — even inside an `APPROVED` review body.",
 		"- `SIMPLE_NIT`: unambiguous typo, tiny formatting/doc nit, trivial test rename, or obvious 1-line fix with zero design/scope trade-off.",
 		"- `SUBSTANTIAL`: any design discussion, architectural trade-off, scope question, pushback, request for non-trivial behavior change, or real question where Lena should decide before replying.",
 		"When in doubt, classify as `SUBSTANTIAL`.",
 		"",
 		"## Output Contract (exact markers)",
 		"Output these three sections cleanly:",
-		"TRIAGE_CLASSIFICATION: SIMPLE_NIT | SUBSTANTIAL",
+		"TRIAGE_CLASSIFICATION: NO_ACTION | SIMPLE_NIT | SUBSTANTIAL",
 		"TRIAGE_SUMMARY:",
 		"<2-4 bullet summary of what the reviewer is asking and the trade-off>",
 		"DRAFT_REPLY:",
@@ -274,6 +276,7 @@ export function buildHumanFixPrompt(params: {
 	failedChecks?: readonly PrCheckItem[];
 	extraGuidance?: string;
 	isDraft?: boolean;
+	hasConflict?: boolean;
 }): string {
 	const prLabel = params.isDraft ? `Draft PR #${params.prNumber}` : `PR #${params.prNumber}`;
 	const sections = [
@@ -304,9 +307,13 @@ export function buildHumanFixPrompt(params: {
 		sections.push("", "## Coordinator / Author Guidance", params.extraGuidance);
 	}
 
+	const cleanBase = params.input.baseBranch.replace(/^origin\//, "");
+	const rebaseRule = `- **Merge conflicts — ALWAYS rebase, NEVER merge:** Resolve conflicts against \`origin/${cleanBase}\` with \`git fetch origin ${cleanBase} && git rebase --no-update-refs origin/${cleanBase}\` and push with \`git push --force-with-lease origin ${params.input.branch}\`. **NEVER run \`git merge\` or create merge commits** (linear-history / \`check-merge-commits\` checks reject PRs containing merge commits).`;
 	const commitRule = params.isDraft
-		? `- Make the fix cleanly, verify with relevant tests/checks, and push. Because this PR is still a **Draft** with no human reviews yet, amending/squashing into clean logical commits and pushing with \`git push --force-with-lease origin ${params.input.branch}\` is authorized whenever helpful or requested.`
-		: "- Make the fix cleanly, verify with relevant tests/checks, commit as a new follow-up Conventional Commit (do NOT force-push/rewrite reviewed commits during active human review unless resolving a merge conflict requires rebase), and push.";
+		? `- Make the fix cleanly, verify with relevant tests/checks, and push. Because this PR is still a **Draft** with no human reviews yet, amending/squashing into clean logical commits and pushing with \`git push --force-with-lease origin ${params.input.branch}\` is authorized whenever helpful or requested. If resolving a conflict against \`origin/${cleanBase}\`, always \`git rebase --no-update-refs origin/${cleanBase}\` (never \`git merge\`).`
+		: params.hasConflict
+			? `${rebaseRule}\n- For any additional review-comment or CI fixes unrelated to the conflict, commit them cleanly on top before pushing.`
+			: `- For review-comment or CI fixes with no merge conflict, commit as a new additive follow-up Conventional Commit and \`git push\` (do NOT force-push/rewrite reviewed commits).\n${rebaseRule}`;
 
 	sections.push(
 		"",
@@ -465,9 +472,10 @@ export function parseBotFixVerdict(text: string): BotFixOutcome {
 }
 
 export function parseTriageVerdict(text: string): TriageVerdict {
-	const clsMatch = text.match(/TRIAGE_CLASSIFICATION:\s*(SIMPLE_NIT|SUBSTANTIAL)/i);
-	const classification =
-		clsMatch && clsMatch[1]!.toUpperCase() === "SIMPLE_NIT" ? "SIMPLE_NIT" : "SUBSTANTIAL";
+	const clsMatch = text.match(/TRIAGE_CLASSIFICATION:\s*(NO_ACTION|SIMPLE_NIT|SUBSTANTIAL)/i);
+	const raw = clsMatch?.[1]?.toUpperCase();
+	const classification: TriageVerdict["classification"] =
+		raw === "NO_ACTION" ? "NO_ACTION" : raw === "SIMPLE_NIT" ? "SIMPLE_NIT" : "SUBSTANTIAL";
 
 	const summaryMatch = text.match(/TRIAGE_SUMMARY:\s*([\s\S]*?)(?:DRAFT_REPLY:|$)/i);
 	const draftMatch = text.match(/DRAFT_REPLY:\s*([\s\S]*)$/i);
