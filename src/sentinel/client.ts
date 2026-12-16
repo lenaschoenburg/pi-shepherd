@@ -36,6 +36,13 @@ export function loadSentinelHostConfig(hostConfigPath = getHostFlowConfigPath())
 				typeof s.overnightWakeHour === "number" && s.overnightWakeHour >= 0 && s.overnightWakeHour <= 23
 					? Math.floor(s.overnightWakeHour)
 					: 8,
+			compactBeforeNapPercent:
+				typeof s.compactBeforeNapPercent === "number" &&
+				Number.isFinite(s.compactBeforeNapPercent) &&
+				s.compactBeforeNapPercent >= 0 &&
+				s.compactBeforeNapPercent <= 100
+					? Math.floor(s.compactBeforeNapPercent)
+					: 30,
 		};
 	} catch {
 		return null;

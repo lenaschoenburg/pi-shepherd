@@ -55,6 +55,8 @@ export interface SentinelHostConfig {
 	defaultNapDuration?: string;
 	/** Local hour (0–23) to wake when auto-napping overnight (default: 8 → 08:00). */
 	overnightWakeHour?: number;
+	/** Compact idle Pi sessions at or above this context % right before hibernating (default: 30; 0 = disabled). */
+	compactBeforeNapPercent?: number;
 }
 
 export interface SentinelState {

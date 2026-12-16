@@ -18,8 +18,8 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 	fs.writeFileSync(path.join(paths.dir, "host.json"), JSON.stringify({ sentinel: { url: "http://sentinel", autoNapIdleMin: 1 } }));
 	const events = new Map<string, (event: object, ctx: object) => unknown>();
 	const entries: string[] = [];
-	const ctx = {
-		cwd, hasUI: false, isIdle: () => true,
+	const ctx: Record<string, unknown> = {
+		cwd, hasUI: false, isIdle: () => true, hasPendingMessages: () => false,
 		sessionManager: {
 			getSessionId: () => "test",
 			getBranch: () => ["shepherd-mode", "shepherd-flow-armed"].map(customType => ({ type: "custom", customType, data: { armed } })),
@@ -40,7 +40,7 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 		await emit("session_shutdown");
 		fs.rmSync(cwd, { recursive: true, force: true });
 	});
-	return { cwd, paths, entries, emit, execute: (params: object) => tool.execute("test", params, undefined, undefined, ctx) };
+	return { cwd, paths, entries, ctx, emit, execute: (params: object) => tool.execute("test", params, undefined, undefined, ctx) };
 }
 
 const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
@@ -126,4 +126,45 @@ for (const blocker of ["agent", "sibling", "none"]) test(`armed auto-nap recheck
 	for (const release of probes) release();
 	await flush();
 	assert.equal(post.mock.callCount(), blocker === "none" ? 1 : 0);
+});
+
+test("auto-nap compacts session >= 30% before POST /nap without resetting idle sequence", async t => {
+	let wall = Date.now(), mono = performance.now();
+	t.mock.method(Date, "now", () => wall);
+	t.mock.method(performance, "now", () => mono);
+	const order: string[] = [];
+	const post = t.mock.method(globalThis, "fetch", async () => {
+		order.push("post_nap");
+		return Response.json({ ok: true });
+	});
+	let firstProbes = 0;
+	let releaseFirst!: () => void;
+	const firstGate = new Promise<void>(r => { releaseFirst = r; });
+	const pi = session(t, async () => {
+		firstProbes++;
+		if (firstProbes <= 2) await firstGate;
+		return ok("? pi");
+	}, true);
+	let compacted = false;
+	pi.ctx.getContextUsage = () => ({ percent: compacted ? null : 38, tokens: compacted ? null : 380_000, contextWindow: 1_000_000 });
+	pi.ctx.compact = (opts?: { onComplete?: (r: unknown) => void }) => {
+		order.push("compact_start");
+		pi.emit("session_before_compact");
+		setTimeout(() => {
+			compacted = true;
+			order.push("compact_done");
+			pi.emit("session_compact");
+			opts?.onComplete?.({});
+		}, 15);
+	};
+	pi.emit("session_start");
+	for (let i = 0; i < 100 && firstProbes < 2; i++) await flush();
+	wall += 120_000;
+	mono += 120_000;
+	releaseFirst();
+	for (let i = 0; i < 40 && post.mock.callCount() === 0; i++) {
+		await new Promise(r => setTimeout(r, 10));
+	}
+	assert.equal(post.mock.callCount(), 1);
+	assert.deepEqual(order, ["compact_start", "compact_done", "post_nap"]);
 });

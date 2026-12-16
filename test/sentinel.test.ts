@@ -6,7 +6,8 @@ import test from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import { createInitialWatermark } from "../src/diff.ts";
 import type { ExecFn } from "../src/github.ts";
-import { checkLocalSafetyForNap, computeAutoNapWakeAtMs, evaluateIdleNap, getLatestUserPtyInputAtMs, isActiveFlowWorking, isZellijTransportPty } from "../src/sentinel/client.ts";
+import { checkLocalSafetyForNap, computeAutoNapWakeAtMs, evaluateIdleNap, getLatestUserPtyInputAtMs, isActiveFlowWorking, isZellijTransportPty, loadSentinelHostConfig } from "../src/sentinel/client.ts";
+import { compactContextIfNeeded, DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS, PreNapCompactPeer } from "../src/sentinel/pre-nap-compact.ts";
 import { MetadataGcpClient, type GcpClient } from "../src/sentinel/gcp.ts";
 import { SentinelDaemon } from "../src/sentinel/server.ts";
 import { parseWakeAtMs, type GcpVmStatus, type NapRequest, type SleepMode } from "../src/sentinel/types.ts";
@@ -655,4 +656,138 @@ test("isZellijTransportPty excludes zellij attach PTYs even when wrapped by tail
 	assert.equal(isZellijTransportPty(new Set(["bash", "btm"])), false);
 	assert.equal(isZellijTransportPty(new Set(["atuin"])), false);
 	assert.equal(isZellijTransportPty(new Set()), false);
+});
+
+test("loadSentinelHostConfig parses compactBeforeNapPercent (default 30, 0 disables)", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-hostcfg-"));
+	try {
+		const cfgPath = path.join(dir, "host.json");
+		fs.writeFileSync(cfgPath, JSON.stringify({ sentinel: { url: "http://pi-sentinel:8090" } }));
+		assert.equal(loadSentinelHostConfig(cfgPath)?.compactBeforeNapPercent, 30);
+
+		fs.writeFileSync(cfgPath, JSON.stringify({ sentinel: { url: "http://pi-sentinel:8090", compactBeforeNapPercent: 0 } }));
+		assert.equal(loadSentinelHostConfig(cfgPath)?.compactBeforeNapPercent, 0);
+
+		fs.writeFileSync(cfgPath, JSON.stringify({ sentinel: { url: "http://pi-sentinel:8090", compactBeforeNapPercent: 42 } }));
+		assert.equal(loadSentinelHostConfig(cfgPath)?.compactBeforeNapPercent, 42);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("compactContextIfNeeded respects threshold, already-compacted null, busy state, and timeout fail-open", async () => {
+	assert.equal(DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS, 5 * 60_000);
+	let compactCalls = 0;
+
+	const makeCtx = (opts: {
+		idle?: boolean;
+		pending?: boolean;
+		percent: number | null;
+		behavior?: "ok" | "error" | "hang";
+	}) => ({
+		isIdle: () => opts.idle ?? true,
+		hasPendingMessages: () => opts.pending ?? false,
+		getContextUsage: () => ({ percent: opts.percent, tokens: opts.percent == null ? null : opts.percent * 10_000, contextWindow: 1_000_000 }),
+		compact(c?: { onComplete?: (r: unknown) => void; onError?: (e: Error) => void }) {
+			compactCalls++;
+			if (opts.behavior === "hang") return;
+			if (opts.behavior === "error") {
+				setTimeout(() => c?.onError?.(new Error("boom")), 5);
+				return;
+			}
+			setTimeout(() => c?.onComplete?.({ summary: "ok" }), 5);
+		},
+	});
+
+	// Below threshold -> skip
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: 29.9 }), 30)).status, "skipped");
+	// Already compacted (percent: null) -> skip (never double-compacts)
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: null }), 30)).status, "skipped");
+	// Disabled (threshold 0) -> skip
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: 80 }), 0)).status, "skipped");
+	// Busy / queued messages -> busy without calling compact()
+	assert.equal((await compactContextIfNeeded(makeCtx({ idle: false, percent: 60 }), 30)).status, "busy");
+	assert.equal((await compactContextIfNeeded(makeCtx({ pending: true, percent: 60 }), 30)).status, "busy");
+	assert.equal(compactCalls, 0);
+
+	// At/above threshold while idle -> compacts and fires onStart/onFinally
+	const events: string[] = [];
+	const ok = await compactContextIfNeeded(makeCtx({ percent: 34 }), 30, {
+		onStart: () => events.push("start"),
+		onFinally: () => events.push("finally"),
+	});
+	assert.equal(ok.status, "compacted");
+	assert.deepEqual(events, ["start", "finally"]);
+
+	// Error & timeout both fail open without throwing
+	const errRes = await compactContextIfNeeded(makeCtx({ percent: 45, behavior: "error" }), 30);
+	assert.equal(errRes.status, "error");
+	const timeoutRes = await compactContextIfNeeded(makeCtx({ percent: 45, behavior: "hang" }), 30, { timeoutMs: 25 });
+	assert.equal(timeoutRes.status, "error");
+	assert.match(timeoutRes.error ?? "", /timed out/i);
+});
+
+test("PreNapCompactPeer coordinates parallel compaction across sibling Pi sessions, reports busy peers, prunes dead PIDs, and cleans up files", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-prenap-"));
+	const alive = new Set<number>([1001, 1002, 1003, 1004]);
+	const isAlive = (pid: number) => alive.has(pid);
+
+	// Write a stale dead-PID session file (9999) to verify pruning
+	fs.mkdirSync(path.join(dir, "sessions"), { recursive: true });
+	fs.writeFileSync(path.join(dir, "sessions", "9999.json"), JSON.stringify({ pid: 9999, startedAt: 1 }));
+
+	const coordinator = new PreNapCompactPeer({
+		baseDir: dir,
+		pid: 1001,
+		isPidAlive: isAlive,
+		onCompactRequest: async () => ({ status: "skipped" }),
+	});
+	const peerCompact = new PreNapCompactPeer({
+		baseDir: dir,
+		pid: 1002,
+		isPidAlive: isAlive,
+		onCompactRequest: async (pct) => {
+			assert.equal(pct, 30);
+			await new Promise((r) => setTimeout(r, 20));
+			return { status: "compacted", percent: 42 };
+		},
+	});
+	const peerSkip = new PreNapCompactPeer({
+		baseDir: dir,
+		pid: 1003,
+		isPidAlive: isAlive,
+		onCompactRequest: async () => ({ status: "skipped", percent: 12 }),
+	});
+	const peerBusy = new PreNapCompactPeer({
+		baseDir: dir,
+		pid: 1004,
+		isPidAlive: isAlive,
+		onCompactRequest: async () => ({ status: "busy" }),
+	});
+
+	try {
+		coordinator.start();
+		peerCompact.start();
+		peerSkip.start();
+		peerBusy.start();
+
+		const summary = await coordinator.requestPeerCompactions(30, { timeoutMs: 3_000, pollMs: 15 });
+		assert.deepEqual(summary, {
+			peers: 3,
+			compacted: 1,
+			skipped: 1,
+			busy: 1,
+			errors: 0,
+			timedOut: 0,
+		});
+		// Dead PID file pruned & pre-nap request/ack files cleaned up
+		assert.equal(fs.existsSync(path.join(dir, "sessions", "9999.json")), false);
+		assert.deepEqual(fs.readdirSync(path.join(dir, "pre-nap")), []);
+	} finally {
+		coordinator.stop();
+		peerCompact.stop();
+		peerSkip.stop();
+		peerBusy.stop();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });
