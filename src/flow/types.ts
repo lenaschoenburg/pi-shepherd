@@ -287,6 +287,7 @@ export type BotWatermark = {
 	copilotCompleted?: boolean;
 	wasInMergeQueue?: boolean;
 	conflictNotifiedForSha?: string;
+	approvedNotifiedForSha?: string;
 	reviewersTrimmedInHumanLoop?: boolean;
 };
 

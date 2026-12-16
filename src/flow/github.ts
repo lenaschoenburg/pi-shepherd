@@ -104,6 +104,7 @@ export interface PrSnapshot {
 	baseRefName: string;
 	headRefOid: string;
 	mergeable: string;
+	reviewDecision?: string | null;
 	inMergeQueue: boolean;
 	mergeQueueEntry?: MergeQueueEntrySnapshot;
 	author: string;
@@ -344,11 +345,14 @@ export function classifyPrChecks(
 	const allDeduped = deduplicatePrChecks(checks);
 	let ignoredPendingCount = 0;
 	let ignoredFailedCount = 0;
+	let ignoredCancelledCount = 0;
 	const relevant: PrCheckItem[] = [];
 	for (const c of allDeduped) {
 		if (ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r))) {
+			const conc = c.conclusion.toUpperCase();
 			if (isPrCheckPending(c)) ignoredPendingCount++;
-			else if (FAILED_CONCLUSIONS.has(c.conclusion.toUpperCase())) ignoredFailedCount++;
+			else if (conc === "CANCELLED" || conc === "STALE") ignoredCancelledCount++;
+			else if (FAILED_CONCLUSIONS.has(conc)) ignoredFailedCount++;
 			continue;
 		}
 		relevant.push(c);
@@ -359,6 +363,7 @@ export function classifyPrChecks(
 
 	const failedChecks: PrCheckItem[] = [];
 	let pendingCount = 0;
+	let cancelledCount = 0;
 
 	for (const check of relevant) {
 		if (isPrCheckPending(check)) {
@@ -366,21 +371,27 @@ export function classifyPrChecks(
 			continue;
 		}
 		const conclusion = check.conclusion.toUpperCase();
+		if (conclusion === "CANCELLED" || conclusion === "STALE") {
+			cancelledCount++;
+			continue;
+		}
 		if (FAILED_CONCLUSIONS.has(conclusion)) {
 			failedChecks.push(check);
 		}
-		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
+		// SKIPPED, NEUTRAL, SUCCESS are non-failing
 	}
 
 	// Fail-closed guards: never declare green if GitHub's aggregate rollup is still PENDING/EXPECTED,
 	// if check pagination was truncated, or if GitHub's rollup reports FAILURE/ERROR that is NOT
-	// explained by an explicitly ignored check or a superseded earlier failed attempt!
+	// explained by an explicitly ignored check, a CANCELLED/STALE check (which GitHub maps to
+	// rollup FAILURE), or a superseded earlier failed attempt!
 	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
 	const hasSupersededFailure = hadRawFailure && failedChecks.length === 0;
+	const hasExplainedRollupFailure =
+		ignoredFailedCount > 0 || ignoredCancelledCount > 0 || cancelledCount > 0 || hasSupersededFailure;
 	if (
 		failedChecks.length === 0 &&
-		ignoredFailedCount === 0 &&
-		(options?.checksTruncated === true || !hasSupersededFailure) &&
+		(options?.checksTruncated === true || !hasExplainedRollupFailure) &&
 		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
 	) {
 		failedChecks.push({
@@ -511,6 +522,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       baseRefName
       headRefOid
       mergeable
+      reviewDecision
       mergeQueueEntry {
         id
         position
@@ -1207,6 +1219,7 @@ export function createGitHubGateway(
 				baseRefName: String(pr.baseRefName ?? ""),
 				headRefOid: headOid,
 				mergeable: String(pr.mergeable ?? "UNKNOWN"),
+				reviewDecision: typeof pr.reviewDecision === "string" ? pr.reviewDecision : null,
 				inMergeQueue: Boolean(pr.mergeQueueEntry?.id),
 				...(mergeQueueEntry ? { mergeQueueEntry } : {}),
 				author: prAuthor,

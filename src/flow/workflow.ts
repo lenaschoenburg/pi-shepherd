@@ -2737,7 +2737,7 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				// 3. Quiet — sleep durably and poll again
+				// 3. Quiet — check for clean approval wake, then sleep durably and poll again
 				const nextSeq = cp.seq + 1;
 				const nextCtl = `ctl-${nextSeq}`;
 				const baseDelayMs =
@@ -2745,7 +2745,33 @@ export function createPRDeliveryTask(params: {
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
 				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
-				const approved = snapshot.reviews.some((r) => r.actorKind === "human" && r.state === "APPROVED");
+				const latestDecisionByHuman = new Map<string, string>();
+				for (const r of snapshot.reviews) {
+					if (r.actorKind !== "human") continue;
+					if (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "DISMISSED") {
+						latestDecisionByHuman.set(r.author, r.state);
+					}
+				}
+				const humanApprovers = [...latestDecisionByHuman.entries()]
+					.filter(([, state]) => state === "APPROVED")
+					.map(([author]) => author);
+				const hasChangesRequested = [...latestDecisionByHuman.values()].some((state) => state === "CHANGES_REQUESTED");
+				const approved = snapshot.reviewDecision
+					? snapshot.reviewDecision === "APPROVED"
+					: humanApprovers.length > 0 && !hasChangesRequested;
+				const readyToMerge =
+					!snapshot.inMergeQueue &&
+					approved &&
+					checks.state === "success" &&
+					snapshot.mergeable !== "CONFLICTING";
+				const shouldNotifyReadyToMerge =
+					readyToMerge && wm.approvedNotifiedForSha !== snapshot.headRefOid;
+				if (shouldNotifyReadyToMerge) {
+					wm = { ...wm, approvedNotifiedForSha: snapshot.headRefOid };
+				}
+				const unresolvedHumanThreads = snapshot.threads.filter(
+					(t) => !t.isResolved && t.comments.some((c) => c.actorKind === "human"),
+				).length;
 				const { ciEtaTag, mqTag } = computeSnapshotEtas(
 					snapshot,
 					task.input.repo,
@@ -2754,7 +2780,7 @@ export function createPRDeliveryTask(params: {
 				);
 				const statusMsg = snapshot.inMergeQueue
 					? `in merge queue${mqTag} → merge`
-					: approved && checks.state === "success"
+					: readyToMerge
 						? `approved & CI green — ready to merge`
 						: checks.state === "pending"
 							? `waiting on CI (${checks.pendingCount} pending${ciEtaTag}) & human review`
@@ -2772,6 +2798,23 @@ export function createPRDeliveryTask(params: {
 						statusLine: statusMsg,
 						controlKey: nextCtl,
 					});
+					if (shouldNotifyReadyToMerge) {
+						const byNote = humanApprovers.length > 0 ? ` by ${humanApprovers.map((a) => `@${a}`).join(", ")}` : "";
+						const threadNote =
+							unresolvedHumanThreads > 0
+								? ` (note: ${unresolvedHumanThreads} unresolved human thread(s))`
+								: "";
+						ledger.pendingNotifications.push({
+							id: `approved-${task.input.flowId}-${snapshot.headRefOid.slice(0, 7)}-${runtime.now()}`,
+							flowId: task.input.flowId,
+							kind: "milestone",
+							message: [
+								`[shepherd:${task.input.flowId}] PR #${snapshot.number} (${snapshot.url}) is approved${byNote} & CI green — ready to merge (base: ${snapshot.baseRefName})${threadNote}.`,
+								`Enqueue it into the merge queue (e.g. \`gh pr merge ${snapshot.number} --repo ${task.input.repo} --auto --merge\`) if authorized, or let Lena know.`,
+							].join("\n"),
+							createdAt: runtime.now(),
+						});
+					}
 					return {
 						status: "sleeping",
 						until: runtime.now() + delayMs,

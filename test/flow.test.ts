@@ -3018,4 +3018,111 @@ describe("prompt & config papercut guards", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("classifyPrChecks treats CANCELLED checks as explaining rollupState=FAILURE (unless truncated) and human_review_loop wakes Coordinator once on clean approval", async () => {
+		// 1. CANCELLED check explains GitHub aggregate rollupState="FAILURE" when not truncated
+		const passingPlusCancelled = [
+			{ name: "Java Checks", workflow: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+			{ name: "PR-issue link", workflow: "Release-notes PR-gate", status: "COMPLETED", conclusion: "CANCELLED" },
+		];
+		const ok = classifyPrChecks(passingPlusCancelled, false, [], { rollupState: "FAILURE", checksTruncated: false });
+		assert.equal(ok.state, "success");
+		assert.equal(ok.failedChecks.length, 0);
+
+		const trunc = classifyPrChecks(passingPlusCancelled, false, [], { rollupState: "FAILURE", checksTruncated: true });
+		assert.equal(trunc.state, "failure");
+		assert.equal(trunc.failedChecks.length, 1);
+
+		// 2. Clean human APPROVED review + green CI wakes Coordinator once per SHA without blocking human_review_loop
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-approved-wake-"));
+		const dbPath = path.join(tmpDir, "flows.sqlite");
+		let pollCount = 0;
+		let currentSnap = baseSnapshot({
+			number: 73490,
+			id: "PR_73490",
+			isDraft: false,
+			headRefOid: "sha-clean-1",
+			reviewDecision: "REVIEW_REQUIRED",
+			reviews: [],
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() { return currentSnap.headRefOid; },
+			async getDiffStat() { return "1 file"; },
+			async getCommitLog() { return "- sha-clean-1"; },
+			async openDraftPr() { return { number: 73490, url: currentSnap.url, nodeId: "PR_73490", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollCount++;
+				if (pollCount >= 2) {
+					currentSnap = {
+						...currentSnap,
+						reviewDecision: "APPROVED",
+						reviews: [
+							{
+								id: "rev-approve-1",
+								author: "nicpuppa",
+								actorKind: "human",
+								state: "APPROVED",
+								body: "",
+								commitOid: currentSnap.headRefOid,
+							},
+						],
+					};
+				}
+				return currentSnap;
+			},
+			async requestCopilotReview() {},
+			async markPrReady() { return { notes: [] }; },
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			const { models } = makeModelsWithFaux();
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "approved-wake",
+					projectRoot: tmpDir,
+					startPhase: "human_review_loop",
+					prNumber: 73490,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+				}),
+			);
+			await waitForCondition(async () => {
+				const l = await eng!.snapshotLedger();
+				return l.pendingNotifications.some((n) => n.flowId === "approved-wake" && n.message.includes("@nicpuppa"));
+			}, 5_000);
+
+			// Wait a few more poll cycles on the same SHA and verify we only notified ONCE
+			const pollsAtNotify = pollCount;
+			await waitForCondition(async () => pollCount >= pollsAtNotify + 3, 5_000);
+			const ledger = await eng.snapshotLedger();
+			const approvalNotes = ledger.pendingNotifications.filter(
+				(n) => n.flowId === "approved-wake" && n.message.includes("ready to merge"),
+			);
+			assert.equal(approvalNotes.length, 1);
+			assert.equal(approvalNotes[0]!.kind, "milestone");
+			assert.ok(approvalNotes[0]!.message.includes("#73490"));
+			assert.ok(approvalNotes[0]!.message.includes("@nicpuppa"));
+			assert.equal(ledger.flows["approved-wake"]?.phase, "human_review_loop");
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });
