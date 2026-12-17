@@ -38,6 +38,7 @@ export const DEFAULT_CONFIG: ProjectFlowConfig = {
 	defaultBranch: "main",
 	maxReviewRounds: 4,
 	maxBotFixRounds: 4,
+	maxBotReviewRounds: 2,
 	maxTurnsPerStep: 160,
 	maxConcurrentLocalSteps: 0,
 	defaultBashTimeoutSec: 900,
@@ -55,6 +56,7 @@ interface RawPrFlowFile {
 	defaultBranch?: string;
 	maxReviewRounds?: number;
 	maxBotFixRounds?: number;
+	maxBotReviewRounds?: number;
 	maxTurnsPerStep?: number;
 	maxConcurrentLocalSteps?: number;
 	defaultBashTimeoutSec?: number;
@@ -186,6 +188,7 @@ export function loadProjectFlowConfig(
 		defaultBranch: flow?.defaultBranch?.trim() || DEFAULT_CONFIG.defaultBranch,
 		maxReviewRounds: positiveInt(flow?.maxReviewRounds, DEFAULT_CONFIG.maxReviewRounds),
 		maxBotFixRounds: positiveInt(flow?.maxBotFixRounds, DEFAULT_CONFIG.maxBotFixRounds),
+		maxBotReviewRounds: nonNegativeInt(flow?.maxBotReviewRounds, DEFAULT_CONFIG.maxBotReviewRounds),
 		maxTurnsPerStep: positiveInt(flow?.maxTurnsPerStep, DEFAULT_CONFIG.maxTurnsPerStep),
 		maxConcurrentLocalSteps: nonNegativeInt(flow?.maxConcurrentLocalSteps, hostConcurrent),
 		defaultBashTimeoutSec: nonNegativeInt(flow?.defaultBashTimeoutSec, hostBashTimeout),

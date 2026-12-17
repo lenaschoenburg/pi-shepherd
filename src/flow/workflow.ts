@@ -1066,7 +1066,7 @@ export function createPRDeliveryTask(params: {
 				phase: target,
 				seq: nextSeq,
 				...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
-				...(resetBotFixLoop ? { botFixRound: 0 } : {}),
+				...(resetBotFixLoop ? { botFixRound: 0, botReviewRound: undefined } : {}),
 				humanAutoFixRounds: undefined,
 				...(target === "open_draft" ? { prDescription: undefined } : {}),
 				...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
@@ -2144,7 +2144,14 @@ export function createPRDeliveryTask(params: {
 				if (checks.state === "pending" && wm.seenFailedSha === snapshot.headRefOid) {
 					wm = { ...wm, seenFailedSha: undefined };
 				}
-				const botFeedback = collectNewBotFeedback(snapshot, wm);
+				const maxBotReviewRounds = task.input.maxBotReviewRounds ?? 2;
+				const currentBotReviewRound = activeCp.botReviewRound ?? 0;
+				const botReviewCapReached = currentBotReviewRound >= maxBotReviewRounds;
+				const rawBotFeedback = collectNewBotFeedback(snapshot, wm);
+				if (botReviewCapReached && rawBotFeedback.length > 0) {
+					wm = markItemsSeen(wm, rawBotFeedback);
+				}
+				const botFeedback = botReviewCapReached ? [] : rawBotFeedback;
 
 				// 0. Request Copilot review once per draft milestone as soon as CI is pending or green
 				//    (in parallel with initial CI, rather than waiting 45m for CI to finish — while skipping known-failing SHAs).
@@ -2155,6 +2162,7 @@ export function createPRDeliveryTask(params: {
 				if (
 					(checks.state === "pending" || checks.state === "success") &&
 					copilotEffort !== false &&
+					!botReviewCapReached &&
 					!copilotAlreadyReviewed &&
 					!wm.copilotRequestedForSha
 				) {
@@ -2292,10 +2300,11 @@ export function createPRDeliveryTask(params: {
 					if (hasNewCiFailure) wm.seenFailedSha = snapshot.headRefOid;
 
 					const fixCp: PRDeliveryCheckpoint = {
-						...cp,
+						...activeCp,
 						prNodeId: snapshot.id,
 						prUrl: snapshot.url,
 						botFixRound: nextFixRound,
+						botReviewRound: botFeedback.length > 0 ? currentBotReviewRound + 1 : currentBotReviewRound,
 						watermark: wm,
 					};
 
@@ -2316,13 +2325,14 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				// 2. Ready for Lena's Ready-for-Human gate when CI is green + Copilot completed (or disabled) + no unresolved bot threads
+				// 2. Ready for Lena's Ready-for-Human gate when CI is green + Copilot completed (or disabled / cap reached) + no unresolved bot threads (unless bot-review cap reached)
 				const unresolvedBotThreads = snapshot.threads.filter(
 					(t) => !t.isResolved && !t.isOutdated && t.comments.at(-1)?.actorKind === "bot",
 				);
-				const copilotSatisfied = copilotEffort === false || copilotAlreadyReviewed;
+				const copilotSatisfied = copilotEffort === false || copilotAlreadyReviewed || botReviewCapReached;
+				const botThreadsSatisfied = botReviewCapReached || unresolvedBotThreads.length === 0;
 
-				if (checks.state === "success" && copilotSatisfied && unresolvedBotThreads.length === 0) {
+				if (checks.state === "success" && copilotSatisfied && botThreadsSatisfied) {
 					const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
 					const localSha = await gateway.getHeadSha(task.input.worktree).catch(() => snapshot.headRefOid);
 					const currentSha = localSha || snapshot.headRefOid;
@@ -2338,7 +2348,7 @@ export function createPRDeliveryTask(params: {
 						await startAgentStep(
 							task.id,
 							task.input,
-							{ ...cp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
+							{ ...activeCp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
 							runtime,
 							context,
 							{
@@ -2359,26 +2369,40 @@ export function createPRDeliveryTask(params: {
 						return;
 					}
 
+					const botCapNote =
+						botReviewCapReached && unresolvedBotThreads.length > 0
+							? `Bot review cap (${maxBotReviewRounds}/${maxBotReviewRounds}) reached — ${unresolvedBotThreads.length} late bot thread(s) left open on GitHub for your eye.`
+							: "";
+					const copilotStatus =
+						copilotEffort === false
+							? "Copilot disabled"
+							: botCapNote
+								? `Copilot ${copilotEffort} capped at ${maxBotReviewRounds} rounds (${unresolvedBotThreads.length} late thread(s) open)`
+								: `Copilot ${copilotEffort} clean`;
+
 					await parkForAttention(
 						task.id,
 						task.input,
-						{ ...cp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
+						{ ...activeCp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
 						runtime,
 						context,
 						{
 							targetPhase: "awaiting_ready_ack",
 							kind: "ready_for_human_gate",
 							statusLine: `Draft PR #${snapshot.number} clean — awaiting your Ready-for-Review gate`,
-							summary: `Draft PR #${snapshot.number} (${snapshot.url}) is green: local simplify/review passed, CI green (${checks.totalChecks} checks), ${copilotEffort === false ? "Copilot disabled" : `Copilot ${copilotEffort} clean`}.`,
+							summary: `Draft PR #${snapshot.number} (${snapshot.url}) is green: local simplify/review passed, CI green (${checks.totalChecks} checks), ${copilotStatus}.`,
 							notificationText: [
 								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} is ready for your Ready-for-Human-Review gate!`,
 								`URL: ${snapshot.url}`,
 								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
+								botCapNote,
 								`Diff stat:\n${diffStat}`,
 								"",
 								`Approve to mark Ready & assign reviewers: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
 								`Or request tweaks first: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "revise", message: "..." })`,
-							].join("\n"),
+							]
+								.filter(Boolean)
+								.join("\n"),
 						},
 					);
 					return;

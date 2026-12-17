@@ -1278,6 +1278,7 @@ export class FlowController {
 				simplify: merged.simplify,
 				maxReviewRounds: merged.maxReviewRounds,
 				maxBotFixRounds: cfg.maxBotFixRounds,
+				maxBotReviewRounds: cfg.maxBotReviewRounds,
 				maxTurnsPerStep: cfg.maxTurnsPerStep,
 				pollActiveMs: cfg.pollActiveMs,
 				pollQuietMs: cfg.pollQuietMs,

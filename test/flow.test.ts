@@ -3531,4 +3531,132 @@ describe("prompt & config papercut guards", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("caps Copilot/bot review fix rounds at maxBotReviewRounds (default 2) and proceeds cleanly to Ready gate", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-bot-review-cap-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const promptsSeen: string[] = [];
+		const { faux, models } = makeModelsWithFaux();
+		faux.setResponses([
+			(ctx) => {
+				promptsSeen.push(ctx.messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n"));
+				return fauxAssistantMessage([fauxText("Fixed round 1.\nBOT_FIX_VERDICT: FIXED")]);
+			},
+			(ctx) => {
+				promptsSeen.push(ctx.messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n"));
+				return fauxAssistantMessage([fauxText("Fixed round 2.\nBOT_FIX_VERDICT: FIXED")]);
+			},
+		]);
+
+		let copilotRequests = 0;
+		let botFixRuns = 0;
+		let pollCount = 0;
+		const makeSnap = (round: number): PrSnapshot => ({
+			number: 73999,
+			id: "PR_73999",
+			url: "https://github.com/org/repo/pull/73999",
+			title: "feat: bounded copilot rounds",
+			state: "OPEN",
+			isDraft: true,
+			headRefName: "feat/bounded-copilot",
+			baseRefName: "main",
+			headRefOid: `sha-round-${round}`,
+			mergeable: "MERGEABLE",
+			reviewDecision: null,
+			inMergeQueue: false,
+			author: "lenaschoenburg",
+			requestedReviewers: [],
+			checks: [{ name: "CI", status: "COMPLETED", conclusion: "SUCCESS" }],
+			reviews: [
+				{
+					id: `PRR_copilot_${round}`,
+					author: "copilot-pull-request-reviewer",
+					actorKind: "bot",
+					state: "COMMENTED",
+					body: `Copilot round ${round}`,
+					commitOid: `sha-round-${round}`,
+				},
+			],
+			threads: [
+				{
+					id: `PRRT_round_${round}`,
+					isResolved: false,
+					isOutdated: false,
+					path: "src/Foo.java",
+					line: 10 + round,
+					comments: [
+						{
+							id: `PRRC_round_${round}`,
+							databaseId: 7000 + round,
+							author: "copilot-pull-request-reviewer",
+							actorKind: "bot",
+							body: `Copilot nit round ${round}`,
+							createdAt: "2026-12-17T12:00:00Z",
+						},
+					],
+				},
+			],
+			issueComments: [],
+		});
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() { return `sha-round-${botFixRuns + 1}`; },
+			async getDiffStat() { return "1 file changed"; },
+			async getCommitLog() { return "abc1234 feat: bounded copilot rounds"; },
+			async openDraftPr() { return { number: 73999, url: "https://github.com/org/repo/pull/73999", nodeId: "PR_73999", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollCount++;
+				// Each bot_fix completes and advances the PR to a new Copilot review round (1, 2, then 3)
+				const round = Math.min(3, promptsSeen.length + 1);
+				botFixRuns = promptsSeen.length;
+				return makeSnap(round);
+			},
+			async requestCopilotReview() { copilotRequests++; },
+			async markPrReady() { return { notes: [] }; },
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "copilot-cap-2",
+					projectRoot: tmpDir,
+					startPhase: "bot_review_loop",
+					prNumber: 73999,
+					maxBotFixRounds: 4,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+				}),
+			);
+
+			// Round 1 & Round 2 bot_fix run; Round 3 Copilot thread is skipped and PR moves straight to Ready gate!
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["copilot-cap-2"]?.phase === "awaiting_ready_ack", 5_000);
+
+			assert.equal(promptsSeen.length, 2, "Must run at most 2 bot-review fix rounds by default");
+			assert.equal(copilotRequests, 0, "Already reviewed on initial SHA so no extra request needed");
+			assert.ok(pollCount >= 3);
+			const ledger = await eng.snapshotLedger();
+			const readyNotif = ledger.pendingNotifications.find((n) => n.flowId === "copilot-cap-2" && n.message.includes("Ready-for-Human-Review"));
+			assert.ok(readyNotif, "Should notify Coordinator for Ready gate");
+			assert.match(readyNotif.message, /Bot review cap \(2\/2\) reached/);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

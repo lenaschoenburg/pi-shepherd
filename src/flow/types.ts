@@ -83,6 +83,7 @@ export interface ProjectFlowConfig {
 	defaultBranch: string;
 	maxReviewRounds: number;
 	maxBotFixRounds: number;
+	maxBotReviewRounds: number;
 	maxTurnsPerStep: number;
 	/** Max heavy local build steps allowed across concurrent flows (0 = unlimited). */
 	maxConcurrentLocalSteps: number;
@@ -126,6 +127,7 @@ export type PRDeliveryInput = {
 	simplify: boolean;
 	maxReviewRounds: number;
 	maxBotFixRounds: number;
+	maxBotReviewRounds?: number;
 	maxTurnsPerStep: number;
 	pollActiveMs: number;
 	pollQuietMs: number;
@@ -336,6 +338,8 @@ export type PRDeliveryCheckpoint = {
 	prNodeId?: string;
 	reviewRound: number;
 	botFixRound: number;
+	/** Number of bot-review fix rounds completed in `bot_review_loop` (capped by `maxBotReviewRounds`, default 2). */
+	botReviewRound?: number;
 	/** Consecutive unattended auto-fix rounds in `human_review_loop` before parking (reset on quiet green poll or explicit Coordinator action). */
 	humanAutoFixRounds?: number;
 	lastSummary?: string;
