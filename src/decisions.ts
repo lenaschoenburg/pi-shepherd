@@ -1,6 +1,6 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { formatEtaCountdown } from "./ci-eta.ts";
+import { formatEta } from "./ci-eta.ts";
 import type { ActiveFlowView } from "./flow/controller.ts";
 import { prKey, type BacklogItem, type PrSummary, type WatchStore } from "./types.ts";
 
@@ -22,7 +22,7 @@ export function priority(flow?: ActiveFlowView, pr?: Facts, parked = false): Dec
 	if (flow?.ciWaitAttempt) return { tier: 2, label: `CI wait ${flow.ciWaitAttempt}/3` };
 	if (pr?.checkState === "failing" || flow?.reviewState === "failed") return { tier: 2, label: "CI failing" };
 	if (flow?.pendingCi || flow?.reviewState === "ci" || pr?.checkState === "pending") {
-		return { tier: 2, label: pr?.ciEta?.waitingForRunner ? "CI queued" : pr?.ciEta ? `CI ${formatEtaCountdown(pr.ciEta.etaAt)}` : "CI pending" };
+		return { tier: 2, label: pr?.ciEta ? `CI ${formatEta(pr.ciEta)}` : "CI pending" };
 	}
 	if (pr?.reviewDecision === "CHANGES_REQUESTED") return { tier: 0, label: "Changes requested" };
 	if (!pr?.isDraft && (!flow || flow.phase === "human_review_loop") &&

@@ -9,11 +9,11 @@ import { acknowledge, admitStep, draftPlan, readyPlan, ciWait, copilotAction, ga
 import {
 	estimateCiEta,
 	estimateMergeQueueEta,
-	formatEtaCountdown,
-	recordCheckObservations,
+	formatEta,
+	recordSnapshotObservations,
 } from "../ci-eta.ts";
 import { scalePollDelayForRateLimit } from "../github.ts";
-import type { CiTimingStats } from "../types.ts";
+import type { CiTimingStats, IgnoreCheckRule } from "../types.ts";
 import { hasShepherdConfig } from "../store.ts";
 import { loadProjectFlowConfig } from "./config.ts";
 import {
@@ -264,42 +264,27 @@ export function createPRDeliveryTask(params: {
 
 	function computeSnapshotEtas(
 		snapshot: PrSnapshot,
-		repo: string,
-		ignoreChecks: readonly { workflow?: string; name?: string; whenStacked?: boolean }[],
+		input: PRDeliveryInput,
+		ignoreChecks: readonly IgnoreCheckRule[],
 		now: number,
 	): { ciEtaTag: string; mqTag: string } {
 		if (!getCiStats) return { ciEtaTag: "", mqTag: "" };
 		const stats = getCiStats();
 		const checkSnaps = snapshot.checks.map(toCheckSnapshot);
-		recordCheckObservations(stats, snapshot.headRefOid, checkSnaps, now, { scope: "pr" });
-		if (snapshot.mergeQueueEntry) {
-			if (snapshot.mergeQueueEntry.checks.length > 0) {
-				recordCheckObservations(
-					stats,
-					snapshot.mergeQueueEntry.headCommitOid ?? `mq-${repo}-${snapshot.number}`,
-					snapshot.mergeQueueEntry.checks,
-					now,
-					{ scope: "mq" },
-				);
-			}
-			for (const peer of snapshot.mergeQueueEntry.peers ?? []) {
-				if (peer.checks.length > 0 && peer.headCommitOid && peer.headCommitOid !== snapshot.mergeQueueEntry.headCommitOid) {
-					recordCheckObservations(stats, peer.headCommitOid, peer.checks, now, { scope: "mq" });
-				}
-			}
-		}
+		const isStacked = snapshot.baseRefName !== input.defaultBranch;
+		recordSnapshotObservations(stats, { ...snapshot, checks: checkSnaps }, now, ignoreChecks, isStacked);
 		onCiStatsUpdated?.();
 		const ciEta = estimateCiEta(stats, snapshot.headRefOid, checkSnaps, {
 			now,
 			baseRefName: snapshot.baseRefName,
+			isStacked,
 			ignoreChecks,
 		});
-		const ciEtaTag = ciEta
-			? ` · ${formatEtaCountdown(ciEta.etaAt, now)}${ciEta.waitingForRunner ? " queued" : ""}`
-			: "";
+		const ciEtaTag = ciEta ? ` · ${formatEta(ciEta, now)}` : "";
 		const mqEta = snapshot.inMergeQueue
-			? estimateMergeQueueEta(stats, repo, snapshot.baseRefName, snapshot.mergeQueueEntry, {
+			? estimateMergeQueueEta(stats, input.repo, snapshot.baseRefName, snapshot.mergeQueueEntry, {
 					now,
+					isStacked,
 					ignoreChecks,
 				})
 			: undefined;
@@ -310,7 +295,7 @@ export function createPRDeliveryTask(params: {
 		const mqAheadWarn =
 			mqEta?.aheadFailingPosition !== undefined ? ` (⚠ #${mqEta.aheadFailingPosition} failing)` : "";
 		const mqTag = snapshot.inMergeQueue
-			? `${mqPos}${mqEta ? ` · ${formatEtaCountdown(mqEta.etaAt, now)}` : ""}${mqAheadWarn}`
+			? `${mqPos}${mqEta ? ` · ${formatEta(mqEta, now)}` : ""}${mqAheadWarn}`
 			: "";
 		return { ciEtaTag, mqTag };
 	}
@@ -1656,7 +1641,7 @@ export function createPRDeliveryTask(params: {
 				const pendingCi = checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0;
 				const baseDelayMs = pendingCi ? task.input.pollActiveMs : task.input.pollQuietMs;
 				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
-				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input.repo, liveIgnoreChecks, runtime.now());
+				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input, liveIgnoreChecks, runtime.now());
 				const statusMsg =
 					checks.state === "pending"
 						? !copilotSatisfied && wm.copilotRequestedForSha
@@ -1920,7 +1905,7 @@ export function createPRDeliveryTask(params: {
 				).length;
 				const { ciEtaTag, mqTag } = computeSnapshotEtas(
 					snapshot,
-					task.input.repo,
+					task.input,
 					liveIgnoreChecks,
 					runtime.now(),
 				);

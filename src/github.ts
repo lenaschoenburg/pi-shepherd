@@ -40,6 +40,7 @@ fragment PrFields on PullRequest {
   title
   url
   state
+  mergedAt
   isDraft
   headRefName
   baseRefName
@@ -202,6 +203,7 @@ interface RawPrNode {
 	title?: string;
 	url?: string;
 	state?: string;
+	mergedAt?: string | null;
 	isDraft?: boolean;
 	headRefName?: string;
 	baseRefName?: string;
@@ -671,6 +673,7 @@ ${PR_FIELDS_FRAGMENT}`;
 				title: raw.title ?? "",
 				url: raw.url ?? `https://github.com/${repo}/pull/${raw.number}`,
 				state,
+				mergedAt: raw.mergedAt ?? undefined,
 				isDraft: Boolean(raw.isDraft),
 				headRefName: raw.headRefName ?? "",
 				baseRefName: raw.baseRefName ?? "",

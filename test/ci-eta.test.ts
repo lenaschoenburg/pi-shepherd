@@ -4,6 +4,7 @@ import {
 	createEmptyCiTimingStats,
 	estimateCiEta,
 	estimateMergeQueueEta,
+	formatEta,
 	formatEtaCalibrationSummary,
 	formatEtaCountdown,
 	makeJobFamilyKey,
@@ -11,9 +12,12 @@ import {
 	normalizeJobBaseName,
 	recordCheckObservations,
 	recordMergeQueueCompletion,
+	recordSnapshotObservations,
 	settleEtaPrediction,
 	trackEtaPrediction,
 } from "../src/ci-eta.ts";
+import { priority } from "../src/decisions.ts";
+import { formatStatusReport } from "../src/format.ts";
 import { applyPollSnapshots } from "../src/diff.ts";
 import { createEmptyStore } from "../src/store.ts";
 import type { CheckItemSnapshot, PrSnapshot } from "../src/types.ts";
@@ -543,6 +547,164 @@ describe("ci-eta — empirical CI & merge queue ETA estimator", () => {
 		assert.equal(store.watchedPrs[key], undefined);
 		assert.equal(store.ciStats?.mergeQueues["org/repo::main"]?.emaMs, 600_000);
 		assert.equal(store.ciStats?.mergeQueuePerPosition["org/repo::main"]?.emaMs, 300_000);
+	});
+
+	const queued: CheckItemSnapshot = { kind: "check_run", workflowName: "Build", name: "Tests", status: "QUEUED",
+		conclusion: null, runCreatedAt: iso(T0, 0) };
+	const passed: CheckItemSnapshot = { ...queued, status: "COMPLETED", conclusion: "SUCCESS",
+		startedAt: iso(T0, 10), completedAt: iso(T0, 610) };
+	const duration = (minutes: number) => ({ emaMs: minutes * 60_000, highMs: minutes * 60_000, samples: 5, updatedAt: T0 });
+
+	it("applies stacked prefix ignores to timing, PR and speculative peer learning alike", () => {
+		const stats = createEmptyCiTimingStats();
+		const ignored = { ...queued, name: "Optional / scan" };
+		const checks = [passed, ignored, { ...passed, name: "Optional / report", completedAt: iso(T0, 3600) }];
+		const ignoreChecks = [{ namePrefix: "optional /", whenStacked: true }];
+		recordSnapshotObservations(stats, { headRefOid: "head", baseRefName: "parent", checks,
+			mergeQueueEntry: { headCommitOid: "mq", position: 2, state: "AWAITING_CHECKS", checks,
+				peers: [{ headCommitOid: "peer", position: 1, state: "AWAITING_CHECKS", checks }] } }, T0 + 3600_000, ignoreChecks);
+		assert.deepEqual(stats.queuedSince, {});
+		assert.deepEqual(Object.keys(stats.jobs), ["build::tests"]);
+		assert.equal(stats.queueWaits["*"]?.samples, 3);
+		assert.equal(stats.workflows.build?.emaMs, 610_000);
+		assert.equal(stats.workflows["mq::build"]?.samples, 2);
+		assert.equal(estimateCiEta(stats, "head", checks, { now: T0, baseRefName: "parent", ignoreChecks }), undefined);
+		assert.ok(estimateCiEta(stats, "head", checks, { now: T0, baseRefName: "parent", isStacked: false, ignoreChecks }));
+	});
+
+	it("drops disappeared, cancelled and re-queued markers without learning approval or external waits", () => {
+		const stats = createEmptyCiTimingStats();
+		stats.queuedSince["legacy::::service"] = T0;
+		const others = [{ ...queued, workflowName: undefined }, { ...queued, name: "approval", status: "WAITING" },
+			{ ...queued, name: "(workflow queued)" }];
+		recordCheckObservations(stats, "one", [queued, ...others], T0);
+		assert.deepEqual(stats.queuedSince, { "one::build::tests": T0 });
+		assert.equal(estimateCiEta(stats, "one", others, { now: T0 })?.waitingForRunner, undefined);
+		recordCheckObservations(stats, "one", [{ ...queued, runCreatedAt: iso(T0, 30) }], T0 + 40_000);
+		assert.equal(stats.queuedSince["one::build::tests"], T0 + 40_000);
+		recordCheckObservations(stats, "one", [{ ...passed, conclusion: "CANCELLED", startedAt: iso(T0, 50) }], T0 + 80_000);
+		assert.deepEqual(stats.queueWaits, {});
+		assert.deepEqual(stats.queuedSince, {});
+		recordCheckObservations(stats, "two", [queued], T0);
+		recordCheckObservations(stats, "two", [], T0 + 10_000);
+		assert.deepEqual(stats.queuedSince, {});
+	});
+
+	it("does not learn a short green workflow from fail-fast or cancelled test shards", () => {
+		for (const conclusion of ["FAILURE", "CANCELLED"]) {
+			const stats = createEmptyCiTimingStats();
+			recordCheckObservations(stats, "failed", [passed, { ...passed, name: "shard", conclusion }], T0 + 650_000);
+			assert.deepEqual(stats.workflows, {});
+		}
+	});
+
+	it("repeated wide-stack polls do not evict each other's observations", () => {
+		const stats = createEmptyCiTimingStats();
+		const checks = Array.from({ length: 90 }, (_, i) => ({ ...passed, name: `test (${i})` }));
+		for (let poll = 0; poll < 3; poll++) {
+			for (let i = 0; i < 10; i++) recordCheckObservations(stats, `sha-${i}`, checks, T0 + 700_000 + poll);
+		}
+		assert.equal(stats.jobs["build::test (0)"]?.samples, 10);
+		assert.equal(stats.jobFamilies["build::test"]?.samples, 900);
+		assert.equal(stats.queueWaits["*"]?.samples, 900);
+		assert.equal(stats.workflows.build?.samples, 10);
+	});
+
+	it("keeps the workflow floor when parallel setup jobs cross the 45% threshold", () => {
+		const stats = createEmptyCiTimingStats();
+		stats.workflows.build = duration(30);
+		const setup = [1, 2, 3, 4].map(i => ({ ...queued, name: `setup (${i})`, status: "IN_PROGRESS", startedAt: iso(T0, 0) }));
+		for (const minute of [13, 14]) {
+			const eta = estimateCiEta(stats, "head", setup, { now: T0 + minute * 60_000 });
+			assert.equal(eta?.etaAt, T0 + 30 * 60_000);
+			assert.equal(eta?.confidence, "observed");
+		}
+	});
+
+	it("does not let a short known job or a runner wait turn an unknown suite into a confident prediction", () => {
+		const stats = createEmptyCiTimingStats();
+		stats.jobs["build::tests"] = duration(1);
+		const placeholder = { ...queued, workflowName: "Review", name: "(workflow queued)" };
+		const eta = estimateCiEta(stats, "head", [queued, placeholder], { now: T0 })!;
+		assert.equal(eta.confidence, "fallback");
+		assert.equal(formatEta(eta, T0), "pending");
+		trackEtaPrediction(stats, "ci:org/repo#1@head", { kind: "ci", prNumber: 1, now: T0, eta });
+		assert.deepEqual(stats.activePredictions, {});
+		assert.equal(formatEta({ ...eta, waitingForRunner: true }, T0), "queued");
+		assert.equal(formatEta({ ...eta, confidence: "observed" }, eta.etaAt), "overdue");
+		stats.jobs["build::tests"] = duration(5);
+		assert.equal(estimateCiEta(stats, "head", [queued, placeholder], { now: T0 })?.confidence, "fallback");
+		stats.workflows.review = duration(30);
+		const learned = estimateCiEta(stats, "head", [queued, placeholder], { now: T0 })!;
+		assert.equal(formatEta(learned, T0), "~30m");
+		assert.equal(learned.waitingForRunner, undefined);
+		assert.ok(estimateCiEta(stats, "head", [placeholder], { now: learned.etaAt })!.etaAt >= learned.etaAt + 60_000);
+	});
+
+	it("counts separate queue entries enqueued in the same second exactly once each", () => {
+		const stats = createEmptyCiTimingStats();
+		for (const number of [1, 2, 1]) recordMergeQueueCompletion(stats, "org/repo", "main", iso(T0, 0), number, T0 + 600_000, number);
+		assert.equal(stats.mergeQueues["org/repo::main"]?.samples, 2);
+		assert.equal(stats.mergeQueuePerPosition["org/repo::main"]?.emaMs, 450_000);
+	});
+
+	it("uses elapsed residence and initial position without peer signals, not per-position throughput as build time", () => {
+		const stats = createEmptyCiTimingStats();
+		recordMergeQueueCompletion(stats, "org/repo", "release", iso(T0, 0), 12, T0 + 144 * 60_000);
+		stats.workflows["mq::build"] = duration(26);
+		const now = T0 + 80 * 60_000;
+		const eta = estimateMergeQueueEta(stats, "org/repo", "release", {
+			position: 5, enqueuedAt: iso(T0, 0), checks: [], state: "QUEUED",
+		}, { now, initialPosition: 12 });
+		assert.equal(eta?.etaAt, T0 + 144 * 60_000);
+		assert.equal(eta?.queuePosition, 5);
+	});
+
+	it("attributes speculative wait to the critical peer, not a shorter queued job", () => {
+		const stats = createEmptyCiTimingStats();
+		stats.jobs["build::tests"] = duration(2);
+		stats.jobs["build::slow"] = duration(10);
+		const eta = estimateMergeQueueEta(stats, "org/repo", "main", {
+			position: 2, state: "AWAITING_CHECKS", checks: [queued], peers: [{ position: 1, state: "AWAITING_CHECKS",
+				checks: [{ ...queued, name: "Slow", status: "IN_PROGRESS", startedAt: iso(T0, 0) }] }],
+		}, { now: T0 });
+		assert.equal(eta?.bottleneck, "#1 Build / Slow");
+		assert.equal(eta?.waitingForRunner, undefined);
+	});
+
+	it("drops obsolete heads, scores by completion time and uses the pre-merge queue base on a late poll", () => {
+		const store = createEmptyStore("/tmp/proj", "org/repo");
+		const stats = store.ciStats = createEmptyCiTimingStats();
+		stats.jobs["build::tests"] = duration(10);
+		const key = "org/repo#1";
+		const snap: PrSnapshot = { repo: "org/repo", number: 1, title: "test", url: "", headRefName: "feature", headRefOid: "one",
+			baseRefName: "release", state: "OPEN", isDraft: false, reviews: [], reviewThreads: [], issueComments: [],
+			mergeStateStatus: "CLEAN", checks: [queued] };
+		store.watchedPrs[key] = { ...snap, addedAt: T0, checkState: "pending" };
+		const poll = (seconds: number) => applyPollSnapshots(store, [snap], { now: T0 + seconds * 1000, viewerLogin: null });
+		poll(0);
+		assert.equal(priority(undefined, store.watchedPrs[key]).label, "CI queued");
+		assert.match(formatStatusReport(store, [], false, new Set()), /CI queued · Build/);
+		snap.headRefOid = "two";
+		poll(5);
+		assert.deepEqual(Object.keys(stats.activePredictions!), [`ci:${key}@two`]);
+		assert.deepEqual(Object.keys(stats.queuedSince), ["two::build::tests"]);
+		snap.checks = [passed];
+		snap.isInMergeQueue = true;
+		snap.mergeQueueEntry = { position: 4, state: "AWAITING_CHECKS", enqueuedAt: iso(T0, 1200), headCommitOid: "spec", checks: [queued] };
+		poll(1200);
+		assert.equal(stats.calibration?.recent[0]?.actualMs, 605_000);
+		snap.mergeQueueEntry = { ...snap.mergeQueueEntry, position: 2, enqueuedAt: iso(T0, 1300) };
+		poll(1300);
+		assert.deepEqual(Object.keys(stats.activePredictions!), [`mq:${key}@${iso(T0, 1300)}`]);
+		snap.state = "MERGED";
+		snap.baseRefName = "old-parent";
+		snap.mergedAt = iso(T0, 1900);
+		poll(3000);
+		assert.equal(stats.mergeQueues["org/repo::release"]?.emaMs, 600_000);
+		assert.equal(stats.mergeQueuePerPosition["org/repo::release"]?.emaMs, 300_000);
+		assert.equal(stats.calibration?.recent[1]?.actualMs, 600_000);
+		assert.deepEqual(stats.activePredictions, {});
 	});
 
 	it("formats ETA countdown cleanly", () => {

@@ -11,7 +11,8 @@
  * systematic bias via a clamped EMA `scaleFactor`, and surfaces bad misses in `shepherd status`.
  */
 
-import { classifyChecks, deduplicateChecks } from "./checks.ts";
+import { createHash } from "node:crypto";
+import { classifyChecks, isCheckPending } from "./checks.ts";
 import type {
 	ActiveEtaPrediction,
 	CheckItemSnapshot,
@@ -35,8 +36,9 @@ const MAX_WORKFLOW_MS = 4 * 60 * 60_000; // 4h
 const MIN_MQ_MS = 10_000;
 const MAX_MQ_MS = 8 * 60 * 60_000; // 8h
 const QUEUED_STALE_MS = 6 * 60 * 60_000; // 6h
-const PREDICTION_STALE_MS = 8 * 60 * 60_000; // 8h
-const MAX_SEEN_SAMPLES = 1_500;
+export const PREDICTION_STALE_MS = 8 * 60 * 60_000; // 8h
+// A single poll of a large stack plus speculative builds can exceed 1,500 events.
+const MAX_SEEN_SAMPLES = 8_192;
 const MAX_RECENT_FEEDBACK = 25;
 const MIN_SCORED_PREDICTION_MS = 2 * 60_000; // Ignore trivial <2m runs when scoring accuracy
 const BAD_MISS_MIN_ABS_MS = 5 * 60_000;
@@ -48,8 +50,6 @@ const DEFAULT_FALLBACK_JOB_MS = 2 * 60_000;
 const DEFAULT_FALLBACK_QUEUE_WAIT_MS = 20_000;
 const MERGE_FINALIZE_BUFFER_MS = 30_000;
 
-const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "PENDING", "WAITING", "REQUESTED"]);
-const QUEUED_STATUSES = new Set(["QUEUED", "PENDING", "WAITING", "REQUESTED"]);
 const SKIP_CONCLUSIONS = new Set(["SKIPPED", "CANCELLED", "STALE", "NEUTRAL"]);
 const ACTIVE_MQ_STATES = new Set(["AWAITING_CHECKS", "MERGEABLE", "LOCKED"]);
 
@@ -158,10 +158,12 @@ function updateDurationStat(
 	};
 }
 
-function markSampleSeen(stats: CiTimingStats, seenSet: Set<string>, sampleKey: string): boolean {
-	if (seenSet.has(sampleKey)) return false;
-	seenSet.add(sampleKey);
-	stats.seenSamples.push(sampleKey);
+function markSampleSeen(stats: CiTimingStats, seenSet: Set<string>, sampleKey: string, source: string): boolean {
+	// Keep the larger FIFO compact and still recognize pre-upgrade plaintext keys.
+	const id = createHash("sha256").update(`${source}:${sampleKey}`).digest("base64url").slice(0, 16);
+	if (seenSet.has(id) || seenSet.has(sampleKey)) return false;
+	seenSet.add(id);
+	stats.seenSamples.push(id);
 	if (stats.seenSamples.length > MAX_SEEN_SAMPLES) {
 		const overflow = stats.seenSamples.length - MAX_SEEN_SAMPLES;
 		const removed = stats.seenSamples.splice(0, overflow);
@@ -181,18 +183,35 @@ function clamp(val: number, min: number, max: number): number {
 	return Math.max(min, Math.min(max, val));
 }
 
-function isCheckPending(check: CheckItemSnapshot): boolean {
-	if (check.kind === "status_context") {
-		const state = (check.conclusion ?? "").toUpperCase();
-		return state === "PENDING" || state === "EXPECTED";
-	}
-	const status = check.status.toUpperCase();
-	return PENDING_STATUSES.has(status) || (!check.conclusion && status !== "COMPLETED");
+function isCheckQueued(check: CheckItemSnapshot): boolean {
+	// A pending external check, suite placeholder or approval gate isn't a runner request.
+	return check.kind === "check_run" && Boolean(check.workflowName) && check.name !== "(workflow queued)" && check.status === "QUEUED";
 }
 
-function isCheckQueued(check: CheckItemSnapshot): boolean {
-	if (check.kind === "status_context") return false;
-	return QUEUED_STATUSES.has(check.status.toUpperCase());
+interface TimingOptions {
+	baseRefName?: string;
+	ignoreChecks?: readonly IgnoreCheckRule[];
+	isStacked?: boolean;
+	scope?: TimingScope;
+}
+
+export function recordSnapshotObservations(
+	stats: CiTimingStats,
+	snapshot: { headRefOid: string; checks: CheckItemSnapshot[]; baseRefName: string; mergeQueueEntry?: MergeQueueEntrySnapshot },
+	now: number,
+	ignoreChecks?: readonly IgnoreCheckRule[],
+	isStacked?: boolean,
+): void {
+	const options = { baseRefName: snapshot.baseRefName, ignoreChecks, isStacked };
+	recordCheckObservations(stats, snapshot.headRefOid, snapshot.checks, now, options);
+	const entry = snapshot.mergeQueueEntry;
+	if (!entry) return;
+	for (const peer of [entry, ...(entry.peers ?? [])]) {
+		if (peer !== entry && peer.headCommitOid === entry.headCommitOid) continue;
+		if (peer.headCommitOid && peer.checks.length) {
+			recordCheckObservations(stats, peer.headCommitOid, peer.checks, now, { ...options, scope: "mq" });
+		}
+	}
 }
 
 function calibrationScale(stats: CiTimingStats, kind: "ci" | "mq"): number {
@@ -210,32 +229,32 @@ export function recordCheckObservations(
 	sha: string,
 	rawChecks: readonly CheckItemSnapshot[],
 	now: number,
-	options: { scope?: TimingScope } = {}
+	options: TimingOptions = {}
 ): void {
 	const scope: TimingScope = options.scope ?? "pr";
 
-	// Prune stale live queue markers
+	const checks = classifyChecks([...rawChecks], options).deduped;
+	// Consume previous markers once; only jobs still queued below renew them.
+	const previous = new Map<string, number>();
 	for (const [k, ts] of Object.entries(stats.queuedSince)) {
-		if (!Number.isFinite(ts) || now - ts > QUEUED_STALE_MS) {
+		if (!Number.isFinite(ts) || now - ts > QUEUED_STALE_MS || k.split("::")[1] === "") {
+			delete stats.queuedSince[k];
+		} else if (k.startsWith(`${sha}::`)) {
+			previous.set(k, ts);
 			delete stats.queuedSince[k];
 		}
 	}
-
-	const checks = deduplicateChecks([...rawChecks]);
 	if (checks.length === 0) return;
 
 	const seenSet = new Set(stats.seenSamples);
 
 	interface WorkflowGroup {
-		wfKey: string;
 		scopedWfKey: string;
 		runCreatedMs: number;
 		runCreatedIso: string;
 		earliestCompletedMs: number;
 		latestCompletedMs: number;
-		allCompleted: boolean;
-		hasSuccess: boolean;
-		nonSkippedCount: number;
+		allGreen: boolean;
 	}
 	const workflowGroups = new Map<string, WorkflowGroup>();
 
@@ -252,29 +271,21 @@ export function recordCheckObservations(
 		let g = workflowGroups.get(gk);
 		if (!g) {
 			g = {
-				wfKey,
 				scopedWfKey,
 				runCreatedMs,
 				runCreatedIso: c.runCreatedAt,
 				earliestCompletedMs: Number.POSITIVE_INFINITY,
 				latestCompletedMs: 0,
-				allCompleted: true,
-				hasSuccess: false,
-				nonSkippedCount: 0,
+				allGreen: true,
 			};
 			workflowGroups.set(gk, g);
 		}
-		if (isSkipped) continue;
-		g.nonSkippedCount++;
-		if (isCheckPending(c)) {
-			g.allCompleted = false;
-		} else {
-			const compMs = parseIsoMs(c.completedAt);
-			if (compMs !== undefined) {
-				if (compMs < g.earliestCompletedMs) g.earliestCompletedMs = compMs;
-				if (compMs > g.latestCompletedMs) g.latestCompletedMs = compMs;
-			}
-			if (conclusion === "SUCCESS") g.hasSuccess = true;
+		if (isSkipped && (conclusion === "SKIPPED" || conclusion === "NEUTRAL")) continue;
+		const compMs = parseIsoMs(c.completedAt);
+		if (isCheckPending(c) || conclusion !== "SUCCESS" || compMs === undefined) g.allGreen = false;
+		if (compMs !== undefined && !isSkipped) {
+			g.earliestCompletedMs = Math.min(g.earliestCompletedMs, compMs);
+			g.latestCompletedMs = Math.max(g.latestCompletedMs, compMs);
 		}
 	}
 
@@ -286,63 +297,42 @@ export function recordCheckObservations(
 		const scopedWfKey = makeScopedWorkflowKey(c.workflowName, scope);
 		const qTrackKey = `${sha}::${jobKey}`;
 
+		const runCreatedMs = parseIsoMs(c.runCreatedAt);
+		const prior = previous.get(qTrackKey);
+		const observedQueuedAt = prior !== undefined && prior >= (runCreatedMs ?? 0) ? prior : undefined;
 		if (isCheckQueued(c)) {
-			if (stats.queuedSince[qTrackKey] === undefined) {
-				stats.queuedSince[qTrackKey] = now;
-			}
+			stats.queuedSince[qTrackKey] = observedQueuedAt ?? now;
 			continue;
 		}
 
 		const startedMs = parseIsoMs(c.startedAt);
 		const completedMs = parseIsoMs(c.completedAt);
-		const runCreatedMs = parseIsoMs(c.runCreatedAt);
 		const status = c.status.toUpperCase();
 		const conclusion = (c.conclusion ?? "").toUpperCase();
+		if (SKIP_CONCLUSIONS.has(conclusion)) continue;
 
-		// 1. Observed QUEUED -> IN_PROGRESS transition gives exact runner pickup wait
-		const observedQueuedAt = stats.queuedSince[qTrackKey];
-		if (observedQueuedAt !== undefined && startedMs !== undefined && !isCheckQueued(c)) {
-			delete stats.queuedSince[qTrackKey];
-			const waitMs = startedMs - observedQueuedAt;
-			if (waitMs >= 0 && waitMs <= MAX_QUEUE_WAIT_MS) {
-				if (markSampleSeen(stats, seenSet, `q:${jobKey}@${c.startedAt}`)) {
-					if (wfKey) updateDurationStat(stats.queueWaits, wfKey, waitMs, now, 0, MAX_QUEUE_WAIT_MS);
-					updateDurationStat(stats.queueWaits, "*", waitMs, now, 0, MAX_QUEUE_WAIT_MS);
-				}
-			}
-		} else if (
-			// 2. Entry-wave job (`startedAt` occurred before any non-skipped job in this workflow finished):
-			//    `startedAt - runCreatedAt` directly measures runner queue wait with zero DAG inflation!
-			startedMs !== undefined &&
-			runCreatedMs !== undefined &&
-			scopedWfKey &&
-			c.runCreatedAt &&
-			!(status === "COMPLETED" && SKIP_CONCLUSIONS.has(conclusion))
-		) {
+		// Only entry-wave jobs can use workflow creation as a proxy for queue entry.
+		if (wfKey && startedMs !== undefined && (status === "IN_PROGRESS" || status === "COMPLETED")) {
 			const group = workflowGroups.get(`${scopedWfKey}@${c.runCreatedAt}`);
-			const isEntryWave = !group || startedMs <= group.earliestCompletedMs + 2_000;
-			if (isEntryWave) {
-				const waitMs = startedMs - runCreatedMs;
-				if (waitMs >= 0 && waitMs <= MAX_QUEUE_WAIT_MS) {
-					if (markSampleSeen(stats, seenSet, `q:${jobKey}@${c.startedAt}`)) {
-						updateDurationStat(stats.queueWaits, wfKey, waitMs, now, 0, MAX_QUEUE_WAIT_MS);
-						updateDurationStat(stats.queueWaits, "*", waitMs, now, 0, MAX_QUEUE_WAIT_MS);
-					}
-				}
+			const entryWave = group && startedMs <= group.earliestCompletedMs + 2_000;
+			const queuedAt = observedQueuedAt ?? (entryWave ? runCreatedMs : undefined);
+			if (queuedAt !== undefined && startedMs >= queuedAt && startedMs - queuedAt <= MAX_QUEUE_WAIT_MS &&
+				markSampleSeen(stats, seenSet, `q:${jobKey}@${c.startedAt}`, sha)) {
+				updateDurationStat(stats.queueWaits, wfKey, startedMs - queuedAt, now, 0, MAX_QUEUE_WAIT_MS);
+				updateDurationStat(stats.queueWaits, "*", startedMs - queuedAt, now, 0, MAX_QUEUE_WAIT_MS);
 			}
 		}
 
-		// 3. Completed job execution time (exclude SKIPPED / CANCELLED / STALE / NEUTRAL)
+		// Completed job execution time (exclude SKIPPED / CANCELLED / STALE / NEUTRAL)
 		if (
 			status === "COMPLETED" &&
 			conclusion &&
-			!SKIP_CONCLUSIONS.has(conclusion) &&
 			startedMs !== undefined &&
 			completedMs !== undefined &&
 			completedMs > startedMs
 		) {
 			const durMs = completedMs - startedMs;
-			if (markSampleSeen(stats, seenSet, `j:${jobKey}@${c.completedAt}`)) {
+			if (markSampleSeen(stats, seenSet, `j:${jobKey}@${c.completedAt}`, sha)) {
 				updateDurationStat(stats.jobs, jobKey, durMs, now, MIN_JOB_MS, MAX_JOB_MS);
 				if (familyKey !== jobKey) {
 					updateDurationStat(stats.jobFamilies, familyKey, durMs, now, MIN_JOB_MS, MAX_JOB_MS);
@@ -351,13 +341,13 @@ export function recordCheckObservations(
 		}
 	}
 
-	// 4. Record full green workflow wall-clock durations (`max(completedAt) - runCreatedAt`),
+	// Record full green workflow wall-clock durations (`max(completedAt) - runCreatedAt`),
 	//    keeping `mq::` merge-queue workflows separate from PR workflows!
 	for (const g of workflowGroups.values()) {
-		if (!g.allCompleted || !g.hasSuccess || g.nonSkippedCount === 0) continue;
+		if (!g.allGreen || !g.latestCompletedMs) continue;
 		const wallMs = g.latestCompletedMs - g.runCreatedMs;
 		if (wallMs < MIN_WORKFLOW_MS || wallMs > MAX_WORKFLOW_MS) continue;
-		if (markSampleSeen(stats, seenSet, `w:${g.scopedWfKey}@${g.runCreatedIso}`)) {
+		if (markSampleSeen(stats, seenSet, `w:${g.scopedWfKey}@${g.runCreatedIso}`, sha)) {
 			updateDurationStat(stats.workflows, g.scopedWfKey, wallMs, now, MIN_WORKFLOW_MS, MAX_WORKFLOW_MS);
 		}
 	}
@@ -372,7 +362,8 @@ export function recordMergeQueueCompletion(
 	baseBranch: string,
 	enqueuedAtIso: string | undefined,
 	position: number | undefined,
-	mergedAtMs: number
+	mergedAtMs: number,
+	prNumber?: number
 ): void {
 	const enqueuedMs = parseIsoMs(enqueuedAtIso);
 	if (enqueuedMs === undefined) return;
@@ -380,7 +371,7 @@ export function recordMergeQueueCompletion(
 	if (totalMs < MIN_MQ_MS || totalMs > MAX_MQ_MS) return;
 	const mqKey = makeMergeQueueKey(repo, baseBranch);
 	const seenSet = new Set(stats.seenSamples);
-	if (!markSampleSeen(stats, seenSet, `mq:${mqKey}@${enqueuedAtIso}`)) return;
+	if (!markSampleSeen(stats, seenSet, `mq:${mqKey}@${enqueuedAtIso}`, String(prNumber ?? ""))) return;
 
 	updateDurationStat(stats.mergeQueues, mqKey, totalMs, mergedAtMs, MIN_MQ_MS, MAX_MQ_MS);
 	const pos = position && position >= 1 ? position : 1;
@@ -408,7 +399,7 @@ export function trackEtaPrediction(
 			delete active[k];
 		}
 	}
-	if (!params.eta) return;
+	if (!params.eta || params.eta.confidence === "fallback") return;
 	// Keep the first recorded prediction for this cycle so we measure real end-to-end accuracy,
 	// not trivially accurate "1m before finish" snapshots.
 	if (active[key]) return;
@@ -520,7 +511,7 @@ function lookupJobDuration(
 		}
 		if (siblingDurations.length >= 2) {
 			const med = median(siblingDurations)!;
-			return { expectedMs: med, highMs: Math.round(med * 1.35), observed: true };
+			return { expectedMs: med, highMs: Math.round(med * 1.35), observed: false };
 		}
 	}
 
@@ -553,17 +544,11 @@ export function estimateCiEta(
 	stats: CiTimingStats,
 	sha: string,
 	rawChecks: readonly CheckItemSnapshot[],
-	options: {
-		now: number;
-		baseRefName?: string;
-		ignoreChecks?: readonly IgnoreCheckRule[];
-		scope?: TimingScope;
-		applyCalibration?: boolean;
-	}
+	options: TimingOptions & { now: number; applyCalibration?: boolean }
 ): EtaEstimate | undefined {
-	const { now, baseRefName, ignoreChecks } = options;
+	const { now } = options;
 	const scope: TimingScope = options.scope ?? "pr";
-	const classified = classifyChecks([...rawChecks], { baseRefName, ignoreChecks });
+	const classified = classifyChecks([...rawChecks], options);
 	if (classified.pendingCount === 0) return undefined;
 
 	const relevant = classified.deduped;
@@ -596,14 +581,15 @@ export function estimateCiEta(
 	for (const c of relevant) {
 		if (c.kind !== "check_run") continue;
 		const wfKey = makeWorkflowKey(c.workflowName);
+		if (!wfKey || SKIP_CONCLUSIONS.has(c.conclusion ?? "")) continue;
 		const jobKey = makeJobKey(c.workflowName, c.name);
 		const list = liveQueueSamplesByWf.get(wfKey) ?? [];
 		if (isCheckQueued(c)) {
-			const qAt = stats.queuedSince[`${sha}::${jobKey}`] ?? parseIsoMs(c.runCreatedAt);
+			const qAt = stats.queuedSince[`${sha}::${jobKey}`] ?? (earliestCompletedByWf.has(wfKey) ? undefined : parseIsoMs(c.runCreatedAt));
 			if (qAt !== undefined && now > qAt) {
 				list.push(Math.min(MAX_QUEUE_WAIT_MS, now - qAt));
 			}
-		} else {
+		} else if (c.status === "IN_PROGRESS" || c.status === "COMPLETED") {
 			const startedMs = parseIsoMs(c.startedAt);
 			const createdMs = parseIsoMs(c.runCreatedAt);
 			const earliestComp = earliestCompletedByWf.get(wfKey) ?? Number.POSITIVE_INFINITY;
@@ -615,29 +601,33 @@ export function estimateCiEta(
 		if (list.length > 0) liveQueueSamplesByWf.set(wfKey, list);
 	}
 
-	const effectiveQueueWaitForWf = (wfKey: string): { waitMs: number; observed: boolean } => {
+	const effectiveQueueWaitForWf = (wfKey: string): number => {
 		const hist = stats.queueWaits[wfKey] ?? stats.queueWaits["*"];
 		const liveMed = median(liveQueueSamplesByWf.get(wfKey) ?? []);
 		if (liveMed !== undefined && hist) {
-			return { waitMs: Math.max(Math.round(hist.emaMs * 0.5 + liveMed * 0.5), liveMed), observed: true };
+			return Math.max(Math.round(hist.emaMs * 0.5 + liveMed * 0.5), liveMed);
 		}
-		if (liveMed !== undefined) return { waitMs: liveMed, observed: true };
-		if (hist) return { waitMs: hist.emaMs, observed: true };
-		return { waitMs: DEFAULT_FALLBACK_QUEUE_WAIT_MS, observed: false };
+		return liveMed ?? hist?.emaMs ?? DEFAULT_FALLBACK_QUEUE_WAIT_MS;
 	};
 
 	let maxRemainingMs = 0;
 	let bottleneck: string | undefined;
 	let waitingForRunner = false;
-	let observedAny = false;
+	let observed = false;
+	let unknownSuite = false;
 	const pendingWorkflows = new Set<string>();
 
 	for (const c of pending) {
 		const wfKey = makeWorkflowKey(c.workflowName);
 		if (wfKey) pendingWorkflows.add(wfKey);
+		// Suite-only snapshots have no job duration. A short, unrelated job cannot
+		// establish an end-to-end ETA while an unseen workflow is still starting.
+		if (c.name === "(workflow queued)") {
+			if (lookupWorkflowDuration(stats, wfKey, scope) && runCreatedByWf.has(wfKey)) continue;
+			unknownSuite = true;
+		}
 		const jobKey = makeJobKey(c.workflowName, c.name);
 		const dur = lookupJobDuration(stats, c.workflowName, c.name);
-		if (dur.observed) observedAny = true;
 
 		let remainingMs: number;
 		let isQueued = false;
@@ -645,13 +635,12 @@ export function estimateCiEta(
 		if (isCheckQueued(c)) {
 			isQueued = true;
 			const qEst = effectiveQueueWaitForWf(wfKey);
-			if (qEst.observed) observedAny = true;
-			const qStart = stats.queuedSince[`${sha}::${jobKey}`] ?? parseIsoMs(c.startedAt) ?? parseIsoMs(c.runCreatedAt) ?? now;
+			const qStart = stats.queuedSince[`${sha}::${jobKey}`] ?? (earliestCompletedByWf.has(wfKey) ? now : parseIsoMs(c.runCreatedAt) ?? now);
 			const waitedMs = Math.max(0, now - qStart);
 			const remQueueMs =
-				waitedMs < qEst.waitMs
-					? qEst.waitMs - waitedMs
-					: Math.min(Math.max(30_000, Math.round(qEst.waitMs * 0.35)), 3 * 60_000);
+				waitedMs < qEst
+					? qEst - waitedMs
+					: Math.min(Math.max(30_000, Math.round(qEst * 0.35)), 3 * 60_000);
 			remainingMs = remQueueMs + dur.expectedMs;
 		} else {
 			const startedMs = parseIsoMs(c.startedAt);
@@ -670,6 +659,7 @@ export function estimateCiEta(
 			maxRemainingMs = remainingMs;
 			bottleneck = c.workflowName ? `${c.workflowName} / ${c.name}` : c.name;
 			waitingForRunner = isQueued;
+			observed = dur.observed;
 		}
 	}
 
@@ -681,19 +671,21 @@ export function estimateCiEta(
 
 		const elapsedWfMs = Math.max(0, now - runCreatedMs);
 		const jobCount = nonSkippedCountByWf.get(wfKey) ?? 0;
-		const isEarlyStage = jobCount <= 3 || elapsedWfMs < wfStat.emaMs * 0.45;
+		const wfPending = pending.filter((p) => makeWorkflowKey(p.workflowName) === wfKey);
+		const isEarlyStage = jobCount <= 3 || wfPending.length * 2 >= jobCount || elapsedWfMs < wfStat.emaMs * 0.45;
 		if (!isEarlyStage) continue;
 
 		const histQueueMs = (stats.queueWaits[wfKey] ?? stats.queueWaits["*"])?.emaMs ?? 0;
 		const liveQueueMs = median(liveQueueSamplesByWf.get(wfKey) ?? []) ?? 0;
 		const extraQueueLagMs = Math.max(0, liveQueueMs - histQueueMs);
 
-		const wfRemainingMs = Math.max(0, wfStat.emaMs + extraQueueLagMs - elapsedWfMs);
+		const wfRemainingMs = elapsedWfMs < wfStat.emaMs + extraQueueLagMs
+			? wfStat.emaMs + extraQueueLagMs - elapsedWfMs
+			: wfPending.every(c => c.name === "(workflow queued)") ? estimateOverrunTailMs(wfStat.emaMs, wfStat.highMs, elapsedWfMs) : 0;
 		if (wfRemainingMs > maxRemainingMs) {
 			maxRemainingMs = wfRemainingMs;
 			bottleneck = scope === "mq" ? `${wfKey} merge_group` : `${wfKey} workflow`;
-			observedAny = true;
-			const wfPending = pending.filter((p) => makeWorkflowKey(p.workflowName) === wfKey);
+			observed = true;
 			waitingForRunner = wfPending.length > 0 && wfPending.every(isCheckQueued);
 		}
 	}
@@ -701,13 +693,13 @@ export function estimateCiEta(
 	const scale = options.applyCalibration !== false && scope === "pr" ? calibrationScale(stats, "ci") : 1;
 	return {
 		etaAt: now + Math.max(15_000, Math.round(maxRemainingMs * scale)),
-		confidence: observedAny ? "observed" : "fallback",
+		confidence: observed && !unknownSuite ? "observed" : "fallback",
 		...(waitingForRunner ? { waitingForRunner: true } : {}),
 		...(bottleneck ? { bottleneck } : {}),
 	};
 }
 
-function lookupTypicalMqBuildMs(stats: CiTimingStats, repo: string, baseBranch: string): number | undefined {
+function lookupTypicalMqBuildMs(stats: CiTimingStats): number | undefined {
 	// 1. Prefer observed `mq::` workflow wall-clock max across recorded MQ workflows
 	let maxMqWf = 0;
 	for (const [k, v] of Object.entries(stats.workflows)) {
@@ -715,13 +707,7 @@ function lookupTypicalMqBuildMs(stats: CiTimingStats, repo: string, baseBranch: 
 	}
 	if (maxMqWf > 0) return maxMqWf;
 
-	// 2. Fallback to recorded per-position MQ duration
-	const mqKey = makeMergeQueueKey(repo, baseBranch);
-	if (stats.mergeQueuePerPosition[mqKey]) return stats.mergeQueuePerPosition[mqKey]!.emaMs;
-	if (stats.mergeQueues[mqKey]) return stats.mergeQueues[mqKey]!.emaMs;
-
-	// 3. Fallback to main PR CI workflow wall-clock duration
-	if (stats.workflows["ci"]) return stats.workflows["ci"]!.emaMs;
+	// Queue residence per position is throughput, not a speculative build duration.
 	let maxPrWf = 0;
 	for (const [k, v] of Object.entries(stats.workflows)) {
 		if (!k.startsWith("mq::") && v.emaMs > maxPrWf) maxPrWf = v.emaMs;
@@ -748,6 +734,8 @@ export function estimateMergeQueueEta(
 	options: {
 		now: number;
 		enqueuedAtFallback?: string;
+		initialPosition?: number;
+		isStacked?: boolean;
 		ignoreChecks?: readonly IgnoreCheckRule[];
 	}
 ): EtaEstimate | undefined {
@@ -798,7 +786,7 @@ export function estimateMergeQueueEta(
 			break;
 		}
 		if (peer.checks.length > 0) {
-			const cls = classifyChecks(peer.checks, { baseRefName: baseBranch, ignoreChecks });
+			const cls = classifyChecks(peer.checks, { baseRefName: baseBranch, ignoreChecks, isStacked: options.isStacked });
 			if (cls.failures.length > 0) {
 				aheadFailingPosition = p;
 				break;
@@ -813,6 +801,7 @@ export function estimateMergeQueueEta(
 		const eta = estimateCiEta(stats, peer.headCommitOid ?? `mq-${repo}-${p}`, peer.checks, {
 			now,
 			baseRefName: baseBranch,
+			isStacked: options.isStacked,
 			ignoreChecks,
 			scope: "mq",
 			applyCalibration: false,
@@ -820,18 +809,14 @@ export function estimateMergeQueueEta(
 		if (eta) ownEtaByPos.set(p, eta);
 	}
 
-	const mqBuildMs = lookupTypicalMqBuildMs(stats, repo, baseBranch);
-	const myOwnEta = ownEtaByPos.get(position);
-	const isSelfActive = ACTIVE_MQ_STATES.has(state) || myOwnEta !== undefined;
+	const mqBuildMs = lookupTypicalMqBuildMs(stats);
 
-	// Case 1: We have peer visibility (or we are running speculative checks ourselves) -> real speculative-group recurrence!
-	if (isSelfActive || (peersByPos.size > 0 && mqBuildMs !== undefined)) {
+	// Self alone with no checks tells us nothing about concurrency or remaining build time.
+	if (ownEtaByPos.size > 0 || peersByPos.size > 1) {
 		const finishByPos = new Map<number, number>();
-		let bottleneck = myOwnEta?.bottleneck;
-		let waitingForRunner = Boolean(myOwnEta?.waitingForRunner);
-		let observed = myOwnEta?.confidence === "observed";
-		let modeledAnyWork = false;
-		let allMergeable = true;
+		let bottleneck: string | undefined;
+		let waitingForRunner = false;
+		let observed = true;
 
 		for (let p = 1; p <= position; p++) {
 			const peer = peersByPos.get(p);
@@ -839,43 +824,28 @@ export function estimateMergeQueueEta(
 			const prevFinish = p > 1 ? (finishByPos.get(p - 1) ?? 0) : 0;
 			const ownEta = ownEtaByPos.get(p);
 
-			if (pState === "MERGEABLE") {
-				finishByPos.set(p, prevFinish + MERGE_FINALIZE_BUFFER_MS);
-				observed = true;
-			} else if (ownEta) {
-				allMergeable = false;
-				modeledAnyWork = true;
-				const ownRem = Math.max(0, ownEta.etaAt - now);
-				const fin = Math.max(prevFinish + MERGE_FINALIZE_BUFFER_MS, ownRem + MERGE_FINALIZE_BUFFER_MS);
-				finishByPos.set(p, fin);
-				if (ownEta.confidence === "observed") observed = true;
-				if (p === position || fin > prevFinish + MERGE_FINALIZE_BUFFER_MS) {
-					if (ownEta.bottleneck) bottleneck = p === position ? ownEta.bottleneck : `#${p} ${ownEta.bottleneck}`;
-					if (ownEta.waitingForRunner) waitingForRunner = true;
+			let readyAt = 0;
+			if (pState !== "MERGEABLE") {
+				if (ownEta) {
+					readyAt = ownEta.etaAt - now;
+				} else {
+					// Don't substitute a 30s finalize buffer for an unknown build.
+					if (mqBuildMs === undefined) break;
+					const slotWait = ACTIVE_MQ_STATES.has(pState) ? 0 : (finishByPos.get(p - concurrency) ?? 0);
+					readyAt = slotWait + mqBuildMs;
 				}
-			} else if (ACTIVE_MQ_STATES.has(pState) && mqBuildMs !== undefined) {
-				// Active entry whose checks haven't populated yet -> full mq build
-				allMergeable = false;
-				modeledAnyWork = true;
-				finishByPos.set(p, Math.max(prevFinish + MERGE_FINALIZE_BUFFER_MS, mqBuildMs + MERGE_FINALIZE_BUFFER_MS));
-				observed = true;
-			} else if (mqBuildMs !== undefined) {
-				// QUEUED entry: waits for slot (p - concurrency) to finish, then runs full mqBuildMs!
-				allMergeable = false;
-				modeledAnyWork = true;
-				const slotOpensAt = p > concurrency ? (finishByPos.get(p - concurrency) ?? 0) : 0;
-				const fin = Math.max(prevFinish + MERGE_FINALIZE_BUFFER_MS, slotOpensAt + mqBuildMs + MERGE_FINALIZE_BUFFER_MS);
-				finishByPos.set(p, fin);
-				observed = true;
-				if (p === position && !bottleneck) bottleneck = `queued (slot #${p}, ${concurrency} parallel)`;
-			} else {
-				allMergeable = false;
-				finishByPos.set(p, prevFinish + MERGE_FINALIZE_BUFFER_MS);
 			}
+			if (readyAt > prevFinish) {
+				observed = ownEta?.confidence !== "fallback";
+				waitingForRunner = Boolean(ownEta?.waitingForRunner);
+				const label = ownEta?.bottleneck ?? `queued (slot #${p}, ${concurrency} parallel)`;
+				bottleneck = p === position ? label : `#${p} ${label}`;
+			}
+			finishByPos.set(p, Math.max(prevFinish, readyAt) + MERGE_FINALIZE_BUFFER_MS);
 		}
 
 		const rawMs = finishByPos.get(position);
-		if (rawMs !== undefined && (modeledAnyWork || allMergeable)) {
+		if (rawMs !== undefined) {
 			const scale = calibrationScale(stats, "mq");
 			return {
 				etaAt: now + Math.max(MERGE_FINALIZE_BUFFER_MS, Math.round(rawMs * scale)),
@@ -897,11 +867,12 @@ export function estimateMergeQueueEta(
 
 	let histRemMs: number | undefined;
 	if (perPosStat) {
-		const expected = perPosStat.emaMs * position;
+		const initialPosition = Math.max(position, options.initialPosition ?? position);
+		const expected = perPosStat.emaMs * initialPosition;
 		histRemMs =
 			elapsedMqMs < expected
 				? expected - elapsedMqMs
-				: estimateOverrunTailMs(expected, perPosStat.highMs * position, elapsedMqMs);
+				: estimateOverrunTailMs(expected, perPosStat.highMs * initialPosition, elapsedMqMs);
 	} else if (totalStat) {
 		histRemMs =
 			elapsedMqMs < totalStat.emaMs
@@ -938,13 +909,19 @@ export function estimateMergeQueueEta(
 
 /** Format an `etaAt` timestamp into a compact human countdown (`<1m`, `~4m`, `~1h12m`). */
 export function formatEtaCountdown(etaAt: number, now = Date.now()): string {
-	const remMs = Math.max(0, etaAt - now);
+	if (etaAt <= now) return "overdue";
+	const remMs = etaAt - now;
 	if (remMs < 45_000) return "<1m";
 	const totalMin = Math.round(remMs / 60_000);
 	if (totalMin < 60) return `~${totalMin}m`;
 	const hours = Math.floor(totalMin / 60);
 	const mins = totalMin % 60;
 	return mins > 0 ? `~${hours}h${mins}m` : `~${hours}h`;
+}
+
+export function formatEta(eta: EtaEstimate, now = Date.now()): string {
+	if (eta.waitingForRunner) return "queued";
+	return eta.confidence === "fallback" ? "pending" : formatEtaCountdown(eta.etaAt, now);
 }
 
 function formatMinSigned(ms: number): string {

@@ -3,7 +3,7 @@
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { formatEtaCalibrationSummary, formatEtaCountdown } from "./ci-eta.ts";
+import { formatEta, formatEtaCalibrationSummary } from "./ci-eta.ts";
 import { decisionSummary, type DecisionRow } from "./decisions.ts";
 import { formatRelativeDuration } from "./sentinel/types.ts";
 import { resolveWorktreeForBranch } from "./diff.ts";
@@ -226,16 +226,16 @@ export function formatStatusReport(
 				: "";
 			const draftTag = pr.isDraft ? " [draft]" : "";
 			const mqPos = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
-			const mqEta = pr.mergeQueueEta ? ` ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
+			const mqEta = pr.mergeQueueEta ? ` ${formatEta(pr.mergeQueueEta)}` : "";
 			const mqAheadWarn =
 				pr.mergeQueueEta?.aheadFailingPosition !== undefined
 					? ` ⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing`
 					: "";
 			const queueTag = pr.inMergeQueue ? ` [merge queue${mqPos}${mqEta}${mqAheadWarn}]` : "";
 			const ciEtaPart = pr.ciEta
-				? ` ${formatEtaCountdown(pr.ciEta.etaAt)}${pr.ciEta.waitingForRunner ? " queued" : ""}${pr.ciEta.bottleneck ? ` · ${pr.ciEta.bottleneck}` : ""}`
-				: "";
-			const pendingTag = pr.lastRollupPending && !pr.inMergeQueue ? ` [CI running${ciEtaPart}]` : "";
+				? `${formatEta(pr.ciEta)}${pr.ciEta.bottleneck ? ` · ${pr.ciEta.bottleneck}` : ""}`
+				: "pending";
+			const pendingTag = pr.lastRollupPending && !pr.inMergeQueue ? ` [CI ${ciEtaPart}]` : "";
 			lines.push(
 				`- ${pr.repo}#${pr.number}${draftTag}${queueTag}${pendingTag}${greenTag} (${pr.headRefName} -> ${pr.baseRefName})${wtTag} — ${pr.title}`
 			);

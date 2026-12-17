@@ -10,11 +10,12 @@ export { classifyActor } from "./feedback.ts";
  */
 
 import {
+	PREDICTION_STALE_MS,
 	dropEtaPrediction,
 	ensureCiTimingStats,
 	estimateCiEta,
 	estimateMergeQueueEta,
-	recordCheckObservations,
+	recordSnapshotObservations,
 	recordMergeQueueCompletion,
 	settleEtaPrediction,
 	trackEtaPrediction,
@@ -289,27 +290,19 @@ export function applyPollSnapshots(
 		const watched = store.watchedPrs[key];
 		if (!watched) continue;
 
-		// Continuously learn job runtimes, runner queue waits, and scoped workflow wall-clock totals from every poll
-		recordCheckObservations(ciStats, snap.headRefOid, snap.checks, now, { scope: "pr" });
-		if (snap.mergeQueueEntry) {
-			if (snap.mergeQueueEntry.checks.length > 0) {
-				recordCheckObservations(
-					ciStats,
-					snap.mergeQueueEntry.headCommitOid ?? `mq-${snap.repo}-${snap.number}`,
-					snap.mergeQueueEntry.checks,
-					now,
-					{ scope: "mq" }
-				);
-			}
-			for (const peer of snap.mergeQueueEntry.peers ?? []) {
-				if (peer.checks.length > 0 && peer.headCommitOid && peer.headCommitOid !== snap.mergeQueueEntry.headCommitOid) {
-					recordCheckObservations(ciStats, peer.headCommitOid, peer.checks, now, { scope: "mq" });
+		recordSnapshotObservations(ciStats, snap, now, ignoreChecks);
+		const previousHead = watched.watermark?.headRefOid;
+		if (snap.state !== "OPEN" || (previousHead && previousHead !== snap.headRefOid)) {
+			for (const marker of Object.keys(ciStats.queuedSince)) {
+				if (marker.startsWith(`${previousHead}::`) || (snap.state !== "OPEN" && marker.startsWith(`${snap.headRefOid}::`))) {
+					delete ciStats.queuedSince[marker];
 				}
 			}
 		}
 
 		const wasInMergeQueue = Boolean(watched.inMergeQueue || watched.watermark?.isInMergeQueue);
 		const priorMqEnqueuedAt = watched.mergeQueueEnqueuedAt;
+		const priorBase = watched.baseRefName;
 		const wasCiPending = Boolean(watched.lastRollupPending);
 
 		// Keep PR metadata fresh
@@ -325,19 +318,22 @@ export function applyPollSnapshots(
 		// 1. Handle MERGED / CLOSED PRs: auto-close old open items and unwatch
 		if (snap.state !== "OPEN") {
 			if (snap.state === "MERGED" && wasInMergeQueue) {
+				// The base can change after landing, and idle polling may resume much later.
+				const mergedAt = Date.parse(snap.mergedAt ?? "") || now;
 				recordMergeQueueCompletion(
 					ciStats,
 					snap.repo,
-					snap.baseRefName,
+					priorBase,
 					priorMqEnqueuedAt,
 					watched.mergeQueueInitialPosition ?? watched.mergeQueuePosition,
-					now
+					mergedAt,
+					snap.number
 				);
 				if (priorMqEnqueuedAt) {
 					const settled = settleEtaPrediction(
 						ciStats,
 						`mq:${snap.repo}#${snap.number}@${priorMqEnqueuedAt}`,
-						now
+						mergedAt
 					);
 					if (settled?.bad) {
 						result.quietNotifications.push(
@@ -710,7 +706,7 @@ export function applyPollSnapshots(
 			} else if (snap.mergeQueueEntry?.enqueuedAt) {
 				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry.enqueuedAt;
 			}
-			if (watched.mergeQueueInitialPosition === undefined) {
+			if (watched.mergeQueueInitialPosition === undefined || priorMqEnqueuedAt !== watched.mergeQueueEnqueuedAt) {
 				watched.mergeQueueInitialPosition = pos;
 			}
 			watched.mergeQueueEta = estimateMergeQueueEta(
@@ -718,7 +714,7 @@ export function applyPollSnapshots(
 				snap.repo,
 				snap.baseRefName,
 				snap.mergeQueueEntry,
-				{ now, enqueuedAtFallback: watched.mergeQueueEnqueuedAt, ignoreChecks }
+				{ now, enqueuedAtFallback: watched.mergeQueueEnqueuedAt, initialPosition: watched.mergeQueueInitialPosition, ignoreChecks }
 			);
 			trackEtaPrediction(ciStats, `mq:${snap.repo}#${snap.number}@${watched.mergeQueueEnqueuedAt}`, {
 				kind: "mq",
@@ -763,7 +759,8 @@ export function applyPollSnapshots(
 			});
 		} else if (wasCiPending && classified.pendingCount === 0) {
 			if (classified.failures.length === 0 && classified.passedCount > 0) {
-				const settled = settleEtaPrediction(ciStats, ciPredKey, now);
+				const lastCheck = Math.max(...classified.deduped.map(c => Date.parse(c.completedAt ?? "") || 0));
+				const settled = settleEtaPrediction(ciStats, ciPredKey, lastCheck || now);
 				if (settled?.bad) {
 					result.quietNotifications.push(
 						`⚠ ETA miss on PR #${snap.number} [ci]: predicted ~${Math.round(settled.predictedMs / 60_000)}m, actual ~${Math.round(settled.actualMs / 60_000)}m`
@@ -935,6 +932,15 @@ export function applyPollSnapshots(
 		if (item) result.newItems.push(item);
 	}
 
+	// Reconcile abandoned watches, re-enqueues and superseded heads even on quiet polls.
+	const livePredictions = new Set<string>();
+	for (const [key, pr] of Object.entries(store.watchedPrs)) {
+		if (pr.lastRollupPending && pr.watermark) livePredictions.add(`ci:${key}@${pr.watermark.headRefOid}`);
+		if (pr.mergeQueueEnqueuedAt) livePredictions.add(`mq:${key}@${pr.mergeQueueEnqueuedAt}`);
+	}
+	for (const [key, prediction] of Object.entries(ciStats.activePredictions ?? {})) {
+		if (!livePredictions.has(key) || !prediction || now - prediction.predictedAt > PREDICTION_STALE_MS) dropEtaPrediction(ciStats, key);
+	}
 	pruneOldDoneItems(store);
 	return result;
 }

@@ -181,6 +181,7 @@ export interface PrSnapshot {
 	title: string;
 	url: string;
 	state: "OPEN" | "MERGED" | "CLOSED";
+	mergedAt?: string;
 	isDraft: boolean;
 	headRefName: string;
 	baseRefName: string;

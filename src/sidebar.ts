@@ -17,7 +17,7 @@ import {
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
 import { priority } from "./decisions.ts";
-import { formatEtaCountdown } from "./ci-eta.ts";
+import { formatEta } from "./ci-eta.ts";
 import type {
 	ActiveFlowView,
 	IssueNodeView,
@@ -278,7 +278,7 @@ export class WorkSidebarPanel implements Component {
 		}
 		if (pr.inMergeQueue) {
 			const posPart = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
-			const etaPart = pr.mergeQueueEta ? ` · ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
+			const etaPart = pr.mergeQueueEta ? ` · ${formatEta(pr.mergeQueueEta)}` : "";
 			const aheadWarn =
 				pr.mergeQueueEta?.aheadFailingPosition !== undefined
 					? ` ${th.fg("error", `(⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing)`)}`

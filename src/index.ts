@@ -29,7 +29,7 @@ import {
 	ensureCiTimingStats,
 	estimateCiEta,
 	estimateMergeQueueEta,
-	recordCheckObservations,
+	recordSnapshotObservations,
 } from "./ci-eta.ts";
 import {
 	applyPollSnapshots,
@@ -1155,15 +1155,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		for (const snap of fetched.snapshots) {
 			if (snap.state !== "OPEN") continue;
-			recordCheckObservations(ciStats, snap.headRefOid, snap.checks, now);
-			if (snap.mergeQueueEntry && snap.mergeQueueEntry.checks.length > 0) {
-				recordCheckObservations(
-					ciStats,
-					snap.mergeQueueEntry.headCommitOid ?? `mq-${snap.repo}-${snap.number}`,
-					snap.mergeQueueEntry.checks,
-					now
-				);
-			}
+			recordSnapshotObservations(ciStats, snap, now, ignoreChecks);
 			const key = prKey(snap.repo, snap.number);
 			const existing = store.watchedPrs[key];
 			const classified = classifyChecks(snap.checks, {
@@ -1186,11 +1178,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const mqEnqueuedAt = inMergeQueue
 				? (snap.mergeQueueEntry?.enqueuedAt ?? existing?.mergeQueueEnqueuedAt ?? new Date(now).toISOString())
 				: undefined;
-			const mqInitialPos = inMergeQueue ? (existing?.mergeQueueInitialPosition ?? mqPos) : undefined;
+			const mqInitialPos = mqEnqueuedAt && mqEnqueuedAt === existing?.mergeQueueEnqueuedAt
+				? existing.mergeQueueInitialPosition ?? mqPos : mqPos;
 			const mergeQueueEta = inMergeQueue
 				? estimateMergeQueueEta(ciStats, snap.repo, snap.baseRefName, snap.mergeQueueEntry, {
 						now,
 						enqueuedAtFallback: mqEnqueuedAt,
+						initialPosition: mqInitialPos,
 						ignoreChecks,
 					})
 				: undefined;
