@@ -93,8 +93,25 @@ import {
 } from "./sentinel/types.ts";
 import { SidebarController } from "./sidebar.ts";
 import {
+	archiveDreamProposal,
+	buildDreamReviewPrompt,
+	countArchivedDreamProposals,
+	isDreamDue,
+	isVerifiedGeneratedProposal,
+	listPendingDreamProposals,
+	parseDreamConfig,
+	readDreamCursor,
+	releaseDreamProposalLock,
+	runDreamHarvest,
+	tryAcquireDreamProposalLock,
+	type DreamConfig,
+	type DreamLockHandle,
+	type DreamProposalSummary,
+} from "./dream.ts";
+import {
 	createEmptyStore,
 	getStoreDir,
+	loadProjectDreamConfig,
 	loadProjectIgnoreChecks,
 	loadBotLogins,
 	loadStore,
@@ -122,17 +139,20 @@ const LEGACY_MODE_ENTRY_TYPE = "pr-watch-mode";
 const SIDEBAR_VIEW_ENTRY_TYPE = "shepherd-sidebar-view";
 const WAKE_MESSAGE_TYPE = "shepherd";
 const STATUS_MESSAGE_TYPE = "shepherd-status";
+const DREAM_MESSAGE_TYPE = "shepherd-dream";
 
 const POLL_FAST_MS = 15_000;
 const POLL_PENDING_MS = 45_000;
 const POLL_QUIET_MS = 120_000;
 const EPIC_CACHE_TTL_MS = 5 * 60 * 1000;
 const EPIC_AUTO_REFRESH_MS = 3 * 60 * 1000;
+const DREAM_POLL_MS = 60_000;
 
 const IDLE_WAKE_SYMBOL = Symbol.for("pi.idle-wake.v1");
 const WAKE_PENDING_MS = 10_000;
 
-const WATCH_SUBCOMMANDS = ["on", "off", "status", "watch", "nap", "epic", "refresh", "show", "hide"] as const;
+const WATCH_SUBCOMMANDS = ["on", "off", "status", "watch", "dream", "nap", "epic", "refresh", "show", "hide"] as const;
+const DREAM_SUBCOMMANDS = ["status", "run", "review", "archive"] as const;
 const SIDEBAR_SUBCOMMANDS = ["stacks", "epic", "show", "hide", "toggle", "refresh"] as const;
 
 interface IdleWakeReservation {
@@ -326,6 +346,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let activePollAbort: AbortController | null = null;
 	let activeEpicAbort: AbortController | null = null;
 	let inFlightPoll: Promise<void> | null = null;
+	let dreamRunning = false;
+	let activeDreamAbort: AbortController | null = null;
+	let dreamTimer: ReturnType<typeof setInterval> | undefined;
+	let dreamBackoffUntilMs = 0;
+	let dreamConsecutiveErrors = 0;
+	let activeDreamClaim: { filePath: string; lock: DreamLockHandle } | null = null;
+	const dispatchedDreamFiles = new Set<string>();
 
 	/** Items already auto-dispatched in this session (prevents loops & double-dispatch). */
 	const dispatchedIds = new Set<number>();
@@ -471,6 +498,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			preNapCompacting ||
 			catchingUp ||
 			polling ||
+			dreamRunning ||
 			(activeCtx ? !activeCtx.isIdle() || isReservedByAnotherWake(activeCtx) : false) ||
 			store.items.some((i) => i.status === "open") ||
 			flowController.getActiveFlowViews().some(isActiveFlowWorking)
@@ -486,6 +514,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			preNapCompacting ||
 			catchingUp ||
 			polling ||
+			dreamRunning ||
 			(activeCtx ? !activeCtx.isIdle() || isReservedByAnotherWake(activeCtx) : false);
 		preNapPeer.updateStatus({
 			projectRoot,
@@ -695,7 +724,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (napInFlight) return "nap request in progress";
 		const count = flowController.getActiveFlowViews().filter(isActiveFlowWorking).length;
 		const blocker = count ? `${count} active flow${count === 1 ? "" : "s"}` : catchingUp ? "post-wake sync" :
-			compacting ? "compaction" : store.items.some(i => i.status === "open") ? "open backlog" :
+			dreamRunning ? "dream synthesis" : compacting ? "compaction" : store.items.some(i => i.status === "open") ? "open backlog" :
 			!activeCtx?.isIdle() ? "active session" : isReservedByAnotherWake(activeCtx) ? "pending wake" : undefined;
 		return formatNapState(napTimer, blocker);
 	}
@@ -729,7 +758,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	 */
 	function canAutoNap(sequence: number, opts?: { ignoreNapInFlight?: boolean }): boolean {
 		checkResume();
-		return sequence === idleSequence && armed && flowController.canLeadAutoNap && !catchingUp &&
+		return sequence === idleSequence && armed && flowController.canLeadAutoNap && !catchingUp && !dreamRunning &&
 			(!napInFlight || Boolean(opts?.ignoreNapInFlight)) &&
 			!!activeCtx?.isIdle() && !compacting && !isReservedByAnotherWake(activeCtx) &&
 			!store.items.some(i => i.status === "open") && !flowController.getActiveFlowViews().some(isActiveFlowWorking);
@@ -1016,8 +1045,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	function tryDispatchNext(ctx: ExtensionContext | null = activeCtx): boolean {
-		if (!armed || !flowController.canDispatchWatch || !ctx || compacting) return false;
+	function ownsProjectDispatch(): boolean {
+		if (!armed || !flowController.canDispatchWatch) return false;
 		if (
 			preNapPeer &&
 			preNapPeer.listLiveSessions().some(
@@ -1026,6 +1055,179 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		) {
 			return false;
 		}
+		return true;
+	}
+
+	function releaseDreamClaim(): void {
+		if (!activeDreamClaim) return;
+		releaseDreamProposalLock(activeDreamClaim.lock);
+		activeDreamClaim = null;
+	}
+
+	function formatDreamStatusLine(): string | null {
+		const cfg = loadProjectDreamConfig(projectRoot);
+		if (!cfg) return null;
+		const cursor = readDreamCursor(projectRoot);
+		const pending = listPendingDreamProposals(projectRoot);
+		const archived = countArchivedDreamProposals(projectRoot);
+		const parts = [
+			cfg.schedule ? `schedule ${cfg.schedule}` : "manual only",
+			cfg.hostCommand ? "host command" : `sources: ${cfg.sources.join(", ")}`,
+			cfg.autoApply ? "auto-apply on" : "propose-only",
+			dreamRunning ? "running now" : `${pending.length} pending (${archived} archived)`,
+		];
+		if (cursor.lastRunAt) {
+			const ago = formatRelativeDuration(Date.now() - Date.parse(cursor.lastRunAt));
+			parts.push(`last run ${ago} ago`);
+		}
+		if (dreamBackoffUntilMs > Date.now()) {
+			parts.push(`retry in ${formatRelativeDuration(dreamBackoffUntilMs - Date.now())}`);
+		}
+		return `**Dream:** ${parts.join(" | ")}`;
+	}
+
+	function dispatchDreamProposal(
+		ctx: ExtensionContext,
+		proposal: DreamProposalSummary,
+		cfg: DreamConfig,
+		auto: boolean,
+	): boolean {
+		if (activeDreamClaim) {
+			if (!auto && ctx.hasUI) ctx.ui.notify("A dream proposal review is already in progress in this session.", "info");
+			return false;
+		}
+		const lock = tryAcquireDreamProposalLock(proposal, ctx.sessionManager.getSessionId());
+		if (!lock) {
+			if (!auto && ctx.hasUI) ctx.ui.notify(`Dream proposal ${proposal.filename} is already locked by another session.`, "info");
+			return false;
+		}
+		activeDreamClaim = { filePath: proposal.filePath, lock };
+		if (auto) getReservation(ctx).sentAt = Date.now();
+		dispatchedDreamFiles.add(proposal.filePath);
+		disarmIdleNapTimer();
+		lastShepherdActivityMs = Date.now();
+		pi.sendMessage(
+			{
+				customType: DREAM_MESSAGE_TYPE,
+				content: buildDreamReviewPrompt(proposal, cfg.sources.includes("atuin")),
+				display: true,
+				details: {
+					filename: proposal.filename,
+					filePath: proposal.filePath,
+					itemCount: proposal.itemCount,
+					auto,
+				},
+			},
+			{ triggerTurn: true, deliverAs: "followUp" },
+		);
+		syncSessionPresence();
+		return true;
+	}
+
+	function launchDreamHarvest(ctx: ExtensionContext, cfg: DreamConfig, options: { force?: boolean; manual?: boolean } = {}): void {
+		if (dreamRunning) {
+			if (options.manual && ctx.hasUI) ctx.ui.notify("Dream synthesis is already running.", "info");
+			return;
+		}
+		if (options.manual) {
+			dreamBackoffUntilMs = 0;
+			dreamConsecutiveErrors = 0;
+		}
+		const myGen = generation;
+		dreamRunning = true;
+		disarmIdleNapTimer();
+		if (options.manual) lastShepherdActivityMs = Date.now();
+		const controller = new AbortController();
+		activeDreamAbort = controller;
+		syncSessionPresence();
+		if (options.manual && ctx.hasUI) {
+			ctx.ui.notify("Running dream synthesis in background…", "info");
+		}
+		const excludeSessionFile = ctx.sessionManager.getSessionFile?.() ?? null;
+		let proposedNow = false;
+		let hadError = false;
+		void runDreamHarvest({
+			projectRoot,
+			config: cfg,
+			force: options.force,
+			excludeSessionFile,
+			resolveOwnerRoot: (cwd) => resolveProjectRoot(cwd).root,
+			signal: controller.signal,
+		})
+			.then((res) => {
+				if (myGen !== generation || activeDreamAbort !== controller) return;
+				dreamBackoffUntilMs = 0;
+				dreamConsecutiveErrors = 0;
+				if (res.status === "proposed") proposedNow = true;
+				if (options.manual && activeCtx?.hasUI) {
+					const msg =
+						res.status === "proposed"
+							? `Dream proposal created (${res.sessionsChecked} session(s)): ${path.basename(res.proposalPath!)}`
+							: `Dream complete (${res.status}, ${res.sessionsChecked} session(s) checked).`;
+					activeCtx.ui.notify(msg, "info");
+				}
+			})
+			.catch((err) => {
+				if (myGen !== generation || activeDreamAbort !== controller || controller.signal.aborted) return;
+				hadError = true;
+				dreamConsecutiveErrors++;
+				const backoffMs = Math.min(4 * 60 * 60_000, 15 * 60_000 * 2 ** (dreamConsecutiveErrors - 1));
+				dreamBackoffUntilMs = Date.now() + backoffMs;
+				if (options.manual && activeCtx?.hasUI) {
+					activeCtx.ui.notify(`Dream failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+				}
+			})
+			.finally(() => {
+				if (activeDreamAbort !== controller) return;
+				activeDreamAbort = null;
+				dreamRunning = false;
+				if (myGen === generation) {
+					if (proposedNow) lastShepherdActivityMs = Date.now();
+					syncSessionPresence();
+					if (proposedNow && activeCtx) maybeTickDream(activeCtx);
+					if (!hadError || !options.manual) void scheduleIdleNapCheck(myGen);
+				}
+			});
+	}
+
+	function maybeTickDream(ctx: ExtensionContext | null = activeCtx): boolean {
+		if (!ctx || !ownsProjectDispatch() || compacting) return false;
+		const cfg = loadProjectDreamConfig(projectRoot);
+		if (!cfg) return false;
+
+		if (
+			cfg.schedule &&
+			!dreamRunning &&
+			Date.now() >= dreamBackoffUntilMs &&
+			isDreamDue(cfg.schedule, readDreamCursor(projectRoot).lastRunAt)
+		) {
+			launchDreamHarvest(ctx, cfg, { force: false, manual: false });
+			return true;
+		}
+
+		if (
+			!cfg.autoApply ||
+			dreamRunning ||
+			activeDreamClaim ||
+			!ctx.isIdle() ||
+			isReservedByAnotherWake(ctx) ||
+			store.items.some((i) => i.status === "open")
+		) {
+			return false;
+		}
+
+		// Oldest verified Shepherd-generated proposal first so chronology is preserved and untrusted files never auto-apply
+		const pending = listPendingDreamProposals(projectRoot).reverse();
+		for (const proposal of pending) {
+			if (dispatchedDreamFiles.has(proposal.filePath)) continue;
+			if (!isVerifiedGeneratedProposal(projectRoot, proposal)) continue;
+			if (dispatchDreamProposal(ctx, proposal, cfg, true)) return true;
+		}
+		return false;
+	}
+
+	function tryDispatchNext(ctx: ExtensionContext | null = activeCtx): boolean {
+		if (!ownsProjectDispatch() || !ctx || compacting) return false;
 		if (!ctx.isIdle()) return false;
 		if (isReservedByAnotherWake(ctx)) return false;
 
@@ -1429,10 +1631,27 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		activeCtx = ctx;
 		disarmIdleNapTimer();
 		clearInterval(resumeTimer);
+		clearInterval(dreamTimer);
 		lastWall = Date.now();
 		lastMono = performance.now();
 		resumeTimer = setInterval(checkResume, 10_000);
 		resumeTimer.unref();
+		dreamTimer = setInterval(() => {
+			if (myGen !== generation) return;
+			try {
+				maybeTickDream(activeCtx);
+			} catch {
+				// Never crash Pi on transient filesystem errors during background dream tick
+			}
+		}, DREAM_POLL_MS);
+		dreamTimer.unref();
+		dispatchedDreamFiles.clear();
+		releaseDreamClaim();
+		activeDreamAbort?.abort();
+		activeDreamAbort = null;
+		dreamRunning = false;
+		dreamBackoffUntilMs = 0;
+		dreamConsecutiveErrors = 0;
 		catchingUp = false;
 		inFlightPoll = null;
 		compacting = false;
@@ -1466,6 +1685,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 		void flowController.onSessionStart(ctx).then(() => {
 			syncSessionPresence();
+			maybeTickDream(activeCtx);
 			void scheduleIdleNapCheck(myGen);
 		});
 		renderUI(ctx);
@@ -1536,6 +1756,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	pi.on("agent_settled", (event, ctx) => {
 		activeCtx = ctx;
 		lastShepherdActivityMs = Date.now();
+		releaseDreamClaim();
 		flowController.onAgentEnd(ctx);
 
 		if (event.aborted) {
@@ -1554,7 +1775,9 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const myGen = generation;
 		if (armed) {
 			setTimeout(() => {
-				if (myGen === generation) tryDispatchNext(activeCtx);
+				if (myGen === generation && !tryDispatchNext(activeCtx)) {
+					maybeTickDream(activeCtx);
+				}
 			}, 0);
 		}
 		void scheduleIdleNapCheck(myGen);
@@ -1563,10 +1786,18 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (event) => {
 		generation++;
 		clearInterval(resumeTimer);
+		clearInterval(dreamTimer);
 		clearPollTimer();
 		clearEpicRefreshTimer();
 		disarmIdleNapTimer();
 		abortInFlightRequests();
+		activeDreamAbort?.abort();
+		activeDreamAbort = null;
+		dreamRunning = false;
+		dreamBackoffUntilMs = 0;
+		dreamConsecutiveErrors = 0;
+		releaseDreamClaim();
+		dispatchedDreamFiles.clear();
 		sidebar.unmount();
 		await flowController.onSessionShutdown();
 		if (event.reason !== "reload" && activeCtx) {
@@ -1614,6 +1845,15 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		box.addChild(new Text(theme.fg("accent", theme.bold("👁 shepherd status")), 0, 0));
 		box.addChild(new Text(String(message.content), 0, 0));
 		return box;
+	});
+
+	pi.registerMessageRenderer(DREAM_MESSAGE_TYPE, (message, { expanded }, theme) => {
+		const details = message.details as { filename?: string; auto?: boolean; itemCount?: number } | undefined;
+		const label = details?.auto ? "Dream auto-review" : "Dream review";
+		const countStr = details?.itemCount ? ` (${details.itemCount} items)` : "";
+		const header = theme.fg("accent", theme.bold(`✦ ${label}: ${details?.filename ?? "proposal"}${countStr}`));
+		if (!expanded) return new Text(header, 0, 0);
+		return new Text(`${header}\n${theme.fg("muted", String(message.content))}`, 0, 0);
 	});
 
 	pi.on("context", (event) => {
@@ -2056,7 +2296,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	// --- Command: `/shepherd` ---
 
 	pi.registerCommand("shepherd", {
-		description: "Shepherd GitHub epics, PRs & active agent flows (/shepherd [on|off|status|watch|nap|epic|refresh|show|hide|#pr])",
+		description: "Shepherd GitHub epics, PRs, dream memory & active agent flows (/shepherd [on|off|status|watch|dream|nap|epic|refresh|show|hide|#pr])",
 		getArgumentCompletions: (prefix: string): AutocompleteItem[] | null => {
 			const trimmed = prefix.trimStart();
 			const parts = trimmed.split(/\s+/);
@@ -2068,6 +2308,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			if (sub === "watch" || sub === "inspect") {
 				const ids = flowController.getFlowIds().filter((id) => id.startsWith(parts[1] ?? ""));
 				return ids.length > 0 ? ids.map((id) => ({ value: `${sub} ${id}`, label: id })) : null;
+			}
+			if (sub === "dream") {
+				const matches = DREAM_SUBCOMMANDS.filter((s) => s.startsWith(parts[1] ?? ""));
+				return matches.length > 0 ? matches.map((s) => ({ value: `dream ${s}`, label: s })) : null;
 			}
 			return null;
 		},
@@ -2105,7 +2349,9 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					);
 				}
 				if (ctx.isIdle()) {
-					setTimeout(() => tryDispatchNext(activeCtx), 0);
+					setTimeout(() => {
+						if (!tryDispatchNext(activeCtx)) maybeTickDream(activeCtx);
+					}, 0);
 				}
 				return;
 			}
@@ -2144,7 +2390,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					flowController.getFlowsStatusSection(ctx),
 					formatSentinelStatusSection(),
 				]);
-				const text = [decisionReport(), sentinelSection, backlogText, flowSection].filter(Boolean).join("\n\n---\n\n");
+				const dreamLine = formatDreamStatusLine();
+				const text = [decisionReport(), sentinelSection, dreamLine, backlogText, flowSection].filter(Boolean).join("\n\n---\n\n");
 				pi.sendMessage(
 					{
 						customType: STATUS_MESSAGE_TYPE,
@@ -2152,6 +2399,70 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						display: true,
 					},
 					{ triggerTurn: false }
+				);
+				return;
+			}
+
+			if (sub === "dream") {
+				const action = (tokens[1] ?? "status").toLowerCase();
+				const cfg = loadProjectDreamConfig(projectRoot);
+				if (action === "run") {
+					const effectiveCfg = cfg ?? parseDreamConfig(true)!;
+					launchDreamHarvest(ctx, effectiveCfg, { force: tokens.includes("--force"), manual: true });
+					return;
+				}
+				if (action === "review") {
+					const pending = listPendingDreamProposals(projectRoot).reverse();
+					const target = tokens[2]
+						? pending.find((p) => p.filename === tokens[2] || p.filename === `${tokens[2]}.md`)
+						: pending[0];
+					if (!target) {
+						if (ctx.hasUI) ctx.ui.notify("No pending dream proposals to review.", "info");
+						return;
+					}
+					dispatchDreamProposal(ctx, target, cfg ?? parseDreamConfig(true)!, false);
+					return;
+				}
+				if (action === "archive") {
+					const pending = listPendingDreamProposals(projectRoot);
+					const arg = tokens[2];
+					if (pending.length === 0) {
+						if (ctx.hasUI) ctx.ui.notify("No pending dream proposals to archive.", "info");
+						return;
+					}
+					const toArchive =
+						!arg || arg === "all"
+							? pending
+							: pending.filter((p) => p.filename === arg || p.filename === `${arg}.md`);
+					let archivedCount = 0;
+					let skippedLocked = 0;
+					for (const p of toArchive) {
+						const lock = tryAcquireDreamProposalLock(p, ctx.sessionManager.getSessionId());
+						if (!lock) {
+							skippedLocked++;
+							continue;
+						}
+						try {
+							archiveDreamProposal(projectRoot, p.filename);
+							archivedCount++;
+						} finally {
+							releaseDreamProposalLock(lock);
+						}
+					}
+					if (ctx.hasUI) {
+						const skipNote = skippedLocked > 0 ? ` (${skippedLocked} skipped — currently locked)` : "";
+						ctx.ui.notify(`Archived ${archivedCount} dream proposal(s)${skipNote}.`, "info");
+					}
+					return;
+				}
+				const statusLine = formatDreamStatusLine() ?? "**Dream:** off (add `\"dream\": { ... }` to `.shepherd.json` to enable, or run `/shepherd dream run`)";
+				const pending = listPendingDreamProposals(projectRoot);
+				const list = pending.length > 0
+					? "\n" + pending.map((p) => `- ${p.filename} (${p.itemCount} item(s)${p.targets.length ? ` · ${p.targets.join(", ")}` : ""})`).join("\n")
+					: "";
+				pi.sendMessage(
+					{ customType: STATUS_MESSAGE_TYPE, content: `${statusLine}${list}`, display: true },
+					{ triggerTurn: false },
 				);
 				return;
 			}

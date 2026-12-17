@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { loadHostDreamCommand, parseDreamConfig, type DreamConfig } from "./dream.ts";
 import type { CheckState, EpicConfig, IgnoreCheckRule, WatchedPr, WatchStore } from "./types.ts";
 
 const SHEPHERD_CONFIG_FILE = ".shepherd.json";
@@ -176,6 +177,20 @@ export function loadMergedShepherdConfig(cwd: string): MergedShepherdConfig {
 export function loadBotLogins(projectRoot: string): string[] {
 	const { botLogins } = loadMergedShepherdConfig(projectRoot).raw;
 	return Array.isArray(botLogins) ? botLogins.filter((login): login is string => typeof login === "string" && !!login.trim()).map(login => login.trim()) : [];
+}
+
+/**
+ * Load effective optional `dream` configuration from layered `.shepherd.json` configs
+ * at or above `projectRoot` (stopping before $HOME). Custom harvester commands are loaded
+ * strictly from host-local `~/.pi/agent/shepherd/host.json`, never from repo `.shepherd.json`.
+ */
+export function loadProjectDreamConfig(
+	projectRoot: string,
+	hostConfigPath = path.join(getStoreDir(), "host.json"),
+): DreamConfig | null {
+	const { raw } = loadMergedShepherdConfig(projectRoot);
+	const hostCommand = loadHostDreamCommand(hostConfigPath);
+	return parseDreamConfig(raw.dream, hostCommand);
 }
 
 export function hasShepherdConfig(cwd: string): boolean {

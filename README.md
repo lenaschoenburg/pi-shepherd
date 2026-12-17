@@ -76,6 +76,7 @@ All keys are optional. Flow defaults (models, round limits) live in `src/flow/co
 - `ignoreChecks`: checks to ignore by `workflow`, `name`, or `namePrefix` (add `"whenStacked": true` to ignore only on PRs not targeting `main`/`master`).
 - `botLogins`: optional list of GitHub user logins to treat as automation in watch and flow mode. GitHub Bot accounts are detected automatically. Switching repositories clears inherited logins.
 - `flow`: overrides for durable PR delivery flows (`models`, `pr` metadata, `hooks`, and `ignoreChecks`).
+- `dream`: optional periodic offline project-memory consolidation (`schedule` daily local `HH:MM`, `model`, `autoApply` opt-in boolean defaulting to `false`, `sources`: `["pi-sessions"]` or `["atuin", "pi-sessions"]`, optional `prompt`/`promptFile` strictly inside `projectRoot`; host-only custom commands live in `~/.pi/agent/shepherd/host.json` under `dream.command`). Owned automatically by the armed Shepherd session for `projectRoot`; clear per project with `"dream": null`.
 
 **Nested configs:** `.shepherd.json` files are discovered upward (stopping before `$HOME`) and merged outermost → innermost. A nested `.shepherd.json` scopes its own store and can overwrite any scalar/array field, clear inherited keys with `null` (or `[]` for arrays like `ignoreChecks`), or switch `repo` (which resets parent repo-scoped fields such as `epic`, `trackedPrs`, `ignoreChecks`, and `flow.pr`).
 
@@ -107,6 +108,7 @@ Optional. Machine-specific limits and environment variables that don't belong in
 | `/shepherd epic [--backfill]` | Watch your open PRs in the configured epic (+ `trackedPrs`), or your open PRs in the repo |
 | `/shepherd #123 [--backfill]` | Subscribe to one or more PR numbers |
 | `/shepherd refresh` | Poll watched PRs and refresh the epic tree immediately |
+| `/shepherd dream [status\|run\|review\|archive]` | Inspect, trigger, review, or archive periodic dream proposals (when `"dream"` is configured) |
 | `/shepherd nap [duration]` | Request a remote build-VM nap (see [docs/sentinel.md](docs/sentinel.md)) |
 | Sidebar header `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
