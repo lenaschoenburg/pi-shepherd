@@ -341,55 +341,28 @@ export class WorkSidebarPanel implements Component {
 			: th.fg("accent", th.bold(group.baseBranch));
 		pushRow(`${headerName} ${th.fg("dim", `(${countText})`)}`);
 
-		// Pure linear chain on a non-default integration base: render flat numbered 1..N (no staircase!)
-		if (!group.isDefaultBase && group.roots.length === 1) {
-			const chain = flattenLinearChain(group.roots[0]!);
-			if (chain && chain.length >= 2) {
-				const numWidth = Math.max(2, String(chain.length).length);
-				for (let i = 0; i < chain.length; i++) {
-					const isLast = i === chain.length - 1;
-					const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
-					const contIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
-					const stepPill = String(i + 1).padEnd(numWidth, " ");
-					for (const line of this.renderPrLines(chain[i]!.pr, branchGlyph, contIndent, contentW, th, {
-						pillOverride: stepPill,
-						showIssueTag: true,
-						showStackDetails: false,
-					})) {
-						pushRow(line);
-					}
-				}
-				return;
+		// One connector per root. Show order for chains and explicit parents for forks,
+		// so even repeated forks cost no extra columns per level.
+		for (const [index, root] of group.roots.entries()) {
+			const last = index === group.roots.length - 1;
+			const connector = th.fg("borderMuted", last ? "└─ " : "├─ ");
+			const indent = th.fg("borderMuted", last ? "   " : "│  ");
+			const row = (node: StackNodeView, pillOverride: string) => {
+				for (const line of this.renderPrLines(node.pr, node === root ? connector : indent, indent, contentW, th, {
+					pillOverride, showIssueTag: true, showStackDetails: false,
+				})) pushRow(line);
+			};
+			const chain = flattenLinearChain(root);
+			if (chain && chain.length > 1) {
+				const width = Math.max(2, String(chain.length).length);
+				chain.forEach((node, i) => row(node, String(i + 1).padEnd(width)));
+			} else {
+				const branch = (node: StackNodeView, pill: string) => {
+					row(node, pill);
+					for (const child of node.children) branch(child, `↳#${node.pr.number}`);
+				};
+				branch(root, group.isDefaultBase ? "PR" : "↳ ");
 			}
-		}
-
-		// Tree rendering (used for `main` standalone PRs + children, and any branching stack DAG)
-		const renderStackNode = (
-			node: StackNodeView,
-			linePrefix: string,
-			childIndent: string,
-			isRoot: boolean
-		) => {
-			for (const line of this.renderPrLines(node.pr, linePrefix, childIndent, contentW, th, {
-				pillOverride: isRoot && group.isDefaultBase ? "PR" : "↳ ",
-				showIssueTag: true,
-				showStackDetails: false,
-			})) {
-				pushRow(line);
-			}
-			for (let i = 0; i < node.children.length; i++) {
-				const isLast = i === node.children.length - 1;
-				const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
-				const nextIndent = childIndent + th.fg("borderMuted", isLast ? "   " : "│  ");
-				renderStackNode(node.children[i]!, `${childIndent}${branchGlyph}`, nextIndent, false);
-			}
-		};
-
-		for (let i = 0; i < group.roots.length; i++) {
-			const isLast = i === group.roots.length - 1;
-			const branchGlyph = th.fg("borderMuted", isLast ? "└─ " : "├─ ");
-			const nextIndent = th.fg("borderMuted", isLast ? "   " : "│  ");
-			renderStackNode(group.roots[i]!, branchGlyph, nextIndent, true);
 		}
 	}
 

@@ -321,6 +321,45 @@ test("a flow-only sidebar follows terminal resizes; a narrow toggle explains the
 	sidebar.unmount();
 });
 
+function stackRows(edges: [number, number | undefined][], base = "main") {
+	const store = createEmptyStore("/tmp");
+	for (const [number, parent] of edges) {
+		store.watchedPrs[prKey("org/repo", number)] = { repo: "org/repo", number, title, url: "https://example.org", isDraft: false,
+			headRefName: `b${number}`, baseRefName: parent ? `b${parent}` : base, checkState: "pending", addedAt: 0 };
+	}
+	const view = () => buildWorkspaceView({ epicCfg: null, store, armed: true, polling: false, epicLoading: false,
+		dispatchedIds: new Set(), activeFlows: [] });
+	const panel = new WorkSidebarPanel(tui, theme, view, () => "stacks", () => {});
+	return [44, 50, 56].map(width => {
+		const lines = panel.render(width);
+		assert.ok(lines.every(line => visibleWidth(line) === width));
+		return plain(lines).split("\n").filter(line => line.includes("◔ #")).map(line => line.split(" 🔎")[0]);
+	});
+}
+
+test("ten PRs on main or an integration base keep the same number column", () => {
+	const ids = [73855, 73856, 73857, 73858, 73863, 73889, 73890, 73891, 73928, 73954];
+	for (const base of ["main", "integration"]) {
+		for (const rows of stackRows(ids.map((id, i) => [id, ids[i - 1]]), base)) {
+			assert.deepEqual(rows, ids.map((id, i) => `│ ${i ? "   " : "└─ "}${String(i + 1).padEnd(2)} ◔ #${id}`));
+		}
+	}
+});
+
+test("mixed main roots separate standalone PRs, numbered chains and explicit fork parents", () => {
+	for (const rows of stackRows([0, 0, 0, 3, 4, 5, 6, 0, 8, 8].map((parent, i) => [i + 1, parent]))) {
+		assert.deepEqual(rows, ["│ ├─ PR ◔ #1", "│ ├─ PR ◔ #2", "│ ├─ 1  ◔ #3", "│ │  2  ◔ #4", "│ │  3  ◔ #5",
+			"│ │  4  ◔ #6", "│ │  5  ◔ #7", "│ └─ PR ◔ #8", "│    ↳#8 ◔ #9", "│    ↳#8 ◔ #10"]);
+	}
+});
+
+test("nested forks keep parent links without growing indentation", () => {
+	const parents = [0, 1, 2, 3, 4, 5, 6, 7, 7, 3, 1];
+	for (const rows of stackRows(parents.map((p, i) => [70001 + i, p && 70000 + p]))) {
+		assert.deepEqual(rows.slice(1), parents.slice(1).map((p, i) => `│    ↳#${70000 + p} ◔ #${70002 + i}`));
+	}
+});
+
 test("sidebar fits ANSI, emoji, CJK and combining titles; keeps identifiers and state, including flow-only workspaces", () => {
 	const store = createEmptyStore("/tmp");
 	const view = () => buildWorkspaceView({ epicCfg: null, store, armed: true, polling: false, epicLoading: false,
