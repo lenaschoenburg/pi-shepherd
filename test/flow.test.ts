@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { createEmptyCiTimingStats } from "../src/ci-eta.ts";
+import { recordFlowPr, passiveWatches } from "../src/pr-status.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import {
@@ -3494,6 +3496,8 @@ describe("prompt & config papercut guards", () => {
 
 		// 2. Clean human APPROVED review + green CI wakes Coordinator once per SHA without blocking human_review_loop
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "flow-approved-wake-"));
+		const stats = createEmptyCiTimingStats();
+		const store = createEmptyStore(tmpDir);
 		const dbPath = path.join(tmpDir, "flows.sqlite");
 		let pollCount = 0;
 		let currentSnap = baseSnapshot({
@@ -3551,6 +3555,7 @@ describe("prompt & config papercut guards", () => {
 				models,
 				gateway,
 				startScheduling: true,
+				callbacks: { getCiStats: () => stats, onPrPolled: pr => recordFlowPr(store, pr, Date.now()) },
 			});
 			await eng.startFlow(
 				makeInput(tmpDir, {
@@ -3579,6 +3584,23 @@ describe("prompt & config papercut guards", () => {
 			assert.ok(approvalNotes[0]!.message.includes("#73490"));
 			assert.ok(approvalNotes[0]!.message.includes("@nicpuppa"));
 			assert.equal(ledger.flows["approved-wake"]?.phase, "human_review_loop");
+
+			currentSnap = { ...currentSnap, inMergeQueue: true, mergeQueueEntry: {
+				position: 4, state: "AWAITING_CHECKS", checks: [], estimatedTimeToMergeSec: 1200,
+				peers: [{ position: 2, prNumber: 42, state: "UNMERGEABLE", checks: [] }],
+			} };
+			const tracked = () => Object.values(store.watchedPrs)[0];
+			await waitForCondition(async () => tracked()?.inMergeQueue === true, 5_000);
+			assert.deepEqual(passiveWatches(store), {});
+			assert.equal(tracked()?.mergeQueuePosition, 4);
+			assert.equal(tracked()?.mergeQueueEta?.aheadFailingPosition, 2);
+			assert.deepEqual(tracked()?.mergeQueuePeers, ["#2 PR #42 Unmergeable"]);
+			assert.equal(tracked()?.passedCount, 1);
+			assert.deepEqual(tracked()?.approvers, ["nicpuppa"]);
+			currentSnap = { ...currentSnap, inMergeQueue: false, mergeQueueEntry: undefined };
+			await waitForCondition(async () => tracked()?.inMergeQueue === false, 5_000);
+			assert.equal(tracked()?.mergeQueueState, undefined);
+			assert.equal(tracked()?.mergeQueueEta, undefined);
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

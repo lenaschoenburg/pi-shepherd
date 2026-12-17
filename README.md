@@ -111,6 +111,8 @@ Optional. Machine-specific limits and environment variables that don't belong in
 | Sidebar header `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
 
+**PR details:** Open a PR from the inbox to see its queue position, ETA, failing entries ahead, checks, reviews and branch. A delivery flow adds its live activity, costs, diff and gates to the same view. Flow polling refreshes the shared PR record without subscribing you to extra watch events. Older sessions fill in additional details on their next poll.
+
 **Inspector actions:** Only the session running the flow can act. Open a flow from the inbox or watch, then press `Enter` to review its current choices. Ready approval previews the effective reviewers. Answers and revision/retry notes are private. Finished flows are read-only.
 
 **Public replies:** Only a single staged reply with one valid target can be confirmed. Review the destination and exact outgoing text, scrolling to the end if needed. The default is **Cancel**. Press `→` then `Enter` to post. If the gate changes, nothing is sent; inspect it again.

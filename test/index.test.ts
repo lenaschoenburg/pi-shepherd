@@ -81,7 +81,7 @@ test("unarmed session never probes for auto-nap; failed start stays unarmed and 
 	const status = (await pi.execute({ action: "status" })).content[0]!.text;
 	assert.match(status, /flow runner active in another session/);
 	assert.match(status, /another session owns runner/);
-	assert.match(status, /^NEEDS YOU: 0.*Sentinel/s);
+	assert.match(status, /^Needs you: 0.*Sentinel/s);
 	assert.match(status, /Sentinel/);
 	assert.equal(fs.existsSync(pi.paths.dbPath), false);
 	assert.equal(probes, 0);

@@ -3,10 +3,10 @@
  * into a single ready-to-render `WorkspaceView` so UI components stay completely dumb.
  */
 
+import { flowPr, passiveWatches, watchedSummary } from "./pr-status.ts";
 import { priority } from "./decisions.ts";
 import type { ActiveFlowView } from "./flow/controller.ts";
 import {
-	prKey,
 	type BacklogItem,
 	type CheckState,
 	type EpicConfig,
@@ -27,8 +27,13 @@ export interface PrRowView {
 	isDraft: boolean;
 	reviewDecision: string | null;
 	checkState: CheckState;
+	passedCount?: number;
+	failedCheckNames?: string[];
+	pendingCheck?: string;
 	inMergeQueue: boolean;
 	mergeQueuePosition?: number;
+	mergeQueueState?: string;
+	aheadFailingPosition?: number;
 	ciEta?: EtaEstimate;
 	mergeQueueEta?: EtaEstimate;
 	conflicting: boolean;
@@ -179,21 +184,14 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			prByNum.set(pr.number, pr);
 		}
 	}
-	for (const w of Object.values(store.watchedPrs)) {
+	for (const w of Object.values(passiveWatches(store))) {
 		watchedByNum.set(w.number, w);
-		const fallback = epic?.discoveredPrs[prKey(w.repo, w.number)];
-		prByNum.set(w.number, {
-			...fallback,
-			...w,
-			checkState:
-				w.checkState !== "unknown"
-					? w.checkState
-					: w.lastRollupPending
-						? "pending"
-						: fallback?.checkState ?? "unknown",
-			reviewDecision: w.reviewDecision !== undefined ? w.reviewDecision : fallback?.reviewDecision ?? null,
-			conflicting: Boolean(w.conflicting) || Boolean(fallback?.conflicting),
-		});
+		prByNum.set(w.number, watchedSummary(w));
+	}
+
+	for (const flow of activeFlows) {
+		const pr = flowPr(store, flow);
+		if (pr && (pr.url || prByNum.has(pr.number) || pr.inMergeQueue)) prByNum.set(pr.number, pr);
 	}
 
 	// Build cross-epic stack index (headRefName -> prNumber, prNumber -> owning issue)
@@ -208,7 +206,7 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 	const matchedFlowIds = new Set<string>();
 	for (const flow of activeFlows) {
 		const matchedPr =
-			flow.prNumber !== undefined && prByNum.has(flow.prNumber)
+			flow.prNumber !== undefined && prByNum.get(flow.prNumber)?.repo === flow.repo
 				? flow.prNumber
 				: flow.branch
 					? prByHeadBranch.get(flow.branch)
@@ -308,8 +306,13 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			isDraft: pr.isDraft,
 			reviewDecision: pr.reviewDecision ?? null,
 			checkState: pr.checkState,
+			passedCount: pr.passedCount,
+			failedCheckNames: pr.failedCheckNames,
+			pendingCheck: pr.pendingCheck,
 			inMergeQueue: Boolean(pr.inMergeQueue),
 			mergeQueuePosition: pr.mergeQueuePosition,
+			mergeQueueState: pr.mergeQueueState,
+			aheadFailingPosition: pr.aheadFailingPosition,
 			ciEta: pr.ciEta,
 			mergeQueueEta: pr.mergeQueueEta,
 			conflicting: Boolean(pr.conflicting),
@@ -359,6 +362,7 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 				const rank = (p: PrRowView) => Math.min(2, priority(p.activeFlow, p, p.hasNeedsYou).tier);
 				const diff = rank(a.pr) - rank(b.pr);
 				if (diff) return diff;
+				if (a.pr.inMergeQueue !== b.pr.inMergeQueue) return a.pr.inMergeQueue ? -1 : 1;
 			}
 			if (isDefault && a.pr.isDraft !== b.pr.isDraft) return a.pr.isDraft ? 1 : -1;
 			return a.pr.number - b.pr.number;
@@ -384,6 +388,7 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 	const buildIssueView = (node: EpicIssueNode): IssueNodeView => {
 		const prs: PrRowView[] = [];
 		for (const num of node.prNumbers) {
+			if (placedPrs.has(num)) continue;
 			const row = toPrRow(num, node.number);
 			if (row) {
 				placedPrs.add(num);
@@ -457,7 +462,7 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 			}
 		}
 	}
-	for (const w of Object.values(store.watchedPrs).sort((a, b) => a.number - b.number)) {
+	for (const w of [...prByNum.values()].sort((a, b) => a.number - b.number)) {
 		if (placedPrs.has(w.number)) continue;
 		const row = toPrRow(w.number);
 		if (row) {

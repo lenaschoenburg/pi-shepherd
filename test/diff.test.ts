@@ -22,6 +22,7 @@ import {
 	resolveProjectRoot,
 	saveStore,
 } from "../src/store.ts";
+import { passiveWatches, prDetails, recordFlowPr } from "../src/pr-status.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 import { prKey, type PrSnapshot, type WatchedPr, type WatchStore, type WorktreeInfo } from "../src/types.ts";
 
@@ -146,6 +147,33 @@ describe("classifyChecks", () => {
 });
 
 describe("applyPollSnapshots — reviews & comments", () => {
+	it("shares check, review and cold queue facts without converting a delivery into a passive watch", () => {
+		const store = createEmptyStore("/tmp");
+		const snap = baseSnapshot({ isInMergeQueue: true, requestedReviewers: ["pat"],
+			mergeQueueEntry: { position: 3, state: "QUEUED", checks: [], peers: [
+				{ position: 2, state: "UNMERGEABLE", checks: [] },
+			] },
+			checks: [{ kind: "check_run", workflowName: "Build", name: "Tests", status: "COMPLETED", conclusion: "FAILURE" }],
+			reviews: [{ id: "review", authorType: "User", authorLogin: "sam", body: "", state: "APPROVED", submittedAt: "" }],
+		});
+		const key = prKey(snap.repo, snap.number);
+		const watched = addWatched(store, snap);
+		applyPollSnapshots(store, [snap], { now: 10, viewerLogin: "me" });
+		assert.match(prDetails(watched).join("\n"), /Queue #3 · ⚠ #2 failing · Queued.*Failing: Build \/ Tests.*Approved by @sam · Requested: @pat/s);
+		const watermark = watched.watermark;
+		watched.onGreen = "follow up";
+		recordFlowPr(store, { repo: snap.repo, number: snap.number, title: "fresh", headRefName: "work", baseRefName: "main",
+			url: snap.url, isDraft: false, checkState: "green" }, 20);
+		assert.equal(passiveWatches(store)[key]?.watermark, watermark);
+		assert.equal(store.watchedPrs[key]?.onGreen, "follow up");
+		const other = createEmptyStore("/tmp");
+		recordFlowPr(other, { repo: snap.repo, number: snap.number, title: "fresh", headRefName: "work", baseRefName: "main",
+			url: snap.url, isDraft: false, checkState: "green" }, 30);
+		assert.deepEqual(passiveWatches(other), {});
+		assert.deepEqual(applyPollSnapshots(other, [snap], { now: 40, viewerLogin: "me" }).newItems, []);
+		assert.equal(other.watchedPrs[key]?.watermark, undefined);
+	});
+
 	it("#73941: retires only owned passive items, advances watermarks and preserves onGreen", () => {
 		const store = createEmptyStore("/tmp");
 		const a = baseSnapshot();

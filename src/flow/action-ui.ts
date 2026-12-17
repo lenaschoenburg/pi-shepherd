@@ -83,7 +83,7 @@ export async function chooseAction(ui: ExtensionUIContext, menu: ActionMenu): Pr
 	const ready = menu.phase === "awaiting_ready_ack";
 	const tag = menu.prNumber ? `${menu.repo}#${menu.prNumber}` : menu.flowId;
 	const labels: Record<Action, string> = {
-		approve: ready ? "Mark Ready & request reviewers…" : "Approve override…",
+		approve: ready ? "Mark ready & request reviewers…" : "Approve override…",
 		revise: "Revise with private guidance…", answer: "Answer privately…", reply: "Review staged reply…",
 		ignore: "Dismiss feedback (mark seen)…", retry: "Retry…", pause: "Pause…", resume: "Resume…",
 	};
@@ -95,7 +95,7 @@ export async function chooseAction(ui: ExtensionUIContext, menu: ActionMenu): Pr
 		{ overlay: true, overlayOptions: { width: "100%", maxHeight: "100%" }, blocked: { kind: "permission", message: title } },
 	);
 	if (action === "reply") {
-		if (await review("PUBLIC GITHUB REPLY", replyPreview(menu), "Post to GitHub")) return { action };
+		if (await review("Public GitHub reply", replyPreview(menu), "Post to GitHub")) return { action };
 		return;
 	}
 	if (action === "approve" && ready) {
@@ -106,7 +106,7 @@ export async function chooseAction(ui: ExtensionUIContext, menu: ActionMenu): Pr
 		if (reviewers && !reviewers.length) throw new Error("Enter reviewer logins or leave blank to keep defaults.");
 		const effective = reviewers ?? defaults;
 		const trim = menu.trimReviewers && effective.length ? "\nOther automatic reviewers will be trimmed." : "";
-		if (await review("MARK READY FOR REVIEW", `${tag}\nReviewers: ${effective.join(", ") || "none requested"}${trim}`, "Mark Ready")) {
+		if (await review("Mark ready for review", `${tag}\nReviewers: ${effective.join(", ") || "none requested"}${trim}`, "Mark ready")) {
 			return reviewers ? { action, reviewers } : { action };
 		}
 		return;

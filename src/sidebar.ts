@@ -16,8 +16,8 @@ import {
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
-import { priority } from "./decisions.ts";
-import { formatEta } from "./ci-eta.ts";
+import { legacyQueueHint, priority } from "./decisions.ts";
+import { queueHint } from "./pr-status.ts";
 import type {
 	ActiveFlowView,
 	IssueNodeView,
@@ -248,7 +248,7 @@ export class WorkSidebarPanel implements Component {
 						: th.fg("dim", "·");
 
 		const state = priority(pr.activeFlow, pr, pr.hasNeedsYou);
-		const label = state.tier < 2 ? state.label.toUpperCase() : state.tier === 3 ? "" : state.label;
+		const label = state.tier === 3 || (state.tier === 2 && pr.inMergeQueue) ? "" : state.label;
 		const suffix = label ? th.fg(state.tier === 0 ? "warning" : state.tier === 1 ? "success" : "muted", label)
 			: options?.showIssueTag && pr.ownerIssueNumber && contentW >= 46 ? th.fg("dim", `#${pr.ownerIssueNumber}`) : "";
 
@@ -273,18 +273,20 @@ export class WorkSidebarPanel implements Component {
 
 		// Line 2: reserved strictly for rare operational states not expressible via the 2 line-1 channels
 		const details: string[] = [];
-		if (pr.activeFlow?.state === "attention" && label !== pr.activeFlow.badgeText.toUpperCase()) {
+		if (pr.activeFlow?.state === "attention" && label !== pr.activeFlow.badgeText) {
 			details.push(th.fg("warning", pr.activeFlow.badgeText));
 		}
 		if (pr.inMergeQueue) {
-			const posPart = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
-			const etaPart = pr.mergeQueueEta ? ` · ${formatEta(pr.mergeQueueEta)}` : "";
-			const aheadWarn =
-				pr.mergeQueueEta?.aheadFailingPosition !== undefined
-					? ` ${th.fg("error", `(⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing)`)}`
-					: "";
-			details.push(`${th.fg("warning", `in merge queue${posPart}${etaPart}`)}${aheadWarn}`);
+			const position = pr.mergeQueuePosition ? ` #${pr.mergeQueuePosition}` : "";
+			const hint = queueHint(pr) || legacyQueueHint(pr.activeFlow);
+			const indent = `${continuationIndent}  `;
+			const full = [`in merge queue${position}`, hint].filter(Boolean).join(" · ");
+			const compact = `MQ${position} · ${queueHint({ ...pr, mergeQueueState: undefined }) || hint}`;
+			const text = visibleWidth(indent + full) <= contentW ? full : compact;
+			lines.push(`${visibleWidth(indent + text) <= contentW ? indent : " "}${th.fg("warning", text)}`);
 		}
+		const check = pr.failedCheckNames?.[0] ?? pr.ciEta?.bottleneck ?? pr.pendingCheck;
+		if (check) details.push(th.fg(pr.checkState === "failing" ? "error" : "muted", check));
 		if (state.tier !== 3 && options?.showStackDetails !== false) {
 			if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
 			else if (pr.externalBaseBranch) details.push(th.fg("dim", `on ${pr.externalBaseBranch}`));
@@ -320,7 +322,7 @@ export class WorkSidebarPanel implements Component {
 		const issueTag = options?.showIssueTag && flow.issueNumber ? ` ${th.fg("dim", `#${flow.issueNumber}`)}` : "";
 		const state = priority(flow);
 		const line1 = flow.prNumber
-			? `${treePrefix}${icon} #${flow.prNumber} ${th.fg(state.tier === 1 ? "success" : state.tier === 0 ? "warning" : "muted", state.label.toUpperCase())} ${flow.title}`
+			? `${treePrefix}${icon} #${flow.prNumber} ${th.fg(state.tier === 1 ? "success" : state.tier === 0 ? "warning" : "muted", state.label)} ${flow.title}`
 			: `${treePrefix}${icon} ${phaseStyled} ${flow.branch}${issueTag}`;
 		const lines = [line1];
 		if (flow.detail && state.tier === 0) {
@@ -480,7 +482,7 @@ export class WorkSidebarPanel implements Component {
 				summaryParts.push(`${baseStackCount} ${baseStackCount === 1 ? "base stack" : "base stacks"}`);
 			}
 			if (view.summary.activeFlows > 0) {
-				summaryParts.push(`${view.summary.activeFlows} ${view.summary.activeFlows === 1 ? "agent" : "agents"}`);
+				summaryParts.push(`${view.summary.activeFlows} ${view.summary.activeFlows === 1 ? "flow" : "flows"}`);
 			}
 			pushRow(th.fg("dim", summaryParts.join(" · ")));
 
@@ -508,9 +510,9 @@ export class WorkSidebarPanel implements Component {
 				`${view.summary.openIssues} issues`,
 				`${view.summary.openPrs} PRs`,
 			];
-			if (view.summary.watchedPrs > 0) summaryParts.push(`${view.summary.watchedPrs} watched`);
-			if (view.summary.activeFlows > 0) {
-				summaryParts.push(`${view.summary.activeFlows} ${view.summary.activeFlows === 1 ? "agent" : "agents"}`);
+			if (view.summary.activeFlows > 0) summaryParts.push(`${view.summary.activeFlows} ${view.summary.activeFlows === 1 ? "flow" : "flows"}`);
+			if (view.summary.watchedPrs > 0 && visibleWidth(summaryParts.join(" · ")) + 13 <= contentW) {
+				summaryParts.push(`${view.summary.watchedPrs} watched`);
 			}
 			pushRow(th.fg("dim", summaryParts.join(" · ")));
 

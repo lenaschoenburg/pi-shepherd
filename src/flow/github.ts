@@ -106,6 +106,7 @@ export interface PrSnapshot {
 	rollupState?: string;
 	/** True if check pagination hit its safety page cap before exhausting all contexts. */
 	checksTruncated?: boolean;
+	checksPartial?: boolean;
 	/** GitHub GraphQL rate limit telemetry returned with this poll. */
 	rateLimit?: GraphqlRateLimit;
 	checks: PrCheckItem[];
@@ -906,6 +907,7 @@ export function createGitHubGateway(
 				requestedReviewers,
 				rollupState,
 				checksTruncated,
+				checksPartial: page1CleanGreen && Boolean(rollup?.contexts?.pageInfo?.hasNextPage),
 				...(rateLimit ? { rateLimit } : {}),
 				checks,
 				reviews,

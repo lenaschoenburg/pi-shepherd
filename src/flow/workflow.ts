@@ -1,19 +1,21 @@
 import { MAX_FLAKE_RERUNS_PER_SHA, publishWriter, rerunFailures } from "./executor.ts";
 import { StepDoc } from "./tools.ts";
 import { markItemsSeen } from "../feedback.ts";
-import { toCheckSnapshot } from "../checks.ts";
+import { prFacts, reviewFacts } from "../pr-status.ts";
+import { classifyChecks, summarizeCheckState, toCheckSnapshot } from "../checks.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import { AssistantEntry, SubmissionSettled, UsageDoc, configure, defineTask, type ConversationId, type Extension, type TaskId, type TaskRuntime } from "@earendil-works/pi-durable";
 import { acknowledge, admitStep, draftPlan, readyPlan, ciWait, copilotAction, gateDecision, lifecycle, recoveryPhase, retryWatermark, validateControl } from "./policy.ts";
 import {
+	createEmptyCiTimingStats,
 	estimateCiEta,
 	estimateMergeQueueEta,
 	formatEta,
 	recordSnapshotObservations,
 } from "../ci-eta.ts";
 import { scalePollDelayForRateLimit } from "../github.ts";
-import type { CiTimingStats, IgnoreCheckRule } from "../types.ts";
+import type { CiTimingStats, IgnoreCheckRule, PrSummary } from "../types.ts";
 import { hasShepherdConfig } from "../store.ts";
 import { loadProjectFlowConfig } from "./config.ts";
 import {
@@ -236,11 +238,11 @@ export function createPRDeliveryTask(params: {
 	coordExt: Extension;
 	notify: () => void;
 	getCiStats?: () => CiTimingStats;
-	onCiStatsUpdated?: () => void;
+	onPrPolled?: (pr: PrSummary) => void;
 	maxConcurrentLocalSteps?: number;
 	localSlotPollMs?: number;
 }) {
-	const { gateway, writerToolsExt, readOnlyToolsExt, contextExt, coordExt, notify, getCiStats, onCiStatsUpdated } = params;
+	const { gateway, writerToolsExt, readOnlyToolsExt, contextExt, coordExt, notify, getCiStats, onPrPolled } = params;
 	const maxConcurrentLocalSteps = Math.max(0, params.maxConcurrentLocalSteps ?? 0);
 	const localSlotPollMs = Math.max(20, params.localSlotPollMs ?? 5_000);
 
@@ -262,18 +264,18 @@ export function createPRDeliveryTask(params: {
 	}
 
 
-	function computeSnapshotEtas(
+	function publishPrStatus(
 		snapshot: PrSnapshot,
 		input: PRDeliveryInput,
 		ignoreChecks: readonly IgnoreCheckRule[],
 		now: number,
 	): { ciEtaTag: string; mqTag: string } {
-		if (!getCiStats) return { ciEtaTag: "", mqTag: "" };
-		const stats = getCiStats();
+		if (!getCiStats && !onPrPolled) return { ciEtaTag: "", mqTag: "" };
+		const stats = getCiStats?.() ?? createEmptyCiTimingStats();
 		const checkSnaps = snapshot.checks.map(toCheckSnapshot);
 		const isStacked = snapshot.baseRefName !== input.defaultBranch;
 		recordSnapshotObservations(stats, { ...snapshot, checks: checkSnaps }, now, ignoreChecks, isStacked);
-		onCiStatsUpdated?.();
+		const checks = classifyChecks(checkSnaps, { ...snapshot, isStacked, ignoreChecks });
 		const ciEta = estimateCiEta(stats, snapshot.headRefOid, checkSnaps, {
 			now,
 			baseRefName: snapshot.baseRefName,
@@ -288,6 +290,15 @@ export function createPRDeliveryTask(params: {
 					ignoreChecks,
 				})
 			: undefined;
+		onPrPolled?.({
+			repo: input.repo, number: snapshot.number, title: snapshot.title, url: snapshot.url,
+			headRefName: snapshot.headRefName, baseRefName: snapshot.baseRefName, isDraft: snapshot.isDraft,
+			checkState: summarizeCheckState(checks), ciEta: checks.pendingCount ? ciEta : undefined,
+			reviewDecision: snapshot.reviewDecision ?? null, conflicting: snapshot.mergeable === "CONFLICTING",
+			inMergeQueue: snapshot.inMergeQueue, mergeQueuePosition: snapshot.mergeQueueEntry?.position,
+			mergeQueueEnqueuedAt: snapshot.mergeQueueEntry?.enqueuedAt, mergeQueueEta: mqEta,
+			...prFacts(snapshot, checks, { ignoreChecks, isStacked }),
+		});
 		const mqPos =
 			snapshot.mergeQueueEntry?.position && snapshot.mergeQueueEntry.position > 1
 				? ` #${snapshot.mergeQueueEntry.position}`
@@ -1444,6 +1455,7 @@ export function createPRDeliveryTask(params: {
 				const activeCp = polled.cp;
 				if (await routeLifecycle(task.id, task.input, activeCp, runtime, context, snapshot, "bot_review_loop")) return;
 				const liveIgnoreChecks = resolveLiveIgnoreChecks(task.input);
+				const { ciEtaTag } = publishPrStatus(snapshot, task.input, liveIgnoreChecks, runtime.now());
 				const plan = draftPlan(snapshot, activeCp, task.input, liveIgnoreChecks);
 				const { checks, siblings: activeFailedWfSiblings, settledRed, hasNewCiFailure, maxBotReviewRounds,
 					botReviewCapReached, botFeedback, unresolvedBotThreads, copilotSatisfied, copilotEffort } = plan;
@@ -1641,7 +1653,6 @@ export function createPRDeliveryTask(params: {
 				const pendingCi = checks.state === "pending" || checks.pendingCount > 0 || activeFailedWfSiblings > 0;
 				const baseDelayMs = pendingCi ? task.input.pollActiveMs : task.input.pollQuietMs;
 				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
-				const { ciEtaTag } = computeSnapshotEtas(snapshot, task.input, liveIgnoreChecks, runtime.now());
 				const statusMsg =
 					checks.state === "pending"
 						? !copilotSatisfied && wm.copilotRequestedForSha
@@ -1825,6 +1836,7 @@ export function createPRDeliveryTask(params: {
 				const activeCp = polled.cp;
 				if (await routeLifecycle(task.id, task.input, activeCp, runtime, context, snapshot, "human_review_loop")) return;
 				const liveIgnoreChecks = resolveLiveIgnoreChecks(task.input);
+				const { ciEtaTag, mqTag } = publishPrStatus(snapshot, task.input, liveIgnoreChecks, runtime.now());
 				const plan = readyPlan(snapshot, activeCp, task.input, liveIgnoreChecks);
 				const { checks } = plan;
 				let wm = plan.watermark;
@@ -1876,17 +1888,7 @@ export function createPRDeliveryTask(params: {
 						? task.input.pollActiveMs
 						: task.input.pollQuietMs;
 				const delayMs = scalePollDelayForRateLimit(baseDelayMs, snapshot.rateLimit, runtime.now());
-				const latestDecisionByHuman = new Map<string, string>();
-				for (const r of snapshot.reviews) {
-					if (r.actorKind !== "human") continue;
-					if (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "DISMISSED") {
-						latestDecisionByHuman.set(r.author, r.state);
-					}
-				}
-				const humanApprovers = [...latestDecisionByHuman.entries()]
-					.filter(([, state]) => state === "APPROVED")
-					.map(([author]) => author);
-				const hasChangesRequested = [...latestDecisionByHuman.values()].some((state) => state === "CHANGES_REQUESTED");
+				const { approvers: humanApprovers, hasChangesRequested, unresolvedHumanThreads } = reviewFacts(snapshot);
 				const approved = snapshot.reviewDecision
 					? snapshot.reviewDecision === "APPROVED"
 					: humanApprovers.length > 0 && !hasChangesRequested;
@@ -1900,15 +1902,6 @@ export function createPRDeliveryTask(params: {
 				if (shouldNotifyReadyToMerge) {
 					wm = { ...wm, approvedNotifiedForSha: snapshot.headRefOid };
 				}
-				const unresolvedHumanThreads = snapshot.threads.filter(
-					(t) => !t.isResolved && t.comments.some((c) => c.actorKind === "human"),
-				).length;
-				const { ciEtaTag, mqTag } = computeSnapshotEtas(
-					snapshot,
-					task.input,
-					liveIgnoreChecks,
-					runtime.now(),
-				);
 				const statusMsg = snapshot.inMergeQueue
 					? `in merge queue${mqTag} → merge`
 					: readyToMerge

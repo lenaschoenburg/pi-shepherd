@@ -1,5 +1,6 @@
 import { checkDisplayName, classifyChecks, summarizeCheckState } from "./checks.ts";
 export * from "./checks.ts";
+import { prFacts } from "./pr-status.ts";
 import { classifyActor, isSelfReply } from "./feedback.ts";
 export { classifyActor } from "./feedback.ts";
 /**
@@ -288,7 +289,7 @@ export function applyPollSnapshots(
 	for (const snap of snapshots) {
 		const key = prKey(snap.repo, snap.number);
 		const watched = store.watchedPrs[key];
-		if (!watched) continue;
+		if (!watched || watched.flowOnly) continue;
 
 		recordSnapshotObservations(ciStats, snap, now, ignoreChecks);
 		const previousHead = watched.watermark?.headRefOid;
@@ -372,6 +373,7 @@ export function applyPollSnapshots(
 				rollupState: snap.rollupState,
 				checksTruncated: snap.checksTruncated,
 			});
+			Object.assign(watched, prFacts(snap, classified, { viewerLogin, botLogins, ignoreChecks }));
 			watched.lastRollupPending = classified.pendingCount > 0;
 			watched.checkState = summarizeCheckState(classified);
 			watched.inMergeQueue = Boolean(snap.isInMergeQueue);
@@ -392,7 +394,7 @@ export function applyPollSnapshots(
 				});
 			}
 			if (watched.inMergeQueue) {
-				watched.mergeQueuePosition = snap.mergeQueueEntry?.position ?? 1;
+				watched.mergeQueuePosition = snap.mergeQueueEntry?.position;
 				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry?.enqueuedAt ?? new Date(now).toISOString();
 				watched.mergeQueueInitialPosition = watched.mergeQueuePosition;
 				watched.mergeQueueEta = estimateMergeQueueEta(
@@ -701,7 +703,7 @@ export function applyPollSnapshots(
 		}
 		wm.isInMergeQueue = nowInQueue;
 		if (nowInQueue) {
-			const pos = snap.mergeQueueEntry?.position ?? watched.mergeQueuePosition ?? 1;
+			const pos = snap.mergeQueueEntry?.position;
 			watched.mergeQueuePosition = pos;
 			if (!watched.mergeQueueEnqueuedAt) {
 				watched.mergeQueueEnqueuedAt = snap.mergeQueueEntry?.enqueuedAt ?? new Date(now).toISOString();
@@ -741,6 +743,7 @@ export function applyPollSnapshots(
 			rollupState: snap.rollupState,
 			checksTruncated: snap.checksTruncated,
 		});
+		Object.assign(watched, prFacts(snap, classified, { viewerLogin, botLogins, ignoreChecks }));
 		watched.lastRollupPending = classified.pendingCount > 0;
 		watched.checkState = summarizeCheckState(classified);
 		watched.ciEta =
@@ -900,7 +903,7 @@ export function applyPollSnapshots(
 		const stackedChildren: StackedChildRef[] = [];
 
 		for (const [childKey, child] of Object.entries(store.watchedPrs)) {
-			if (child.repo !== snap.repo) continue;
+			if (child.flowOnly || child.repo !== snap.repo) continue;
 			const prevBase = previousBaseByKey.get(childKey);
 			const matchesCurrent = child.baseRefName === snap.headRefName;
 			const matchesPrevious = prevBase === snap.headRefName;

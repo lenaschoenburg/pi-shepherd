@@ -11,7 +11,8 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { prKey, type CiTimingStats } from "../types.ts";
+import { prDetails } from "../pr-status.ts";
+import { prKey, type CiTimingStats, type PrSummary } from "../types.ts";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -113,7 +114,8 @@ export interface FlowHostHooks {
 	onPrOpened: (prNumber: number) => void;
 	orderedFlowIds: () => string[];
 	getCiStats?: () => CiTimingStats;
-	onCiStatsUpdated?: () => void;
+	onPrPolled?: (pr: PrSummary) => void;
+	getPr?: (flow: FlowSummaryRecord) => PrSummary | undefined;
 }
 
 function slugifyFlowId(branch: string, issue?: number): string {
@@ -256,7 +258,11 @@ export function buildActiveFlowViews(
 	return views;
 }
 
-function formatFlowLine(f: FlowSummaryRecord, live?: LiveFlowActivity): string {
+function humanSummary(text: string): string {
+	return text.replace(/^\s*(?:[A-Z_]+_VERDICT|TRIAGE_CLASSIFICATION|PR_DESCRIPTION_STATUS):.*$/gm, "").trim();
+}
+
+function formatFlowLine(f: FlowSummaryRecord, live?: LiveFlowActivity, pr?: PrSummary): string {
 	const prTag = f.prNumber ? `PR #${f.prNumber}` : f.branch;
 	const attention = f.pendingAttention ? ` ⚠ ${attentionLabel(f.pendingAttention.kind)}` : "";
 	const costVal = f.totalCostUsd + (live?.liveCostUsd ?? 0);
@@ -264,7 +270,8 @@ function formatFlowLine(f: FlowSummaryRecord, live?: LiveFlowActivity): string {
 	const liveBits = live
 		? ` [t${live.turns} · ${formatDuration(Date.now() - (f.stepStartedAt ?? f.updatedAt))} · ${live.summary}]`
 		: "";
-	return `• ${f.flowId} [${humanPhaseLabel(f.phase)}] ${prTag} — ${f.statusLine}${liveBits}${attention}${cost}`;
+	const status = pr && f.phase === "human_review_loop" ? pr.title : humanSummary(f.statusLine);
+	return `• ${prTag} [${humanPhaseLabel(f.phase)}]${attention}${cost} — ${status}${liveBits} (${f.flowId})`;
 }
 
 function formatStatusReport(
@@ -272,13 +279,14 @@ function formatStatusReport(
 	armed: boolean,
 	dbPath: string,
 	liveMap: ReadonlyMap<string, LiveFlowActivity>,
+	getPr?: FlowHostHooks["getPr"],
 ): string {
 	const flows = Object.values(ledger.flows).sort((a, b) => b.updatedAt - a.updatedAt);
 	const active = flows.filter((f) => !TERMINAL_PHASES.has(f.phase));
 	const finished = flows.filter((f) => TERMINAL_PHASES.has(f.phase)).slice(0, 5);
 
 	const lines = [
-		`shepherd flows: ${armed ? "ON (in-process)" : "OFF"} | active: ${active.length} | store: ${dbPath}`,
+		`Shepherd flows: ${armed ? "on (in-process)" : "off"} | active: ${active.length} | store: ${dbPath}`,
 		"",
 	];
 
@@ -288,7 +296,9 @@ function formatStatusReport(
 		lines.push(`Active flows (${active.length}) — tip: run /shepherd watch [id] for live streaming view:`);
 		for (const f of active) {
 			const live = liveMap.get(f.flowId);
-			lines.push(formatFlowLine(f, live));
+			const pr = getPr?.(f);
+			lines.push(formatFlowLine(f, live, pr));
+			if (pr) lines.push(...prDetails(pr, f.phase === "human_review_loop" ? f.statusLine : undefined).map(line => `    ${line}`));
 			if (live?.toolOutputTail) lines.push(`    └─ ${live.toolOutputTail}`);
 			if (f.pendingAttention) {
 				lines.push(`    ⚠ ${f.pendingAttention.summary.replace(/\s+/g, " ").slice(0, 200)}`);
@@ -352,6 +362,7 @@ function padBoxLine(text: string, innerWidth: number, borderColor: (s: string) =
 }
 
 interface WatchSnapshot {
+	pr?: PrSummary;
 	menu?: ActionMenu;
 	flow?: FlowSummaryRecord;
 	live?: LiveFlowActivity;
@@ -400,13 +411,13 @@ export class FlowWatchOverlay implements Component {
 		try {
 			const snap = await this.#loadSnapshot(id);
 			if (this.#disposed || id !== this.#ids[this.#index]) return;
-			if (snap.flow?.phase !== this.#snapshot?.flow?.phase || snap.live?.conversationId !== this.#snapshot?.live?.conversationId ||
+			if (!this.#snapshot || snap.flow?.phase !== this.#snapshot?.flow?.phase || snap.live?.conversationId !== this.#snapshot?.live?.conversationId ||
 				snap.flow?.pendingAttention?.id !== this.#snapshot?.flow?.pendingAttention?.id) {
 				this.#scrollTop = 0;
 				this.#follow = Boolean(snap.live && !snap.flow?.pendingAttention);
 			}
 			this.#snapshot = snap;
-			this.#error = snap.flow ? undefined : "Flow no longer available";
+			this.#error = snap.flow || snap.pr ? undefined : "Flow no longer available";
 		} catch {
 			this.#error = "Refresh failed · r retry";
 		} finally {
@@ -440,7 +451,7 @@ export class FlowWatchOverlay implements Component {
 			this.#done(this.#ids[this.#index]!);
 			return;
 		}
-		if (data === "[" || data === "]") {
+		if (this.#ids.length > 1 && (data === "[" || data === "]")) {
 			this.#index = (this.#index + (data === "[" ? -1 : 1) + this.#ids.length) % this.#ids.length;
 			this.#snapshot = undefined;
 			this.#error = undefined;
@@ -468,7 +479,9 @@ export class FlowWatchOverlay implements Component {
 		const live = snap?.live;
 		const height = Math.floor(this.#tui.terminal.rows * 0.82);
 		const lines: string[] = [];
-		const headerTitle = ` ${this.#index + 1}/${this.#ids.length} ${f?.repo ?? ""}${f?.prNumber ? `#${f.prNumber}` : ""} ${this.#ids[this.#index]} `;
+		const pr = snap?.pr;
+		const headerTitle = pr && !f ? ` ${pr.repo}#${pr.number} · Watched PR · read only ` :
+			` ${this.#index + 1}/${this.#ids.length} ${f?.repo ?? ""}${f?.prNumber ? `#${f.prNumber}` : ""} ${this.#ids[this.#index]} `;
 		const topRuleLen = Math.max(0, w - 2 - visibleWidth(headerTitle));
 		lines.push(
 			border("╭") +
@@ -478,30 +491,61 @@ export class FlowWatchOverlay implements Component {
 
 		const pin = (text: string) => lines.push(padBoxLine(text, inner, border));
 		if (this.#error) pin(t.fg("warning", this.#error));
-		else if (!f || !snap) pin(t.fg("dim", "Loading flow state…"));
+		else if (!snap) pin(t.fg("dim", "Loading…"));
 		else {
-			const attention = f.pendingAttention;
-			const cost = f.totalCostUsd + (live?.liveCostUsd ?? 0);
-			const elapsed = live && f.stepStartedAt ? ` · ${formatDuration(Date.now() - f.stepStartedAt)}` : "";
-			const step = attention?.kind === "ask_coordinator" ? "Agent question" : humanPhaseLabel(f.phase);
-			pin(`${t.fg(attention ? "warning" : "accent", step.toUpperCase())} · $${cost.toFixed(2)}${elapsed} · ${f.title}`);
-			pin(t.fg("dim", `${f.branch} → ${f.baseBranch} · ${f.worktree}`));
-			const costs = formatStepCostBreakdown(f.stepCosts);
 			const body: string[] = [];
-			if (live && !attention) {
-				pin(`Turn ${live.turns} · ${live.state} · ${live.summary}`);
-				if (live.toolOutputTail || live.streamingSnippet) pin(t.fg("dim", live.toolOutputTail || live.streamingSnippet!));
-				if (costs) pin(`Steps: ${costs.replaceAll("_", " ")}`);
-				for (const info of snap.progress) pin(info);
-			} else {
-				body.push(attention?.question ?? attention?.summary ?? f.statusLine, ...snap.progress);
-				if (attention?.draftReply) body.push(t.bold("Staged reply · not posted"), formatGitHubReply(attention.draftReply));
-				if (costs) body.push(`Steps: ${costs.replaceAll("_", " ")}`);
-				if (f.lastSummary && f.lastSummary !== attention?.summary) body.push(t.bold("Summary"), f.lastSummary);
-				if (f.lastDiffStat) body.push(t.bold("Diff stat"), f.lastDiffStat);
+			const heading = (label: string) => t.bold(t.fg("accent", label));
+			const attention = f?.pendingAttention;
+			pin(t.bold(pr?.title || f?.title || ""));
+			if (f) {
+				const cost = f.totalCostUsd + (live?.liveCostUsd ?? 0);
+				const elapsed = live && f.stepStartedAt ? ` · ${formatDuration(Date.now() - f.stepStartedAt)}` : "";
+				const step = attention?.kind === "ask_coordinator" ? "Agent question" : humanPhaseLabel(f.phase);
+				pin(`${t.fg(attention ? "warning" : "accent", step.replace(/^./, c => c.toUpperCase()))} · $${cost.toFixed(2)}${elapsed}`);
+				if (live && !attention) {
+					pin(`Turn ${live.turns} · ${live.state} · ${live.summary}`);
+					if (live.toolOutputTail || live.streamingSnippet) pin(t.fg("muted", live.toolOutputTail || live.streamingSnippet!));
+					if (snap.progress.length) pin(snap.progress.join(" · "));
+				} else if (attention || !pr || f.phase !== "human_review_loop") {
+					body.push(attention?.question ?? attention?.summary ?? f.statusLine);
+				}
+				if (!live || attention) body.push(...snap.progress);
+				if (attention?.draftReply) body.push(heading("Staged reply · not posted"), formatGitHubReply(attention.draftReply));
 			}
-			body.push(t.bold("Recent activity"), ...snap.transcript.map(s => s.startsWith("  <-") ? t.fg("dim", s) : s));
-			if (!snap.transcript.length) body.push(t.fg("dim", "No recorded activity."));
+			if (pr) {
+				body.push(heading(pr.inMergeQueue ? "Merge queue & PR status" : "PR status"));
+				for (const line of prDetails(pr, f?.phase === "human_review_loop" && !attention ? f.statusLine : undefined)) {
+					body.push(line.includes("⚠") || line.startsWith("Failing:") ? t.fg("warning", line) : line);
+				}
+			}
+			if (f) {
+				if (!pr) body.push(`${f.branch} → ${f.baseBranch}`);
+				const costs = formatStepCostBreakdown(f.stepCosts);
+				if (costs) {
+					body.push(heading("Step costs"));
+					let row = "";
+					for (const step of costs.replaceAll("_", " ").split(" · ")) {
+						if (row && visibleWidth(`${row} · ${step}`) > inner) {
+							body.push(row);
+							row = "";
+						}
+						row += `${row ? " · " : ""}${step}`;
+					}
+					body.push(row);
+				}
+				if (f.lastSummary && f.lastSummary !== attention?.summary) body.push(heading("Last agent summary"), humanSummary(f.lastSummary));
+				if (f.lastDiffStat) {
+					const files = f.lastDiffStat.trim().split("\n");
+					const total = /files? changed/.test(files.at(-1)!) ? files.pop() : undefined;
+					body.push(heading(`Diff stat${total ? ` · ${total.trim()}` : ""}`), ...files.map(s => truncateToWidth(s, inner, "…")));
+				}
+				body.push(t.fg("muted", `Worktree: ${f.worktree}`), heading("Recent activity"));
+				for (const line of snap.transcript) {
+					const text = humanSummary(line);
+					if (text) body.push(line.startsWith("  <-") ? t.fg("muted", text) : text);
+				}
+				if (!snap.transcript.length) body.push(t.fg("dim", "No recorded activity."));
+			}
 			const wrapped = body.flatMap(s => wrapTextWithAnsi(s, inner));
 			const available = Math.max(1, height - lines.length - 1);
 			this.#maxScroll = Math.max(0, wrapped.length - available);
@@ -510,7 +554,8 @@ export class FlowWatchOverlay implements Component {
 		}
 
 		const actions = snap?.menu && !this.#error ? "Enter actions · " : "";
-		const footer = ` ${actions}Esc back · [ ] switch · ↑↓ scroll · End ${this.#follow ? "following" : "follow"} · r refresh `;
+		const switchHint = this.#ids.length > 1 ? "[ ] switch · " : "";
+		const footer = ` ${actions}Esc back · ${switchHint}↑↓ scroll${f ? ` · End ${this.#follow ? "following" : "follow"} · r refresh` : ""} `;
 		const botRuleLen = Math.max(0, w - 2 - visibleWidth(footer));
 		lines.push(border("╰") + t.fg("dim", truncateToWidth(footer, w - 2)) + border("─".repeat(botRuleLen) + "╯"));
 		return lines.length > height ? [...lines.slice(0, Math.max(0, height - 1)), lines.at(-1)!] : lines;
@@ -677,7 +722,7 @@ export class FlowController {
 						eng.getLiveFlowActivity(id), eng.inspectRecentConversation(id, 30),
 						flow ? eng.inspectProgress(flow, ownsRunner()) : { progress: [] },
 					]);
-					return { flow, live, transcript, ...details };
+					return { flow, pr: flow && this.#hooks.getPr?.(flow), live, transcript, ...details };
 				};
 				let current = flowId;
 				while (this.#engine === eng) {
@@ -997,7 +1042,7 @@ export class FlowController {
 					if (this.#ctx?.hasUI) this.#ctx.ui.notify(`shepherd: ${msg}`, "warning");
 				},
 				...(this.#hooks.getCiStats ? { getCiStats: this.#hooks.getCiStats } : {}),
-				...(this.#hooks.onCiStatsUpdated ? { onCiStatsUpdated: this.#hooks.onCiStatsUpdated } : {}),
+				onPrPolled: this.#hooks.onPrPolled,
 			},
 		});
 
@@ -1144,7 +1189,7 @@ export class FlowController {
 						};
 					}
 					return {
-						content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live) }],
+						content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live, this.#hooks.getPr) }],
 						details: { armed: this.#armed, count: Object.keys(ledger.flows).length },
 					};
 				} finally {
@@ -1166,7 +1211,7 @@ export class FlowController {
 				};
 			}
 			return {
-				content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live) }],
+				content: [{ type: "text", text: formatStatusReport(ledger, this.#armed, paths.dbPath, this.#live, this.#hooks.getPr) }],
 				details: { armed: this.#armed, count: Object.keys(ledger.flows).length },
 			};
 		}

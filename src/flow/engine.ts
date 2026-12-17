@@ -26,7 +26,7 @@ import {
 	createWriteTool,
 } from "@earendil-works/pi-durable/tools";
 import { obj, opt, str } from "@earendil-works/pi-schema";
-import { prKey, type CiTimingStats } from "../types.ts";
+import { prKey, type CiTimingStats, type PrSummary } from "../types.ts";
 import { loadBotLogins } from "../store.ts";
 import { acquirePidLock, releasePidLock } from "./config.ts";
 import { createGitHubGateway, type GitHubGateway } from "./github.ts";
@@ -53,7 +53,7 @@ export interface EngineCallbacks {
 	onLedgerUpdated?: (ledger: FlowLedgerState) => void;
 	onReportError?: (message: string) => void;
 	getCiStats?: () => CiTimingStats;
-	onCiStatsUpdated?: () => void;
+	onPrPolled?: (pr: PrSummary) => void;
 }
 
 export interface PrFlowEngineOptions {
@@ -767,7 +767,7 @@ export class PrFlowEngine {
 			coordExt,
 			notify,
 			getCiStats: callbacks.getCiStats,
-			onCiStatsUpdated: callbacks.onCiStatsUpdated,
+			onPrPolled: callbacks.onPrPolled,
 			maxConcurrentLocalSteps: options.maxConcurrentLocalSteps,
 			localSlotPollMs: options.localSlotPollMs,
 		});

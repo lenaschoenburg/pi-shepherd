@@ -42,7 +42,8 @@ import {
 	syncWatermarkOnDone,
 } from "./diff.ts";
 import { fetchEpicTopology, selectEpicWatchPrNumbers } from "./epic.ts";
-import { FlowController } from "./flow/controller.ts";
+import { passiveWatches, prDetails, prFacts, recordFlowPr, flowPr, watchedSummary } from "./pr-status.ts";
+import { FlowController, FlowWatchOverlay } from "./flow/controller.ts";
 import { JUMPABLE_PHASES } from "./flow/types.ts";
 import {
 	buildFooterBadge,
@@ -326,6 +327,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	const dispatchedIds = new Set<number>();
 
 	const flowController: FlowController = new FlowController(pi, {
+		getPr: flow => flowPr(store, flow),
 		orderedFlowIds: () => decisionRows(store, flowController.getActiveFlowViews()).flatMap(row => row.flow ? [row.flow.flowId] : []),
 		isWakeReserved: (ctx) => isReservedByAnotherWake(ctx),
 		reserveWake: (ctx) => {
@@ -334,11 +336,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		},
 		onStateChanged: () => {
 			const owned = flowController.getOwnedPrKeys();
-			if (flowController.ownsRunner && store.items.some(i => i.status === "open" && i.kind !== "ci_passed" && owned.has(prKey(i.repo, i.prNumber)))) {
+			const stale = Object.entries(store.watchedPrs).filter(([key, pr]) => pr.flowOnly && !owned.has(key));
+			if (flowController.ownsRunner && (stale.length || store.items.some(i => i.status === "open" && i.kind !== "ci_passed" && owned.has(prKey(i.repo, i.prNumber))))) {
 				store = reloadStoreFromDisk(store);
 				const retired = retireOwnedItems(store, owned, Date.now());
 				for (const id of retired) dispatchedIds.delete(id);
-				if (retired.length) saveStore(store);
+				for (const [key] of stale) if (store.watchedPrs[key]?.flowOnly) delete store.watchedPrs[key];
+				if (retired.length || stale.length) saveStore(store);
 			}
 			renderUI(activeCtx);
 			const workingNow = flowController.getActiveFlowViews().some(isActiveFlowWorking);
@@ -363,7 +367,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			store.ciStats = ensureCiTimingStats(store.ciStats);
 			return store.ciStats;
 		},
-		onCiStatsUpdated: () => {
+		onPrPolled: pr => {
+			recordFlowPr(store, pr, Date.now());
 			saveStore(store);
 		},
 	});
@@ -394,7 +399,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			scheduleNextPoll(generation);
 			if (activeCtx?.hasUI) {
 				activeCtx.ui.notify(
-					armed ? "Shepherd auto-wake ON." : "Shepherd auto-wake OFF (collect only).",
+					armed ? "Shepherd auto-wake on." : "Shepherd auto-wake off (collect only).",
 					"info"
 				);
 			}
@@ -543,7 +548,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const req: NapRequest = {
 				repo: epicConfig?.repo ?? store.defaultRepo ?? null,
 				viewerLogin: store.viewerLogin,
-				watchedPrs: store.watchedPrs,
+				watchedPrs: passiveWatches(store),
 				ignoreChecks,
 				flowPrs: buildFlowPrRefs(),
 				wakeAtMs,
@@ -786,7 +791,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	}
 
 	function nextPollIntervalMs(): number | null {
-		const watched = Object.values(store.watchedPrs);
+		const watched = Object.values(passiveWatches(store));
 		if (watched.length === 0) return null;
 		let base: number;
 		if (hasPendingCiBuffer) base = POLL_FAST_MS;
@@ -961,7 +966,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		const myGen = generation;
 		store = reloadStoreFromDisk(store);
-		const watchedList = Object.values(store.watchedPrs);
+		const watchedList = Object.values(passiveWatches(store));
 		if (watchedList.length === 0) {
 			cachedWorktrees = await discoverWorktrees(exec, projectRoot);
 			renderUI(ctx);
@@ -1149,6 +1154,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		const now = Date.now();
 		const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
+		const botLogins = loadBotLogins(projectRoot);
 		const backfillSnapshots = [];
 		const ciStats = ensureCiTimingStats(store.ciStats);
 		store.ciStats = ciStats;
@@ -1174,7 +1180,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 							ignoreChecks,
 						})
 					: undefined;
-			const mqPos = inMergeQueue ? (snap.mergeQueueEntry?.position ?? existing?.mergeQueuePosition ?? 1) : undefined;
+			const mqPos = inMergeQueue ? snap.mergeQueueEntry?.position : undefined;
 			const mqEnqueuedAt = inMergeQueue
 				? (snap.mergeQueueEntry?.enqueuedAt ?? existing?.mergeQueueEnqueuedAt ?? new Date(now).toISOString())
 				: undefined;
@@ -1189,7 +1195,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					})
 				: undefined;
 
-			if (!existing) {
+			if (!existing || existing.flowOnly) {
 				store.watchedPrs[key] = {
 					repo: snap.repo,
 					number: snap.number,
@@ -1236,6 +1242,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				updated.push(snap.number);
 			}
 
+			Object.assign(store.watchedPrs[key]!, prFacts(snap, classified, { viewerLogin: store.viewerLogin, botLogins, ignoreChecks }));
 			if (options.onGreen) {
 				if (classified.allGreen) {
 					alreadyGreen.push(snap.number);
@@ -1272,8 +1279,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const now = Date.now();
 		for (const n of prNumbers) {
 			const key = prKey(repo, n);
-			if (!store.watchedPrs[key]) continue;
+			const watched = store.watchedPrs[key];
+			if (!watched || watched.flowOnly) continue;
 			delete store.watchedPrs[key];
+			if (flowController.getOwnedPrKeys().has(key)) recordFlowPr(store, watched, watched.lastPolledAt ?? now);
 			removed.push(n);
 			for (const item of store.items) {
 				if (item.repo === repo && item.prNumber === n && item.status !== "done") {
@@ -1355,7 +1364,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 
 		// Catch up immediately on startup/new/resume/reload so backlog reflects everything since last session
-		if (Object.keys(store.watchedPrs).length > 0) {
+		if (Object.keys(passiveWatches(store)).length > 0) {
 			void pollNow(ctx, { silent: true });
 		} else {
 			void discoverWorktrees(exec, projectRoot).then((wts) => {
@@ -1571,7 +1580,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					details: {
 						action: "status",
 						armed,
-						watched: Object.keys(store.watchedPrs).length,
+						watched: Object.keys(passiveWatches(store)).length,
 						open: store.items.filter((i) => i.status === "open").length,
 						needsYou: store.items.filter((i) => i.status === "needs_you").length,
 						activeFlows: flowController.getActiveFlowViews().length,
@@ -1674,8 +1683,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					const flowNote = flowCount > 0 ? ` (${flowCount} active agent flow(s))` : "";
 					messages.push(
 						armed
-							? `Auto-wake is now ON${flowNote} (will process open backlog items and active PR flows in-process).`
-							: "Auto-wake is now OFF (events will collect quietly in the backlog; agent flows checkpointed in SQLite)."
+							? `Auto-wake is now on${flowNote} (will process open backlog items and active PR flows in-process).`
+							: "Auto-wake is now off (events will collect quietly in the backlog; agent flows checkpointed in SQLite)."
 					);
 				}
 
@@ -1691,7 +1700,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					details: {
 						action: "watch",
 						armed,
-						watched: Object.keys(store.watchedPrs).length,
+						watched: Object.keys(passiveWatches(store)).length,
 						open: store.items.filter((i) => i.status === "open").length,
 						needsYou: store.items.filter((i) => i.status === "needs_you").length,
 					},
@@ -1719,7 +1728,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				// Sync watermark for this PR so any replies Pi just posted via `gh` never self-echo
 				const watchedBefore = store.watchedPrs[prKey(item.repo, item.prNumber)];
 				let synced = false;
-				if (watchedBefore) {
+				if (watchedBefore && !watchedBefore.flowOnly) {
 					try {
 						const fetched = await fetchPrSnapshots(exec, item.repo, [item.prNumber], signal);
 						store = reloadStoreFromDisk(store);
@@ -1727,7 +1736,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						const snap = fetched.snapshots[0];
 						const watchedFresh = store.watchedPrs[prKey(item.repo, item.prNumber)];
 						const itemFresh = store.items.find((i) => i.id === params.id) ?? item;
-						if (snap && watchedFresh) {
+						if (snap && watchedFresh && !watchedFresh.flowOnly) {
 							syncWatermarkOnDone(watchedFresh, itemFresh, snap, store.viewerLogin);
 							synced = true;
 							saveStore(store);
@@ -1971,8 +1980,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					const flowNote = flowCount > 0 ? `, ${flowCount} active agent flow(s)` : "";
 					ctx.ui.notify(
 						openCount > 0
-							? `Shepherd ON (${openCount} open item(s)${flowNote} — draining now).`
-							: `Shepherd ON${flowNote ? ` (${flowCount} active agent flow(s))` : " (will wake when new events arrive)"}.`,
+							? `Shepherd on (${openCount} open item(s)${flowNote} — draining now).`
+							: `Shepherd on${flowNote ? ` (${flowCount} active agent flow(s))` : " (will wake when new events arrive)"}.`,
 						"info"
 					);
 				}
@@ -1988,7 +1997,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				await flowController.setRunnerArmed(ctx, false);
 				renderUI(ctx);
 				if (ctx.hasUI) {
-					ctx.ui.notify("Shepherd OFF (backlog collect-only; agent flows checkpointed in SQLite).", "info");
+					ctx.ui.notify("Shepherd off (backlog collect-only; agent flows checkpointed in SQLite).", "info");
 				}
 				return;
 			}
@@ -2105,7 +2114,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					}
 					const res = await subscribePrs(ctx, repo, prs, { backfill });
 					ctx.ui.notify(
-						`Watching ${Object.keys(store.watchedPrs).length} PR(s) (${res.added.length} newly added${res.backfilledCount ? `, ${res.backfilledCount} backfilled` : ""}).`,
+						`Watching ${Object.keys(passiveWatches(store)).length} PR(s) (${res.added.length} newly added${res.backfilledCount ? `, ${res.backfilledCount} backfilled` : ""}).`,
 						"info"
 					);
 				} catch (err) {
@@ -2154,8 +2163,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				store = reloadStoreFromDisk(store);
 				const local = !flowController.managedElsewhere;
 				const rows = decisionRows(store, local ? flowController.getActiveFlowViews() : []);
-				const mode = local ? armed ? "auto-wake ON" : "collect only" : "Flows managed in another session";
-				const nap = loadSentinelHostConfig()?.autoNapIdleMin ? ` · Nap: ${napStatus()}` : "";
+				const mode = local ? armed ? "auto-wake on" : "collect only" : "Flows managed in another session";
+				const nap = ` · Nap: ${loadSentinelHostConfig()?.autoNapIdleMin ? napStatus() : "off"}`;
 				const id = await pickDecision(ctx, `Shepherd · ${mode}${nap}`, rows, selection);
 				if (!id) return;
 				selection.id = id;
@@ -2180,22 +2189,32 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					return;
 				} else if (row?.pr) {
 					const pr = row.pr;
-					await ctx.ui.select(`${pr.repo}#${pr.number} · ${row.label} · ${pr.headRefName} → ${pr.baseRefName}\n${pr.title}\n${pr.url}`, ["Back"]);
+					if (ctx.mode !== "tui") {
+						await ctx.ui.select([`${pr.repo}#${pr.number} · ${pr.title}`, ...prDetails(pr)].join("\n"), ["Back"]);
+					} else {
+						const key = prKey(pr.repo, pr.number);
+						await ctx.ui.custom((tui, theme, _kb, done) => new FlowWatchOverlay(tui, theme, id, [id],
+							async () => {
+								const current = store.watchedPrs[key];
+								return { pr: current && watchedSummary(current), progress: [], transcript: [] };
+							}, done),
+							{ overlay: true, overlayOptions: { width: "88%", maxHeight: "82%" } });
+					}
 				}
 			}
 
-			const watched = Object.values(store.watchedPrs).sort((a, b) => a.number - b.number);
+			const watched = Object.values(passiveWatches(store)).sort((a, b) => a.number - b.number);
 			const choices: Array<{ label: string; run: () => Promise<void> | void }> = [];
 
 			choices.push({
-				label: armed ? "Pause auto-wake (switch to collect only)" : "Turn auto-wake ON (drain backlog & sleep)",
+				label: armed ? "Pause auto-wake (switch to collect only)" : "Turn auto-wake on (drain backlog & sleep)",
 				run: async () => {
 					if (!(await toggleRunner(ctx))) return;
 					persistArmedMode();
 					renderUI(ctx);
 					scheduleNextPoll(generation);
 					ctx.ui.notify(
-						armed ? "Shepherd auto-wake ON." : "Shepherd auto-wake OFF (collect only).",
+						armed ? "Shepherd auto-wake on." : "Shepherd auto-wake off (collect only).",
 						"info"
 					);
 					if (armed && ctx.isIdle()) {
@@ -2223,7 +2242,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					}
 					const res = await subscribePrs(ctx, repo, prs);
 					ctx.ui.notify(
-						`Watching ${Object.keys(store.watchedPrs).length} PR(s) (${res.added.length} newly added).`,
+						`Watching ${Object.keys(passiveWatches(store)).length} PR(s) (${res.added.length} newly added).`,
 						"info"
 					);
 				},
@@ -2290,7 +2309,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				});
 			}
 
-			const title = `Shepherd (${watched.length} PRs · ${armed ? "auto-wake ON" : "collect only"})`;
+			const title = `Shepherd (${watched.length} PRs · ${armed ? "auto-wake on" : "collect only"})`;
 			const picked = await ctx.ui.select(
 				title,
 				choices.map((c) => c.label)

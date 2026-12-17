@@ -12,7 +12,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { classifyChecks, isCheckPending } from "./checks.ts";
+import { classifyChecks, isCheckPending, type ClassifyChecksOptions } from "./checks.ts";
 import type {
 	ActiveEtaPrediction,
 	CheckItemSnapshot,
@@ -715,6 +715,17 @@ function lookupTypicalMqBuildMs(stats: CiTimingStats): number | undefined {
 	return maxPrWf > 0 ? maxPrWf : undefined;
 }
 
+/** A failing entry matters even on a cold queue with no ETA yet. */
+export function firstFailingPeer(entry: MergeQueueEntrySnapshot | undefined, options: ClassifyChecksOptions): number | undefined {
+	if (!entry?.peers) return;
+	let first: number | undefined;
+	for (const peer of entry.peers) {
+		if (peer.position < 1 || peer.position >= (first ?? entry.position)) continue;
+		if (peer.state?.toUpperCase() === "UNMERGEABLE" || classifyChecks(peer.checks, options).failures.length) first = peer.position;
+	}
+	return first;
+}
+
 /**
  * Estimate remaining time until merge for a PR currently in GitHub's Merge Queue
  * using a real speculative-group model (NO blind trust of GitHub's linear `+4.6m/slot` estimate!):
@@ -775,24 +786,7 @@ export function estimateMergeQueueEta(
 	).length;
 	const concurrency = Math.max(1, activeSpeculativeCount);
 
-	// Check if any entry ahead of us is already failing (early warning of a likely queue reset!)
-	let aheadFailingPosition: number | undefined;
-	for (let p = 1; p < position; p++) {
-		const peer = peersByPos.get(p);
-		if (!peer) continue;
-		const pState = (peer.state ?? "").toUpperCase();
-		if (pState === "UNMERGEABLE") {
-			aheadFailingPosition = p;
-			break;
-		}
-		if (peer.checks.length > 0) {
-			const cls = classifyChecks(peer.checks, { baseRefName: baseBranch, ignoreChecks, isStacked: options.isStacked });
-			if (cls.failures.length > 0) {
-				aheadFailingPosition = p;
-				break;
-			}
-		}
-	}
+	const aheadFailingPosition = firstFailingPeer(entry, { baseRefName: baseBranch, ignoreChecks, isStacked: options.isStacked });
 
 	// Estimate each entry's own speculative checks remaining time
 	const ownEtaByPos = new Map<number, EtaEstimate>();

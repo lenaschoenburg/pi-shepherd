@@ -3,8 +3,9 @@
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { formatEta, formatEtaCalibrationSummary } from "./ci-eta.ts";
-import { decisionSummary, type DecisionRow } from "./decisions.ts";
+import { passiveWatches, prDetails, watchedSummary } from "./pr-status.ts";
+import { formatEtaCalibrationSummary } from "./ci-eta.ts";
+import { decisionHint, decisionSummary, type DecisionRow } from "./decisions.ts";
 import { formatRelativeDuration } from "./sentinel/types.ts";
 import { resolveWorktreeForBranch } from "./diff.ts";
 import type { BacklogItem, WatchStore, WorktreeInfo, WorktreeResolution } from "./types.ts";
@@ -27,10 +28,11 @@ export function formatNapState(timer: NapTimer | undefined, blocked?: string, no
 export function formatDecisionReport(rows: DecisionRow[]): string {
 	const lines = [decisionSummary(rows)];
 	for (const row of rows) {
-		if (row.tier >= 2) break;
+		if (row.tier >= 2 && !row.pr?.inMergeQueue) continue;
 		const tag = row.flow?.repo ?? row.item?.repo ?? row.pr?.repo ?? "";
 		const staged = row.item?.draftReply || row.flow?.hasDraftReply ? " · draft not posted" : "";
-		lines.push(`- ${tag}${row.tag} · ${row.label}${staged} · ${row.title.replace(/\s+/g, " ")}`);
+		const hint = decisionHint(row);
+		lines.push(`- ${tag}${row.tag} · ${row.label}${staged}${hint ? ` · ${hint}` : ""} · ${row.title.replace(/\s+/g, " ")}`);
 	}
 	return lines.join("\n");
 }
@@ -200,13 +202,13 @@ export function formatStatusReport(
 	dispatchedIds: ReadonlySet<number>,
 	options: { includeDone?: boolean } = {}
 ): string {
-	const watchedList = Object.values(store.watchedPrs).sort((a, b) => a.number - b.number);
+	const watchedList = Object.values(passiveWatches(store)).sort((a, b) => a.number - b.number);
 	const needsYou = store.items.filter((i) => i.status === "needs_you");
 	const open = store.items.filter((i) => i.status === "open");
 	const done = store.items.filter((i) => i.status === "done").slice(-10);
 
 	const lines: string[] = [
-		`Shepherd: ${armed ? "AUTO-WAKE ON" : "AUTO-WAKE OFF (collect only)"} · ${watchedList.length} PR(s) watched · ${open.length} open · ${needsYou.length} needs you`,
+		`Shepherd: ${armed ? "auto-wake on" : "auto-wake off (collect only)"} · ${watchedList.length} PR(s) watched · ${open.length} open · ${needsYou.length} needs you`,
 	];
 
 	if (watchedList.length > 0) {
@@ -224,21 +226,8 @@ export function formatStatusReport(
 			const greenTag = pr.onGreen
 				? ` [onGreen${typeof pr.onGreen === "string" ? `: ${pr.onGreen}` : ""}]`
 				: "";
-			const draftTag = pr.isDraft ? " [draft]" : "";
-			const mqPos = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
-			const mqEta = pr.mergeQueueEta ? ` ${formatEta(pr.mergeQueueEta)}` : "";
-			const mqAheadWarn =
-				pr.mergeQueueEta?.aheadFailingPosition !== undefined
-					? ` ⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing`
-					: "";
-			const queueTag = pr.inMergeQueue ? ` [merge queue${mqPos}${mqEta}${mqAheadWarn}]` : "";
-			const ciEtaPart = pr.ciEta
-				? `${formatEta(pr.ciEta)}${pr.ciEta.bottleneck ? ` · ${pr.ciEta.bottleneck}` : ""}`
-				: "pending";
-			const pendingTag = pr.lastRollupPending && !pr.inMergeQueue ? ` [CI ${ciEtaPart}]` : "";
-			lines.push(
-				`- ${pr.repo}#${pr.number}${draftTag}${queueTag}${pendingTag}${greenTag} (${pr.headRefName} -> ${pr.baseRefName})${wtTag} — ${pr.title}`
-			);
+			lines.push(`- ${pr.repo}#${pr.number}${greenTag} — ${pr.title}${wtTag}`,
+				...prDetails(watchedSummary(pr)).map(line => `    ${line}`));
 		}
 	} else {
 		lines.push("", "No PRs watched yet. Use `shepherd({ action: \"watch\", epic: true })` or `/shepherd`.");
@@ -309,7 +298,7 @@ export function buildFooterBadge(
 	activeFlowCount = 0,
 	parkedFlowCount = 0
 ): string | undefined {
-	const watchedCount = Object.keys(store.watchedPrs).length;
+	const watchedCount = Object.keys(passiveWatches(store)).length;
 	const openCount = store.items.filter((i) => i.status === "open").length;
 	const needsYouCount = store.items.filter((i) => i.status === "needs_you").length;
 
@@ -356,7 +345,7 @@ export function buildWidgetLines(
 	dispatchedIds: ReadonlySet<number>,
 	theme: Theme
 ): string[] {
-	const watchedCount = Object.keys(store.watchedPrs).length;
+	const watchedCount = Object.keys(passiveWatches(store)).length;
 	const needsYou = store.items.filter((i) => i.status === "needs_you");
 	const open = store.items.filter((i) => i.status === "open");
 

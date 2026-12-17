@@ -189,6 +189,8 @@ export interface PrSnapshot {
 	mergeStateStatus: string;
 	reviewDecision?: string | null;
 	isInMergeQueue?: boolean;
+	requestedReviewers?: string[];
+	mergeable?: string;
 	mergeQueueEntry?: MergeQueueEntrySnapshot;
 	reviews: ReviewSnapshot[];
 	reviewThreads: ReviewThreadSnapshot[];
@@ -197,6 +199,7 @@ export interface PrSnapshot {
 	rollupState?: string;
 	/** True when check pagination hit its page cap before exhausting all contexts. */
 	checksTruncated?: boolean;
+	checksPartial?: boolean;
 	checks: CheckItemSnapshot[];
 }
 
@@ -237,6 +240,19 @@ export interface PrSummary {
 	authorLogin?: string;
 	reviewDecision?: string | null;
 	checkState: CheckState;
+	headRefOid?: string;
+	mergeable?: string;
+	approvers?: string[];
+	requestedReviewers?: string[];
+	unresolvedHumanThreads?: number;
+	passedCount?: number;
+	pendingCount?: number;
+	failedCheckNames?: string[];
+	pendingCheck?: string;
+	checksPartial?: boolean;
+	mergeQueueState?: string;
+	aheadFailingPosition?: number;
+	mergeQueuePeers?: string[];
 	inMergeQueue?: boolean;
 	mergeQueuePosition?: number;
 	mergeQueueEnqueuedAt?: string;
@@ -248,6 +264,8 @@ export interface PrSummary {
 }
 
 export interface WatchedPr extends PrSummary {
+	/** Cached by a delivery runner, not subscribed to passive polling or Sentinel. */
+	flowOnly?: true;
 	addedAt: number;
 	lastPolledAt?: number;
 	lastRollupPending?: boolean;

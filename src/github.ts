@@ -47,6 +47,8 @@ fragment PrFields on PullRequest {
   headRefOid
   mergeStateStatus
   reviewDecision
+  mergeable
+  reviewRequests(first: 25) { nodes { requestedReviewer { ... on User { login } } } }
   isInMergeQueue
   mergeQueueEntry {
     position
@@ -210,6 +212,8 @@ interface RawPrNode {
 	headRefOid?: string;
 	mergeStateStatus?: string;
 	reviewDecision?: string | null;
+	mergeable?: string;
+	reviewRequests?: { nodes?: Array<{ requestedReviewer?: { login?: string } | null }> };
 	isInMergeQueue?: boolean;
 	mergeQueueEntry?: RawMergeQueueEntry | null;
 	reviews?: {
@@ -680,6 +684,9 @@ ${PR_FIELDS_FRAGMENT}`;
 				headRefOid: headOid,
 				mergeStateStatus: raw.mergeStateStatus ?? "UNKNOWN",
 				reviewDecision: raw.reviewDecision ?? null,
+				mergeable: raw.mergeable,
+				requestedReviewers: raw.reviewRequests?.nodes?.flatMap(n => n.requestedReviewer?.login ?? []),
+				checksPartial: page1CleanGreen && Boolean(rollup?.contexts?.pageInfo?.hasNextPage),
 				isInMergeQueue: Boolean(raw.isInMergeQueue || mergeQueueEntry),
 				...(mergeQueueEntry ? { mergeQueueEntry } : {}),
 				reviews,

@@ -13,7 +13,8 @@ import { formatGitHubReply } from "../src/flow/github.ts";
 import { ControlSignal, GateDecisionSignal, type FlowSummaryRecord, type HumanFeedbackItem, type PRDeliveryCheckpoint } from "../src/flow/types.ts";
 import { SidebarController, WorkSidebarPanel } from "../src/sidebar.ts";
 import { createEmptyStore } from "../src/store.ts";
-import { prKey } from "../src/types.ts";
+import { prKey, type PrSummary } from "../src/types.ts";
+import { flowPr, passiveWatches, recordFlowPr } from "../src/pr-status.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 
 const theme = {
@@ -23,7 +24,7 @@ const theme = {
 const tui = { terminal: { columns: 105, rows: 36 }, requestRender() {} } as TUI;
 const title = "🔎 長い見出し e\u0301 ".repeat(30);
 const plain = (lines: readonly string[]) => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
-const widths = [80, 105, 160];
+const widths = [80, 105, 110, 150, 160];
 
 test("inbox collapses quiet rows and restores by identity rather than position", () => {
 	const rows = decisionRows(createEmptyStore("/tmp"), flows);
@@ -31,7 +32,7 @@ test("inbox collapses quiet rows and restores by identity rather than position",
 	const pick = (id?: string, expanded = false) => inbox(tui, theme, "Shepherd", rows, { id, expanded }, value => { selected = value; });
 	const menu = pick();
 	const text = plain(menu.render(80));
-	assert.match(text, /NEEDS YOU \(2\).*MERGE CANDIDATES \(1\).*WORKING \/ WAITING \(2\).*Waiting for human review \(5\)/s);
+	assert.match(text, /Needs you \(2\).*Merge candidates \(1\).*Working \/ waiting \(2\).*Waiting for human review \(5\)/s);
 	assert.doesNotMatch(text, /#6/);
 	menu.handleInput("j");
 	menu.handleInput("\r");
@@ -278,7 +279,7 @@ test("ten decisions: gates before approval and CI; widget hides quiet work and r
 	assert.deepEqual(priority({ ...flows[0]!, ciWaitAttempt: 2 }), { tier: 2, label: "CI wait 2/3" });
 	assert.deepEqual(rows.map(r => r.tier), [0, 0, 1, 2, 2, 3, 3, 3, 3, 3]);
 	const status = formatDecisionReport(rows);
-	assert.match(status, /^NEEDS YOU: 2 · MERGE CANDIDATES: 1.*#1 · Ready.*#3 · Approved/s);
+	assert.match(status, /^Needs you: 2 · Merge candidates: 1.*#1 · Ready.*#3 · Approved/s);
 	assert.doesNotMatch(status, /#6/);
 	for (const width of widths) {
 		const lines = compactWidget(rows, width, false, theme);
@@ -290,6 +291,61 @@ test("ten decisions: gates before approval and CI; widget hides quiet work and r
 	store.items.push({ status: "needs_you", prNumber: 1, id: 42 } as typeof store.items[number]);
 	assert.match(plain(compactWidget(decisionRows(store, []), 80, false, theme)), /1 parked/);
 	assert.deepEqual(compactWidget(decisionRows(store, []), 80, true, theme), []);
+});
+
+test("one PR card for flow and watch, live queue countdown and safe legacy fallback", async () => {
+	const store = createEmptyStore("/tmp");
+	const flow = { ...record(6), reviewState: "queued" as const, statusLine: "in merge queue · ~13m → merge",
+		lastSummary: "Fixed tests\nBOT_FIX_VERDICT: FIXED", lastDiffStat: "test.ts | 1 +\n".repeat(40) + "40 files changed" };
+	const activeFlows = buildActiveFlowViews({ flows: { [flow.flowId]: flow }, pendingNotifications: [] }, new Map());
+	const rows = () => decisionRows(store, activeFlows);
+	assert.match(plain(compactWidget(rows(), 80, true, theme)), /In queue · ~13m/);
+	const pr: PrSummary = { repo: flow.repo, number: 6, title, url: "https://example.org/6", headRefName: "feature",
+		baseRefName: "main", headRefOid: "abcdef0123456", isDraft: false, reviewDecision: "APPROVED",
+		inMergeQueue: true, mergeQueuePosition: 4, mergeQueueState: "AWAITING_CHECKS",
+		mergeQueueEta: { etaAt: Date.now() + 24 * 60_000, confidence: "observed", aheadFailingPosition: 2 },
+		checkState: "green", passedCount: 12, pendingCount: 0, approvers: ["reviewer"], requestedReviewers: ["other"],
+		unresolvedHumanThreads: 1, mergeable: "MERGEABLE" };
+	recordFlowPr(store, pr, Date.now());
+	assert.deepEqual(passiveWatches(store), {});
+	assert.equal(rows().length, 1);
+	assert.match(formatDecisionReport(rows()), /Queue #4 · ~24m · ⚠ #2 failing/);
+	const view = () => buildWorkspaceView({ epicCfg: null, store, armed: true, polling: false, epicLoading: false,
+		dispatchedIds: new Set(), activeFlows });
+	const panel = new WorkSidebarPanel(tui, theme, view, () => "stacks", () => {});
+	const menu = inbox(tui, theme, "Shepherd", rows(), { expanded: false }, () => {});
+	for (const width of widths) {
+		for (const lines of [menu.render(width), compactWidget(rows(), width, true, theme), panel.render(Math.max(42, Math.floor(width * .36)))]) {
+			assert.ok(lines.every(line => visibleWidth(line) <= width));
+			assert.match(plain(lines), /#4.*~24m.*⚠ #2 failing/);
+		}
+	}
+	for (const attached of [true, false]) {
+		const overlay = new FlowWatchOverlay(tui, theme, "test", ["test"], async () => ({
+			flow: attached ? flow : undefined, pr: flowPr(store, flow), transcript: [], progress: [],
+		}), () => assert.fail("no actions"));
+		try {
+			await Promise.resolve();
+			overlay.handleInput("\r");
+			for (const width of widths) {
+				const lines = overlay.render(width);
+				assert.ok(lines.every(line => visibleWidth(line) <= width));
+				const text = plain(lines);
+				assert.match(text, /Merge queue & PR status.*Queue #4.*Awaiting checks.*12 passed.*Approved by @reviewer.*Requested: @other.*1 unresolved human thread.*feature → main · abcdef0123.*https:\/\/example.org\/6/s);
+				assert.doesNotMatch(text, /VERDICT|Enter actions|~13m/);
+				assert.match(text, attached ? /Fixed tests.*40 files changed/s : /read only/);
+			}
+		} finally { overlay.dispose(); }
+	}
+	const tracked = store.watchedPrs[prKey(flow.repo, 6)]!;
+	tracked.mergeQueueEta!.etaAt = 0;
+	assert.match(plain(menu.render(105)), /overdue/);
+	delete tracked.flowOnly;
+	tracked.onGreen = "one-shot";
+	recordFlowPr(store, { ...pr, inMergeQueue: false, mergeQueueEta: undefined, mergeQueuePosition: undefined }, Date.now());
+	assert.equal(passiveWatches(store)[prKey(flow.repo, 6)]!.onGreen, "one-shot");
+	assert.equal(rows().length, 1);
+	assert.equal(rows()[0]!.label, "Approved");
 });
 
 test("a flow-only sidebar follows terminal resizes; a narrow toggle explains the fallback", async () => {
@@ -365,7 +421,7 @@ test("sidebar fits ANSI, emoji, CJK and combining titles; keeps identifiers and 
 	const view = () => buildWorkspaceView({ epicCfg: null, store, armed: true, polling: false, epicLoading: false,
 		dispatchedIds: new Set(), activeFlows: flows });
 	const panel = new WorkSidebarPanel(tui, theme, view, () => "stacks", () => {});
-	assert.match(plain(panel.render(42)), /#1 READY/);
+	assert.match(plain(panel.render(42)), /#1 Ready/);
 	for (const f of records) {
 		const n = f.prNumber!;
 		store.watchedPrs[prKey(f.repo, n)] = { repo: f.repo, number: n, title, url: "https://example.org", isDraft: n < 3,
@@ -376,9 +432,9 @@ test("sidebar fits ANSI, emoji, CJK and combining titles; keeps identifiers and 
 		const lines = panel.render(width);
 		assert.ok(lines.every(l => visibleWidth(l) === width));
 		assert.ok(!lines.join("").includes("\x1b]8"));
-		assert.match(plain(lines), /#1 .*READY/);
-		assert.match(plain(lines), /#3 .*APPROVED/);
-		assert.match(plain(lines), /#10 .*CONFLICT/);
+		assert.match(plain(lines), /#1 .*Ready/);
+		assert.match(plain(lines), /#3 .*Approved/);
+		assert.match(plain(lines), /#10 .*Conflict/);
 		assert.equal(lines.filter(l => l.includes("#6")).length, 1);
 	}
 	const pr = store.watchedPrs[prKey("org/repo", 3)]!;
