@@ -3330,4 +3330,205 @@ describe("prompt & config papercut guards", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("ignores bot reviews/comments in human_review_loop, enforces scope guardrails, and caps consecutive unattended human_fix rounds", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-human-bot-guard-"));
+		const dbPath = path.join(tmpDir, "flow.sqlite");
+		const promptsSeen: string[] = [];
+		const { faux, models } = makeModelsWithFaux();
+		faux.setResponses([
+			(ctx) => {
+				const text = ctx.messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+				promptsSeen.push(text);
+				return fauxAssistantMessage([fauxText("Applied author comment.")]);
+			},
+			(ctx) => {
+				const text = ctx.messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+				promptsSeen.push(text);
+				return fauxAssistantMessage([fauxText("Applied second author comment.")]);
+			},
+		]);
+
+		// Verify scope guardrails in both bot_fix and human_fix prompts
+		const botPrompt = buildBotFixPrompt({
+			input: makeInput(tmpDir, { projectRoot: tmpDir }),
+			prNumber: 73684,
+			failedChecks: [],
+			botFeedback: [],
+			round: 1,
+		});
+		assert.match(botPrompt, /Stay within the PR's scope/);
+		assert.match(botPrompt, /ask_coordinator/);
+		const humanPrompt = buildHumanFixPrompt({
+			input: makeInput(tmpDir, { projectRoot: tmpDir }),
+			prNumber: 73684,
+			reason: "1 author comment(s)",
+		});
+		assert.match(humanPrompt, /Stay strictly within the PR's scope/);
+		assert.match(humanPrompt, /ask_coordinator/);
+
+		let pollNum = 0;
+		const baseSnap: PrSnapshot = {
+			number: 73684,
+			id: "PR_73684",
+			url: "https://github.com/org/repo/pull/73684",
+			title: "feat: confirm backup timestamp",
+			state: "OPEN",
+			isDraft: false,
+			headRefName: "feat/confirm-ts",
+			baseRefName: "main",
+			headRefOid: "754e960605900000000000000000000000000000",
+			mergeable: "MERGEABLE",
+			reviewDecision: "REVIEW_REQUIRED",
+			inMergeQueue: false,
+			author: "lenaschoenburg",
+			requestedReviewers: ["nicpuppa"],
+			checks: [{ name: "CI", status: "COMPLETED", conclusion: "SUCCESS" }],
+			reviews: [
+				{
+					id: "PRR_copilot_ready",
+					author: "copilot-pull-request-reviewer",
+					actorKind: "bot",
+					state: "COMMENTED",
+					body: "Consider inventing _v2_ Elasticsearch indices and a new SBE field.",
+					commitOid: "754e960605900000000000000000000000000000",
+				},
+			],
+			threads: [
+				{
+					id: "PRRT_copilot_1",
+					isResolved: false,
+					isOutdated: false,
+					path: "zeebe/protocol/cluster-management-protocol.xml",
+					line: 42,
+					comments: [
+						{
+							id: "PRRC_copilot_1",
+							databaseId: 9001,
+							author: "copilot-pull-request-reviewer",
+							actorKind: "bot",
+							body: "Add a new wire field here.",
+							createdAt: "2026-12-17T10:12:00Z",
+						},
+					],
+				},
+				{
+					id: "PRRT_bot_self_echo",
+					isResolved: false,
+					isOutdated: false,
+					path: "zeebe/restore/RestorePointResolver.java",
+					line: 10,
+					comments: [
+						{
+							id: "PRRC_bot_root",
+							databaseId: 9002,
+							author: "copilot-pull-request-reviewer",
+							actorKind: "bot",
+							body: "Speculative edge case.",
+							createdAt: "2026-12-17T10:12:00Z",
+						},
+						{
+							id: "PRRC_self_reply_on_bot",
+							databaseId: 9003,
+							author: "lenaschoenburg",
+							actorKind: "self",
+							body: "Declined — out of scope.",
+							createdAt: "2026-12-17T10:13:00Z",
+						},
+					],
+				},
+			],
+			issueComments: [
+				{
+					id: "IC_pit_bot",
+					databaseId: 9004,
+					author: "github-actions[bot]",
+					actorKind: "bot",
+					body: "PIT Mutation Testing Report: 3 surviving mutations.",
+					createdAt: "2026-12-17T10:15:00Z",
+				},
+			],
+		};
+
+		const gateway: GitHubGateway = {
+			async pushBranch() {},
+			async getHeadSha() { return baseSnap.headRefOid; },
+			async getDiffStat() { return "1 file changed"; },
+			async getCommitLog() { return "754e960 feat: confirm backup timestamp"; },
+			async openDraftPr() { return { number: 73684, url: baseSnap.url, nodeId: "PR_73684", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				pollNum++;
+				// Polls 1-2: ONLY bot reviews/threads/comments + self reply on bot thread -> must NOT run human_fix!
+				if (pollNum <= 2) return baseSnap;
+				// Polls 3+: consecutive failing CI + new author self-comments (cap maxBotFixRounds=2 -> 3rd round must park!)
+				return {
+					...baseSnap,
+					checks: [{ name: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
+					headRefOid: `sha${pollNum}000000000000000000000000000000000000`,
+					issueComments: [
+						...baseSnap.issueComments,
+						{
+							id: `IC_self_${pollNum}`,
+							databaseId: 9100 + pollNum,
+							author: "lenaschoenburg",
+							actorKind: "self",
+							body: `Please tweak step ${pollNum}`,
+							createdAt: "2026-12-17T10:20:00Z",
+						},
+					],
+				};
+			},
+			async requestCopilotReview() {},
+			async markPrReady() { return { notes: [] }; },
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "human-bot-guard",
+					projectRoot: tmpDir,
+					startPhase: "human_review_loop",
+					prNumber: 73684,
+					maxBotFixRounds: 2,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+				}),
+			);
+
+			// Wait until circuit-breaker parks after 2 unattended human_fix rounds (3rd consecutive trigger parks!)
+			await waitForCondition(async () => {
+				const l = await eng!.snapshotLedger();
+				return l.flows["human-bot-guard"]?.phase === "awaiting_human_decision";
+			}, 5_000);
+
+			// Exactly 2 human_fix LLM calls ran (for the author/CI triggers), NEVER for Copilot/PIT bot comments!
+			assert.equal(promptsSeen.length, 2);
+			for (const p of promptsSeen) {
+				assert.ok(!p.includes("copilot-pull-request-reviewer"), "Copilot feedback must never reach human_fix");
+				assert.ok(!p.includes("PIT Mutation Testing"), "PIT bot comment must never reach human_fix");
+				assert.ok(!p.includes("Declined — out of scope"), "Self reply on bot thread must not self-echo");
+			}
+			const ledger = await eng.snapshotLedger();
+			assert.equal(ledger.flows["human-bot-guard"]?.pendingAttention?.kind, "stuck_or_failed");
+			assert.match(ledger.flows["human-bot-guard"]?.statusLine ?? "", /auto-fix cap \(2\) reached/);
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

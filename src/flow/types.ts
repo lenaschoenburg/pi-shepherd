@@ -336,6 +336,8 @@ export type PRDeliveryCheckpoint = {
 	prNodeId?: string;
 	reviewRound: number;
 	botFixRound: number;
+	/** Consecutive unattended auto-fix rounds in `human_review_loop` before parking (reset on quiet green poll or explicit Coordinator action). */
+	humanAutoFixRounds?: number;
 	lastSummary?: string;
 	lastReviewFeedback?: string;
 	lastDiffStat?: string;

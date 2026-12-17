@@ -205,10 +205,12 @@ export function buildBotFixPrompt(params: {
 		}
 	}
 
+	const cleanBase = params.input.baseBranch.replace(/^origin\//, "");
 	sections.push(
 		"",
 		"## Instructions",
 		"- Inspect CI logs (`gh run view --job <id> --log-failed` if needed) and evaluate each bot finding critically (apply `ponytail`: fix real bugs/valid points; politely explain & decline false positives or over-engineering).",
+		`- **Stay within the PR's scope:** Inspect \`git diff --stat origin/${cleanBase}...HEAD\` before editing. Never expand scope to new modules, wire/protocol schemas, index templates, or broad architectural refactors to satisfy a speculative bot suggestion — politely decline out-of-scope bot suggestions, or call \`ask_coordinator\` if you find a genuine correctness bug that requires widening scope.`,
 		"- If a failing check is clearly an unrelated infrastructure/timeout/main-branch flake with no code change needed:",
 		"  - Re-run the failed workflow jobs once (`gh run rerun <run-id> --failed --repo " +
 			params.input.repo +
@@ -319,6 +321,7 @@ export function buildHumanFixPrompt(params: {
 		"",
 		"## Instructions",
 		commitRule,
+		`- **Stay strictly within the PR's scope:** Inspect \`git diff --stat origin/${cleanBase}...HEAD\` before editing. Never invent new schemas/protocol fields, index templates, new modules, or broad refactors on a PR under review — if addressing a failure or comment appears to require expanding scope beyond the PR's existing design, stop and call \`ask_coordinator\` instead of implementing it.`,
 		...(params.failedChecks?.length
 			? [
 					"- If a failing CI check is clearly an unrelated infrastructure/test flake with no code change needed, re-run the failed jobs (`gh run rerun <run-id> --failed --repo " +

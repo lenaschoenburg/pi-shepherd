@@ -608,13 +608,14 @@ function collectNewBotFeedback(snapshot: PrSnapshot, watermark: BotWatermark): H
 function collectNewHumanAndSelfFeedback(
 	snapshot: PrSnapshot,
 	watermark: BotWatermark,
-): { human: HumanFeedbackItem[]; selfOrBot: HumanFeedbackItem[] } {
+): { human: HumanFeedbackItem[]; self: HumanFeedbackItem[]; bot: HumanFeedbackItem[] } {
 	const seenComments = new Set(watermark.seenCommentIds);
 	const seenIssue = new Set(watermark.seenIssueCommentIds);
 	const seenReviews = new Set(watermark.seenReviewIds);
 
 	const human: HumanFeedbackItem[] = [];
-	const selfOrBot: HumanFeedbackItem[] = [];
+	const self: HumanFeedbackItem[] = [];
+	const bot: HumanFeedbackItem[] = [];
 
 	for (const thread of snapshot.threads) {
 		if (thread.isResolved || thread.isOutdated) continue;
@@ -630,8 +631,16 @@ function collectNewHumanAndSelfFeedback(
 			commentId: last.databaseId,
 			threadId: thread.id,
 		};
-		if (last.actorKind === "human") human.push(item);
-		else selfOrBot.push(item);
+		if (last.actorKind === "human") {
+			human.push(item);
+		} else if (last.actorKind === "self") {
+			// Skip self replies inside unresolved bot-authored threads (e.g. REST reply before resolve)
+			// so Pi's own bot replies never self-echo as author instructions.
+			if (thread.comments[0]?.actorKind === "bot") bot.push(item);
+			else self.push(item);
+		} else {
+			bot.push(item);
+		}
 	}
 
 	for (const review of snapshot.reviews) {
@@ -646,7 +655,8 @@ function collectNewHumanAndSelfFeedback(
 			reviewState: review.state,
 		};
 		if (review.actorKind === "human") human.push(item);
-		else if (review.actorKind === "self") selfOrBot.push(item);
+		else if (review.actorKind === "self") self.push(item);
+		else bot.push(item);
 	}
 
 	for (const c of snapshot.issueComments) {
@@ -659,10 +669,11 @@ function collectNewHumanAndSelfFeedback(
 			commentId: c.databaseId,
 		};
 		if (c.actorKind === "human") human.push(item);
-		else selfOrBot.push(item);
+		else if (c.actorKind === "self") self.push(item);
+		else bot.push(item);
 	}
 
-	return { human, selfOrBot };
+	return { human, self, bot };
 }
 
 function markItemsSeen(watermark: BotWatermark, items: readonly HumanFeedbackItem[]): BotWatermark {
@@ -1056,6 +1067,7 @@ export function createPRDeliveryTask(params: {
 				seq: nextSeq,
 				...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
 				...(resetBotFixLoop ? { botFixRound: 0 } : {}),
+				humanAutoFixRounds: undefined,
 				...(target === "open_draft" ? { prDescription: undefined } : {}),
 				...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 				...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
@@ -2676,7 +2688,13 @@ export function createPRDeliveryTask(params: {
 						: {}),
 				};
 
-				const { human, selfOrBot } = collectNewHumanAndSelfFeedback(snapshot, wm);
+				const { human, self, bot } = collectNewHumanAndSelfFeedback(snapshot, wm);
+				// Once a PR is Ready for Review (`human_review_loop`), bot reviews/comments (late Copilot
+				// re-reviews, PIT/coverage/preview bots, etc.) are marked seen and NEVER auto-dispatch
+				// `human_fix` or push commits onto a human-reviewed PR.
+				if (bot.length > 0) {
+					wm = markItemsSeen(wm, bot);
+				}
 				const activeFailedWfSiblings =
 					checks.state === "failure"
 						? countActiveSiblingsInFailedWorkflows(snapshot.checks, checks.failedChecks, {
@@ -2692,9 +2710,10 @@ export function createPRDeliveryTask(params: {
 				const hasConflict =
 					snapshot.mergeable === "CONFLICTING" && wm.conflictNotifiedForSha !== snapshot.headRefOid;
 
-				// 1. Auto-handle CI failure, merge conflict, merge-queue ejection, or author/bot comment
-				if (hasNewCiFailure || hasConflict || mqEjected || selfOrBot.length > 0) {
-					wm = markItemsSeen(wm, selfOrBot);
+				// 1. Auto-handle CI failure, merge conflict, merge-queue ejection, or author (`self`) comment
+				//    (bounded by a circuit-breaker so an unattended loop cannot churn commits on a Ready PR).
+				if (hasNewCiFailure || hasConflict || mqEjected || self.length > 0) {
+					wm = markItemsSeen(wm, self);
 					if (hasNewCiFailure) wm.seenFailedSha = snapshot.headRefOid;
 					if (hasConflict) wm.conflictNotifiedForSha = snapshot.headRefOid;
 
@@ -2702,15 +2721,41 @@ export function createPRDeliveryTask(params: {
 						hasNewCiFailure ? "CI failure" : "",
 						hasConflict ? "merge conflict" : "",
 						mqEjected ? "merge-queue ejection" : "",
-						selfOrBot.length ? `${selfOrBot.length} author/bot comment(s)` : "",
+						self.length ? `${self.length} author comment(s)` : "",
 					]
 						.filter(Boolean)
 						.join(" + ");
 
+					const maxHumanAutoFixRounds = Math.max(1, Math.min(task.input.maxBotFixRounds, 3));
+					const nextAutoFixRound = (activeCp.humanAutoFixRounds ?? 0) + 1;
+					if (nextAutoFixRound > maxHumanAutoFixRounds) {
+						await parkForAttention(
+							task.id,
+							task.input,
+							{ ...activeCp, prUrl: snapshot.url, watermark: wm },
+							runtime,
+							context,
+							{
+								targetPhase: "awaiting_human_decision",
+								kind: "stuck_or_failed",
+								statusLine: `auto-fix cap (${maxHumanAutoFixRounds}) reached on PR #${snapshot.number} — awaiting decision`,
+								summary: `Reached ${maxHumanAutoFixRounds} consecutive unattended auto-fix round(s) on Ready PR #${snapshot.number} (${reasons}). Paused to avoid churning commits during human review.`,
+								retryPhase: "human_review_loop",
+								pendingFeedback: self.length > 0 ? self : undefined,
+								notificationText: [
+									`[shepherd:${task.input.flowId}] Ready PR #${snapshot.number} (${snapshot.url}) hit the consecutive auto-fix limit (${maxHumanAutoFixRounds}) on: ${reasons}.`,
+									`Paused rather than pushing more unattended commits during human review.`,
+									`Inspect the branch and reply with \`decision: "retry"\` (resets counter), \`decision: "revise"\`, or \`decision: "ignore"\`.`,
+								].join("\n"),
+							},
+						);
+						return;
+					}
+
 					await startAgentStep(
 						task.id,
 						task.input,
-						{ ...cp, prUrl: snapshot.url, watermark: wm },
+						{ ...activeCp, prUrl: snapshot.url, watermark: wm, humanAutoFixRounds: nextAutoFixRound },
 						runtime,
 						context,
 						{
@@ -2722,7 +2767,7 @@ export function createPRDeliveryTask(params: {
 								prNumber: snapshot.number,
 								reason: reasons,
 								failedChecks: hasNewCiFailure ? checks.failedChecks : [],
-								feedback: selfOrBot,
+								feedback: self,
 								hasConflict,
 							}),
 							statusLine: `auto-handling ${reasons} on PR #${snapshot.number}`,
@@ -2737,7 +2782,7 @@ export function createPRDeliveryTask(params: {
 					await startAgentStep(
 						task.id,
 						task.input,
-						{ ...cp, prUrl: snapshot.url, watermark: wm, pendingFeedback: human },
+						{ ...activeCp, prUrl: snapshot.url, watermark: wm, pendingFeedback: human },
 						runtime,
 						context,
 						{
@@ -2833,11 +2878,18 @@ export function createPRDeliveryTask(params: {
 							createdAt: runtime.now(),
 						});
 					}
+					const resetAutoFixStreak = checks.state === "success" && snapshot.mergeable !== "CONFLICTING";
 					return {
 						status: "sleeping",
 						until: runtime.now() + delayMs,
 						signals: [ControlSignal.key(nextCtl)],
-						checkpoint: { ...activeCp, seq: nextSeq, prUrl: snapshot.url, watermark: wm },
+						checkpoint: stripUndefined<PRDeliveryCheckpoint>({
+							...activeCp,
+							seq: nextSeq,
+							prUrl: snapshot.url,
+							watermark: wm,
+							...(resetAutoFixStreak ? { humanAutoFixRounds: undefined } : {}),
+						}),
 					};
 				}, context);
 				notify();
@@ -2939,7 +2991,7 @@ export function createPRDeliveryTask(params: {
 							task.input,
 							{
 								...cp,
-								...(isDraft ? { botFixRound: 0 } : {}),
+								...(isDraft ? { botFixRound: 0 } : { humanAutoFixRounds: undefined }),
 								watermark: nextWm,
 								pendingFeedback: undefined,
 								pendingDraftReply: undefined,
@@ -3003,14 +3055,15 @@ export function createPRDeliveryTask(params: {
 					await runtime.commit(
 						() => ({
 							status: "running",
-							checkpoint: {
+							checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 								...cp,
 								phase: retryPhase,
+								humanAutoFixRounds: undefined,
 								watermark: markedWm,
 								pendingFeedback: undefined,
 								pendingDraftReply: undefined,
 								pendingError: undefined,
-							},
+							}),
 						}),
 						context,
 					);
@@ -3034,7 +3087,7 @@ export function createPRDeliveryTask(params: {
 							checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 								...cp,
 								phase: retryPhase,
-								...(resetBotFix ? { botFixRound: 0 } : {}),
+								...(resetBotFix ? { botFixRound: 0 } : { humanAutoFixRounds: undefined }),
 								consecutivePollErrors: undefined,
 								watermark: {
 									...cp.watermark,
@@ -3055,14 +3108,15 @@ export function createPRDeliveryTask(params: {
 				await runtime.commit(
 					() => ({
 						status: "running",
-						checkpoint: {
+						checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 							...cp,
 							phase: retryPhase,
+							humanAutoFixRounds: undefined,
 							watermark: markedWm,
 							pendingFeedback: undefined,
 							pendingDraftReply: undefined,
 							pendingError: undefined,
-						},
+						}),
 					}),
 					context,
 				);
