@@ -1290,7 +1290,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const resolved = resolveProjectRoot(ctx.cwd);
 		projectRoot = resolved.root;
 		epicConfig = resolved.epicConfig;
-		store = loadStore(projectRoot, epicConfig?.repo ?? null);
+		store = loadStore(projectRoot, epicConfig?.repo ?? resolved.defaultRepo ?? null);
 
 		// Preserve armed state only on /reload; fresh sessions start calmly in collect mode
 		armed = event.reason === "reload" ? restoreArmedModeOnReload(ctx) : false;

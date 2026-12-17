@@ -12,9 +12,171 @@ import type { CheckState, EpicConfig, IgnoreCheckRule, WatchedPr, WatchStore } f
 const SHEPHERD_CONFIG_FILE = ".shepherd.json";
 const LEGACY_WATCH_CONFIG_FILE = ".pr-watch.json";
 const LEGACY_EPIC_CONFIG_FILE = ".epic-queue.json";
-const CONFIG_FILES = [SHEPHERD_CONFIG_FILE, LEGACY_WATCH_CONFIG_FILE, LEGACY_EPIC_CONFIG_FILE] as const;
+const LEGACY_FLOW_CONFIG_FILE = ".pr-flow.json";
+const DIR_CONFIG_PRIORITY = [LEGACY_EPIC_CONFIG_FILE, LEGACY_WATCH_CONFIG_FILE, SHEPHERD_CONFIG_FILE] as const;
 
-function parseIgnoreCheckRules(raw: unknown): IgnoreCheckRule[] {
+export interface MergedShepherdConfig {
+	/** Nearest directory at or above `cwd` (before $HOME) containing a shepherd config file, if any. */
+	nearestDir: string | null;
+	/** Merged raw JSON object across ancestor config directories (outermost → innermost). */
+	raw: Record<string, unknown>;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function readJsonObject(filePath: string): Record<string, unknown> | null {
+	if (!fs.existsSync(filePath)) return null;
+	try {
+		const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+		return isPlainObject(parsed) ? parsed : null;
+	} catch {
+		return null;
+	}
+}
+
+function deepMergeConfig(
+	target: Record<string, unknown>,
+	patch: Record<string, unknown>,
+	options?: { preserveNulls?: boolean },
+): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...target };
+	for (const [key, value] of Object.entries(patch)) {
+		if (value === undefined) continue;
+		if (value === null) {
+			if (options?.preserveNulls) {
+				out[key] = null;
+			} else {
+				delete out[key];
+			}
+			continue;
+		}
+		if (isPlainObject(value) && isPlainObject(out[key])) {
+			out[key] = deepMergeConfig(out[key], value, options);
+		} else if (isPlainObject(value)) {
+			out[key] = deepMergeConfig({}, value, options);
+		} else if (Array.isArray(value)) {
+			out[key] = [...value];
+		} else {
+			out[key] = value;
+		}
+	}
+	return out;
+}
+
+function extractRawRepo(raw: Record<string, unknown>): string {
+	const flowRepo = isPlainObject(raw.flow) && typeof raw.flow.repo === "string" ? raw.flow.repo.trim() : "";
+	if (flowRepo) return flowRepo;
+	return typeof raw.repo === "string" ? raw.repo.trim() : "";
+}
+
+function readDirConfigLayer(dir: string): Record<string, unknown> | null {
+	let merged: Record<string, unknown> | null = null;
+
+	// Legacy standalone `.pr-flow.json` acts as a `flow` fallback beneath `.shepherd.json` in the same dir.
+	const legacyFlow = readJsonObject(path.join(dir, LEGACY_FLOW_CONFIG_FILE));
+	if (legacyFlow) {
+		merged = { flow: deepMergeConfig({}, legacyFlow, { preserveNulls: true }) };
+	}
+
+	for (const fileName of DIR_CONFIG_PRIORITY) {
+		const obj = readJsonObject(path.join(dir, fileName));
+		if (!obj) continue;
+		merged = merged
+			? mergeShepherdLayer(merged, obj, { preserveNulls: true })
+			: deepMergeConfig({}, obj, { preserveNulls: true });
+	}
+
+	return merged;
+}
+
+function mergeShepherdLayer(
+	base: Record<string, unknown>,
+	layer: Record<string, unknown>,
+	options?: { preserveNulls?: boolean },
+): Record<string, unknown> {
+	const nextBase: Record<string, unknown> = { ...base };
+	if (isPlainObject(nextBase.flow)) {
+		nextBase.flow = { ...nextBase.flow };
+	}
+
+	// If a nested config switches to a different repository, clear parent repo-scoped fields
+	// so epics, PR labels/projects, and check-ignore rules do not leak across repositories.
+	const prevRepo = extractRawRepo(nextBase);
+	const nextRepo = extractRawRepo(layer);
+	if (prevRepo && nextRepo && prevRepo.toLowerCase() !== nextRepo.toLowerCase()) {
+		delete nextBase.epic;
+		delete nextBase.trackedPrs;
+		delete nextBase.ignoreChecks;
+		if (isPlainObject(nextBase.flow)) {
+			delete nextBase.flow.ignoreChecks;
+			delete nextBase.flow.pr;
+			delete nextBase.flow.repo;
+		}
+	}
+
+	const layerFlow = isPlainObject(layer.flow) ? layer.flow : undefined;
+	// A nested top-level `ignoreChecks` (even `[]` or `null`) overwrites an inherited `flow.ignoreChecks`.
+	if (
+		"ignoreChecks" in layer &&
+		layer.ignoreChecks !== undefined &&
+		!(layerFlow && "ignoreChecks" in layerFlow && layerFlow.ignoreChecks !== undefined) &&
+		isPlainObject(nextBase.flow)
+	) {
+		delete nextBase.flow.ignoreChecks;
+	}
+	// Likewise, a nested top-level `repo` overwrites an inherited `flow.repo`.
+	if (
+		"repo" in layer &&
+		layer.repo !== undefined &&
+		!(layerFlow && "repo" in layerFlow && layerFlow.repo !== undefined) &&
+		isPlainObject(nextBase.flow)
+	) {
+		delete nextBase.flow.repo;
+	}
+
+	return deepMergeConfig(nextBase, layer, options);
+}
+
+/**
+ * Walk upward from `cwd` (stopping before $HOME) and layer all `.shepherd.json`
+ * (and legacy) configs outermost → innermost so nested configs inherit shared
+ * defaults and can overwrite or clear (`null` / `[]`) any field.
+ */
+export function loadMergedShepherdConfig(cwd: string): MergedShepherdConfig {
+	const home = path.resolve(os.homedir());
+	const layers: Array<{ dir: string; data: Record<string, unknown> }> = [];
+	let cur = path.resolve(cwd);
+
+	while (true) {
+		if (cur === home) break;
+		const layer = readDirConfigLayer(cur);
+		if (layer) {
+			layers.push({ dir: cur, data: layer });
+		}
+		const parent = path.dirname(cur);
+		if (parent === cur) break;
+		cur = parent;
+	}
+
+	if (layers.length === 0) {
+		return { nearestDir: null, raw: {} };
+	}
+
+	const nearestDir = layers[0]!.dir;
+	let merged: Record<string, unknown> = {};
+	for (let i = layers.length - 1; i >= 0; i--) {
+		merged = mergeShepherdLayer(merged, layers[i]!.data);
+	}
+	return { nearestDir, raw: merged };
+}
+
+export function hasShepherdConfig(cwd: string): boolean {
+	return loadMergedShepherdConfig(cwd).nearestDir !== null;
+}
+
+export function parseIgnoreCheckRules(raw: unknown): IgnoreCheckRule[] {
 	if (!Array.isArray(raw)) return [];
 	const out: IgnoreCheckRule[] = [];
 	for (const entry of raw) {
@@ -25,45 +187,26 @@ function parseIgnoreCheckRules(raw: unknown): IgnoreCheckRule[] {
 		const namePrefix = typeof r.namePrefix === "string" && r.namePrefix.trim() ? r.namePrefix.trim() : undefined;
 		if (!workflow && !name && !namePrefix) continue;
 		out.push({
-			workflow,
-			name,
-			namePrefix,
-			whenStacked: r.whenStacked === true ? true : undefined,
+			...(workflow ? { workflow } : {}),
+			...(name ? { name } : {}),
+			...(namePrefix ? { namePrefix } : {}),
+			...(r.whenStacked === true ? { whenStacked: true } : {}),
 		});
 	}
 	return out;
 }
 
 /**
- * Load project-local `ignoreChecks` rules from `.pr-watch.json` and/or `.epic-queue.json`
+ * Load effective `ignoreChecks` rules from layered `.shepherd.json` (and legacy) configs
  * at or above `projectRoot` (stopping before $HOME).
  */
 export function loadProjectIgnoreChecks(projectRoot: string): IgnoreCheckRule[] {
-	const home = path.resolve(os.homedir());
-	const rules: IgnoreCheckRule[] = [];
-	let cur = path.resolve(projectRoot);
-
-	while (true) {
-		if (cur === home) break;
-
-		for (const fileName of CONFIG_FILES) {
-			const cfgPath = path.join(cur, fileName);
-			if (!fs.existsSync(cfgPath)) continue;
-			try {
-				const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
-				rules.push(...parseIgnoreCheckRules(raw.ignoreChecks));
-			} catch {
-				// ignore malformed config
-			}
-		}
-
-		if (rules.length > 0) break;
-		const parent = path.dirname(cur);
-		if (parent === cur) break;
-		cur = parent;
+	const { raw } = loadMergedShepherdConfig(projectRoot);
+	const flow = isPlainObject(raw.flow) ? raw.flow : undefined;
+	if (flow && Array.isArray(flow.ignoreChecks)) {
+		return parseIgnoreCheckRules(flow.ignoreChecks);
 	}
-
-	return rules;
+	return parseIgnoreCheckRules(raw.ignoreChecks);
 }
 
 export function getStoreDir(): string {
@@ -74,60 +217,59 @@ function getLegacyStoreDir(): string {
 	return path.join(os.homedir(), ".pi", "agent", "pr-watch");
 }
 
-/**
- * Walk upward from `cwd` (stopping before $HOME) looking for `.pr-watch.json`
- * (or legacy `.epic-queue.json`) containing an epic configuration (`repo` + `epic`).
- */
-export function findEpicConfig(cwd: string): EpicConfig | null {
-	const home = path.resolve(os.homedir());
-	let cur = path.resolve(cwd);
+function buildEpicConfig(root: string, raw: Record<string, unknown>): EpicConfig | null {
+	const repo = extractRawRepo(raw);
+	const [owner, name] = repo.split("/");
+	const epic = typeof raw.epic === "number" ? raw.epic : typeof raw.epic === "string" ? Number(raw.epic) : Number.NaN;
+	if (!owner || !name || !Number.isInteger(epic) || epic <= 0) return null;
 
-	while (true) {
-		if (cur === home) return null;
-		for (const fileName of CONFIG_FILES) {
-			const cfgPath = path.join(cur, fileName);
-			if (!fs.existsSync(cfgPath)) continue;
-			try {
-				const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
-				const repo = typeof raw.repo === "string" ? raw.repo.trim() : "";
-				const [owner, name] = repo.split("/");
-				const epic = typeof raw.epic === "number" ? raw.epic : Number(raw.epic);
-				if (!owner || !name || !Number.isInteger(epic) || epic <= 0) continue;
+	const trackedPrs = Array.isArray(raw.trackedPrs)
+		? raw.trackedPrs.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
+		: [];
+	const flow = isPlainObject(raw.flow) ? raw.flow : undefined;
+	const ignoreChecks =
+		flow && Array.isArray(flow.ignoreChecks)
+			? parseIgnoreCheckRules(flow.ignoreChecks)
+			: parseIgnoreCheckRules(raw.ignoreChecks);
 
-				const trackedPrs = Array.isArray(raw.trackedPrs)
-					? raw.trackedPrs.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
-					: [];
-
-				return {
-					root: cur,
-					label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : path.basename(cur),
-					repo,
-					owner,
-					name,
-					epic,
-					trackedPrs,
-					ignoreChecks: parseIgnoreCheckRules(raw.ignoreChecks),
-				};
-			} catch {
-				// ignore malformed config and try fallback
-			}
-		}
-		const parent = path.dirname(cur);
-		if (parent === cur) return null;
-		cur = parent;
-	}
+	return {
+		root,
+		label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : path.basename(root),
+		repo,
+		owner,
+		name,
+		epic,
+		trackedPrs,
+		ignoreChecks,
+	};
 }
 
 /**
- * Resolve the canonical project root so the top-level epic directory and any worktrees
- * inside it share one durable watch store.
+ * Load the effective epic configuration for `cwd` across layered `.shepherd.json`
+ * (and legacy) configs stopping before $HOME. A nested config can override any field
+ * or set `"epic": null` to opt out of a parent epic.
  */
-export function resolveProjectRoot(cwd: string): { root: string; epicConfig: EpicConfig | null } {
-	const epicConfig = findEpicConfig(cwd);
-	if (epicConfig) {
-		return { root: epicConfig.root, epicConfig };
-	}
-	return { root: path.resolve(cwd), epicConfig: null };
+export function findEpicConfig(cwd: string): EpicConfig | null {
+	const { nearestDir, raw } = loadMergedShepherdConfig(cwd);
+	if (!nearestDir) return null;
+	return buildEpicConfig(nearestDir, raw);
+}
+
+/**
+ * Resolve the canonical project root so a project directory and its worktrees share
+ * one durable watch store, while a nested `.shepherd.json` scopes its own store and
+ * overrides parent config.
+ */
+export function resolveProjectRoot(cwd: string): {
+	root: string;
+	epicConfig: EpicConfig | null;
+	defaultRepo: string | null;
+} {
+	const { nearestDir, raw } = loadMergedShepherdConfig(cwd);
+	const root = nearestDir ?? path.resolve(cwd);
+	const epicConfig = nearestDir ? buildEpicConfig(nearestDir, raw) : null;
+	const repo = extractRawRepo(raw);
+	return { root, epicConfig, defaultRepo: repo || null };
 }
 
 export function storePathForRoot(projectRoot: string, baseDir = getStoreDir()): string {

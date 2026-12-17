@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { getStoreDir } from "../store.ts";
+import { getStoreDir, loadMergedShepherdConfig, parseIgnoreCheckRules } from "../store.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -94,23 +94,11 @@ function parseCopilotEffort(value: unknown, fallback: CopilotEffort): CopilotEff
 }
 
 /**
- * Walk upward from `cwd` to locate the project root containing `.pr-flow.json`,
- * `.shepherd.json`, or `.git`.
+ * Walk upward from `cwd` (stopping before $HOME) to locate the nearest directory
+ * containing `.shepherd.json` (or legacy `.pr-flow.json` / `.pr-watch.json` / `.epic-queue.json`).
  */
 export function resolveProjectRoot(cwd: string): string {
-	let current = path.resolve(cwd);
-	while (true) {
-		if (
-			fs.existsSync(path.join(current, ".pr-flow.json")) ||
-			fs.existsSync(path.join(current, ".shepherd.json"))
-		) {
-			return current;
-		}
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
-	}
-	return path.resolve(cwd);
+	return loadMergedShepherdConfig(cwd).nearestDir ?? path.resolve(cwd);
 }
 
 interface RawHostConfigFile {
@@ -130,17 +118,17 @@ function getLegacyPrFlowStateDir(): string {
 }
 
 /**
- * Load declarative flow config from `.shepherd.json` (`"flow"` section, with legacy `.pr-flow.json` fallback)
- * layered over per-machine defaults from `~/.pi/agent/shepherd/host.json` (`maxConcurrentLocalSteps`, `env`, etc.).
+ * Load declarative flow config from layered `.shepherd.json` files (outermost → innermost,
+ * stopping before $HOME, with legacy `.pr-flow.json` fallback) layered over per-machine
+ * defaults from `~/.pi/agent/shepherd/host.json` (`maxConcurrentLocalSteps`, `env`, etc.).
  */
 export function loadProjectFlowConfig(
 	projectRoot: string,
 	options?: { hostConfigPath?: string },
 ): ProjectFlowConfig {
 	const hostCfg = readJsonFile<RawHostConfigFile>(options?.hostConfigPath ?? getHostFlowConfigPath());
-	const shepherd = readJsonFile<RawShepherdFile>(path.join(projectRoot, ".shepherd.json"));
-	const standalone = readJsonFile<RawPrFlowFile>(path.join(projectRoot, ".pr-flow.json"));
-	const flow: RawPrFlowFile | undefined = shepherd?.flow ?? standalone;
+	const shepherd = loadMergedShepherdConfig(projectRoot).raw as RawShepherdFile;
+	const flow: RawPrFlowFile | undefined = shepherd?.flow;
 
 	const rawPr = flow?.pr;
 	const pr: PrMetadataConfig = {
@@ -169,9 +157,9 @@ export function loadProjectFlowConfig(
 	};
 
 	const ignoreChecks = Array.isArray(flow?.ignoreChecks)
-		? flow.ignoreChecks
+		? parseIgnoreCheckRules(flow.ignoreChecks)
 		: Array.isArray(shepherd?.ignoreChecks)
-			? shepherd.ignoreChecks
+			? parseIgnoreCheckRules(shepherd.ignoreChecks)
 			: [];
 
 	const hooks: FlowHooksConfig = {

@@ -16,6 +16,7 @@ import {
 	applyFlowOverrides,
 	loadProjectFlowConfig,
 	migrateLegacyFlowStoreIfNeeded,
+	resolveProjectRoot as resolveFlowProjectRoot,
 	resolveStoragePaths,
 } from "../src/flow/config.ts";
 import {
@@ -303,6 +304,94 @@ describe("pure helpers & config", () => {
 			assert.equal(merged.simplify, false);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("layers nested .shepherd.json flow configs outermost -> innermost with full overwrite, null-clear, and repo-switch isolation", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-nested-"));
+		const hostPath = path.join(root, "host.json");
+		const parentDir = path.join(root, "workspace");
+		const childDir = path.join(parentDir, "feature");
+		const worktreeDir = path.join(childDir, "wt");
+		const otherRepoDir = path.join(parentDir, "other-repo");
+		try {
+			fs.mkdirSync(worktreeDir, { recursive: true });
+			fs.mkdirSync(otherRepoDir, { recursive: true });
+			fs.writeFileSync(hostPath, JSON.stringify({ maxConcurrentLocalSteps: 3, env: { JAVA_HOME: "/opt/java-25" } }));
+
+			fs.writeFileSync(
+				path.join(parentDir, ".shepherd.json"),
+				JSON.stringify({
+					repo: "camunda/camunda",
+					ignoreChecks: [{ namePrefix: "license/snyk" }, { namePrefix: "utils-get-snapshot-docker-tag" }],
+					flow: {
+						maxReviewRounds: 4,
+						ignoreChecks: [{ workflow: "Old Flow Only" }],
+						models: { implement: "provider/parent-impl", review: "provider/parent-review" },
+						hooks: { afterOpenDraft: "echo draft", beforeReady: "echo ready" },
+						env: { PARENT_VAR: "1", OVERRIDE_ME: "old" },
+						pr: {
+							labels: ["component/zeebe"],
+							projects: ["Distributed Systems"],
+							trimAutoReviewers: true,
+							copilotReview: "ADAPTIVE",
+							issueStatus: { inProgress: "IS_A", inReview: "IS_B", done: "IS_C" },
+						},
+					},
+				}),
+			);
+
+			// Child overwrites top-level ignoreChecks (must also override parent flow.ignoreChecks),
+			// overrides models/pr/env/hooks, and clears selected inherited keys with null.
+			fs.writeFileSync(
+				path.join(childDir, ".shepherd.json"),
+				JSON.stringify({
+					ignoreChecks: [{ namePrefix: "custom-only" }],
+					flow: {
+						maxReviewRounds: 2,
+						models: { review: "provider/child-review" },
+						hooks: { beforeReady: null },
+						env: { PARENT_VAR: null, OVERRIDE_ME: "new" },
+						pr: {
+							labels: ["component/backup"],
+							trimAutoReviewers: false,
+							copilotReview: false,
+							issueStatus: { done: null },
+						},
+					},
+				}),
+			);
+
+			assert.equal(resolveFlowProjectRoot(worktreeDir), childDir);
+			const cfg = loadProjectFlowConfig(childDir, { hostConfigPath: hostPath });
+			assert.equal(cfg.repo, "camunda/camunda");
+			assert.equal(cfg.maxReviewRounds, 2);
+			assert.equal(cfg.maxConcurrentLocalSteps, 3);
+			assert.deepEqual(cfg.ignoreChecks, [{ namePrefix: "custom-only" }]);
+			assert.equal(cfg.models.implement, "provider/parent-impl");
+			assert.equal(cfg.models.review, "provider/child-review");
+			assert.deepEqual(cfg.hooks, { afterOpenDraft: "echo draft" });
+			assert.deepEqual(cfg.env, { JAVA_HOME: "/opt/java-25", OVERRIDE_ME: "new" });
+			assert.deepEqual(cfg.pr.labels, ["component/backup"]);
+			assert.deepEqual(cfg.pr.projects, ["Distributed Systems"]);
+			assert.equal(cfg.pr.trimAutoReviewers, false);
+			assert.equal(cfg.pr.copilotReview, false);
+			assert.deepEqual(cfg.pr.issueStatus, { inProgress: "IS_A", inReview: "IS_B" });
+
+			// Switching repo in nested config clears parent repo-scoped pr/ignoreChecks while keeping generic models
+			fs.writeFileSync(
+				path.join(otherRepoDir, ".shepherd.json"),
+				JSON.stringify({ repo: "lenaschoenburg/pi-shepherd" }),
+			);
+			const other = loadProjectFlowConfig(otherRepoDir, { hostConfigPath: hostPath });
+			assert.equal(other.repo, "lenaschoenburg/pi-shepherd");
+			assert.deepEqual(other.ignoreChecks, []);
+			assert.deepEqual(other.pr.labels, []);
+			assert.deepEqual(other.pr.projects, []);
+			assert.deepEqual(other.pr.issueStatus, {});
+			assert.equal(other.models.implement, "provider/parent-impl");
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
 		}
 	});
 });

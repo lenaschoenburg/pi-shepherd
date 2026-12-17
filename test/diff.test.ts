@@ -13,7 +13,14 @@ import {
 } from "../src/diff.ts";
 import { parseWorktreePorcelain } from "../src/github.ts";
 import { parseEpicTopology, selectEpicWatchPrNumbers, sortPrsInStackOrder } from "../src/epic.ts";
-import { createEmptyStore, findEpicConfig, loadProjectIgnoreChecks, loadStore, saveStore } from "../src/store.ts";
+import {
+	createEmptyStore,
+	findEpicConfig,
+	loadProjectIgnoreChecks,
+	loadStore,
+	resolveProjectRoot,
+	saveStore,
+} from "../src/store.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 import { prKey, type PrSnapshot, type WatchedPr, type WatchStore, type WorktreeInfo } from "../src/types.ts";
 
@@ -1132,6 +1139,86 @@ describe("worktree porcelain & store persistence", () => {
 			assert.equal(findEpicConfig(tmpDir)?.epic, 300);
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("layers nested .shepherd.json configs outermost -> innermost and allows nested configs to overwrite or clear any field", () => {
+		const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-nested-"));
+		const childEpicDir = path.join(rootDir, "streaming-backups");
+		const nestedWorktreeDir = path.join(childEpicDir, "worktrees", "wt-1");
+		const clearChildDir = path.join(childEpicDir, "adhoc");
+		const otherRepoDir = path.join(rootDir, "other-repo");
+		try {
+			fs.mkdirSync(nestedWorktreeDir, { recursive: true });
+			fs.mkdirSync(clearChildDir, { recursive: true });
+			fs.mkdirSync(otherRepoDir, { recursive: true });
+
+			// Shared parent config (no epic, just repo + shared ignoreChecks)
+			fs.writeFileSync(
+				path.join(rootDir, ".shepherd.json"),
+				JSON.stringify({
+					repo: "camunda/camunda",
+					ignoreChecks: [
+						{ namePrefix: "license/snyk" },
+						{ namePrefix: "utils-get-snapshot-docker-tag" },
+					],
+				}),
+				"utf8"
+			);
+
+			// Child project inherits repo & ignoreChecks, sets epic + label + trackedPrs
+			fs.writeFileSync(
+				path.join(childEpicDir, ".shepherd.json"),
+				JSON.stringify({
+					label: "Streaming Backups",
+					epic: 71705,
+					trackedPrs: [69091],
+				}),
+				"utf8"
+			);
+
+			// Worktree under child shares child's projectRoot and inherits parent+child merged config
+			const resolvedWt = resolveProjectRoot(nestedWorktreeDir);
+			assert.equal(resolvedWt.root, childEpicDir);
+			assert.equal(resolvedWt.defaultRepo, "camunda/camunda");
+			assert.equal(resolvedWt.epicConfig?.epic, 71705);
+			assert.equal(resolvedWt.epicConfig?.repo, "camunda/camunda");
+			assert.deepEqual(
+				loadProjectIgnoreChecks(nestedWorktreeDir).map((r) => r.namePrefix),
+				["license/snyk", "utils-get-snapshot-docker-tag"]
+			);
+
+			// Nested child can explicitly opt out of parent epic (null) and clear ignoreChecks ([])
+			fs.writeFileSync(
+				path.join(clearChildDir, ".shepherd.json"),
+				JSON.stringify({
+					epic: null,
+					ignoreChecks: [],
+				}),
+				"utf8"
+			);
+			const resolvedClear = resolveProjectRoot(clearChildDir);
+			assert.equal(resolvedClear.root, clearChildDir);
+			assert.equal(resolvedClear.defaultRepo, "camunda/camunda");
+			assert.equal(resolvedClear.epicConfig, null);
+			assert.equal(findEpicConfig(clearChildDir), null);
+			assert.deepEqual(loadProjectIgnoreChecks(clearChildDir), []);
+
+			// Nested child switching to a different repo must not inherit parent's repo-scoped ignoreChecks/epic
+			fs.writeFileSync(
+				path.join(otherRepoDir, ".shepherd.json"),
+				JSON.stringify({
+					repo: "lenaschoenburg/pi-shepherd",
+				}),
+				"utf8"
+			);
+			const resolvedOther = resolveProjectRoot(otherRepoDir);
+			assert.equal(resolvedOther.root, otherRepoDir);
+			assert.equal(resolvedOther.defaultRepo, "lenaschoenburg/pi-shepherd");
+			assert.equal(resolvedOther.epicConfig, null);
+			assert.deepEqual(loadProjectIgnoreChecks(otherRepoDir), []);
+		} finally {
+			fs.rmSync(rootDir, { recursive: true, force: true });
 		}
 	});
 });

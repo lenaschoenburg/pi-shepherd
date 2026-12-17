@@ -40,6 +40,7 @@ import {
 } from "../ci-eta.ts";
 import { scalePollDelayForRateLimit } from "../github.ts";
 import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
+import { hasShepherdConfig } from "../store.ts";
 import { acquirePidLock, loadProjectFlowConfig, releasePidLock } from "./config.ts";
 import {
 	classifyPrChecks,
@@ -746,10 +747,7 @@ export function createPRDeliveryTask(params: {
 	 */
 	function resolveLiveIgnoreChecks(input: PRDeliveryInput) {
 		try {
-			const hasConfigFile =
-				fs.existsSync(path.join(input.projectRoot, ".pr-flow.json")) ||
-				fs.existsSync(path.join(input.projectRoot, ".shepherd.json"));
-			if (hasConfigFile) {
+			if (hasShepherdConfig(input.projectRoot)) {
 				return loadProjectFlowConfig(input.projectRoot).ignoreChecks;
 			}
 		} catch {

@@ -76,6 +76,8 @@ All keys are optional. Flow defaults (models, round limits) live in `src/flow/co
 - `ignoreChecks`: checks to ignore by `workflow`, `name`, or `namePrefix` (add `"whenStacked": true` to ignore only on PRs not targeting `main`/`master`).
 - `flow`: overrides for durable PR delivery flows (`models`, `pr` metadata, `hooks`, and `ignoreChecks`).
 
+**Nested configs:** `.shepherd.json` files are discovered upward (stopping before `$HOME`) and merged outermost → innermost. A nested `.shepherd.json` scopes its own store and can overwrite any scalar/array field, clear inherited keys with `null` (or `[]` for arrays like `ignoreChecks`), or switch `repo` (which resets parent repo-scoped fields such as `epic`, `trackedPrs`, `ignoreChecks`, and `flow.pr`).
+
 ### Per-host overrides: `~/.pi/agent/shepherd/host.json`
 
 Optional. Machine-specific limits and environment variables that don't belong in `.shepherd.json`:
