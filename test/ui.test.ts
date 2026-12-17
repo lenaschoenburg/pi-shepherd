@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { stripVTControlCharacters } from "node:util";
 import type { TaskId, Tx } from "@earendil-works/pi-durable";
 import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
@@ -23,7 +24,7 @@ const theme = {
 } as Theme;
 const tui = { terminal: { columns: 105, rows: 36 }, requestRender() {} } as TUI;
 const title = "🔎 長い見出し e\u0301 ".repeat(30);
-const plain = (lines: readonly string[]) => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+const plain = (lines: readonly string[]) => stripVTControlCharacters(lines.join("\n"));
 const widths = [80, 105, 110, 150, 160];
 
 test("inbox collapses quiet rows and restores by identity rather than position", () => {
@@ -315,7 +316,9 @@ test("one PR card for flow and watch, live queue countdown and safe legacy fallb
 	const panel = new WorkSidebarPanel(tui, theme, view, () => "stacks", () => {});
 	const menu = inbox(tui, theme, "Shepherd", rows(), { expanded: false }, () => {});
 	for (const width of widths) {
-		for (const lines of [menu.render(width), compactWidget(rows(), width, true, theme), panel.render(Math.max(42, Math.floor(width * .36)))]) {
+		const sidebarLines = panel.render(Math.max(42, Math.floor(width * .36)));
+		assert.match(sidebarLines.join("\n"), /\x1b\]8;;https:\/\/example\.org\/6\x1b\\/);
+		for (const lines of [menu.render(width), compactWidget(rows(), width, true, theme), sidebarLines]) {
 			assert.ok(lines.every(line => visibleWidth(line) <= width));
 			assert.match(plain(lines), /#4.*~24m.*⚠ #2 failing/);
 		}
@@ -431,7 +434,7 @@ test("sidebar fits ANSI, emoji, CJK and combining titles; keeps identifiers and 
 		const width = Math.max(42, Math.floor(columns * 0.36));
 		const lines = panel.render(width);
 		assert.ok(lines.every(l => visibleWidth(l) === width));
-		assert.ok(!lines.join("").includes("\x1b]8"));
+		assert.ok(lines.join("").includes("\x1b]8;;https://example.org\x1b\\"));
 		assert.match(plain(lines), /#1 .*Ready/);
 		assert.match(plain(lines), /#3 .*Approved/);
 		assert.match(plain(lines), /#10 .*Conflict/);

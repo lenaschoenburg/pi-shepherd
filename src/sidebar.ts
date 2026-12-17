@@ -9,6 +9,7 @@ import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import {
 	backgroundAnsi,
 	getTerminalColorMode,
+	hyperlink,
 	type Component,
 	type OverlayHandle,
 	type TUI,
@@ -131,6 +132,11 @@ function formatIssueDot(
 	return theme.fg("dim", "○");
 }
 
+function safeLink(text: string, url: string | undefined): string {
+	if (!url || !/^https?:\/\//i.test(url)) return text;
+	return hyperlink(text, url);
+}
+
 function paintWithBg(line: string, bgAnsi: string): string {
 	if (!bgAnsi) return line;
 	const restored = line.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
@@ -250,7 +256,9 @@ export class WorkSidebarPanel implements Component {
 		const state = priority(pr.activeFlow, pr, pr.hasNeedsYou);
 		const label = state.tier === 3 || (state.tier === 2 && pr.inMergeQueue) ? "" : state.label;
 		const suffix = label ? th.fg(state.tier === 0 ? "warning" : state.tier === 1 ? "success" : "muted", label)
-			: options?.showIssueTag && pr.ownerIssueNumber && contentW >= 46 ? th.fg("dim", `#${pr.ownerIssueNumber}`) : "";
+			: options?.showIssueTag && pr.ownerIssueNumber && contentW >= 46
+				? safeLink(th.fg("dim", `#${pr.ownerIssueNumber}`), pr.ownerIssueUrl)
+				: "";
 
 		const numColor = isChangesRequested
 			? "error"
@@ -264,12 +272,16 @@ export class WorkSidebarPanel implements Component {
 				? th.fg(numColor, th.bold(`#${pr.number}`))
 				: th.fg(numColor, `#${pr.number}`);
 		const titleColor = pr.isDraft ? "dim" : isApproved ? "text" : "muted";
-		const tag = `${styledPill} ${ciIcon} ${numPart}`;
-		const prefix = truncateToWidth(treePrefix, Math.max(0, contentW - visibleWidth(tag + suffix) - 1), "");
-		const lead = `${prefix}${tag} `;
-		const titleW = contentW - visibleWidth(lead + suffix);
-		const title = titleW > 1 ? truncateToWidth(th.fg(titleColor, pr.title), titleW - 1, "…", true) + " " : "";
-		const lines = [`${lead}${title}${suffix}`];
+		const leadTag = `${styledPill} ${ciIcon} `;
+		const reserved = visibleWidth(leadTag) + visibleWidth(numPart) + (suffix ? visibleWidth(suffix) + 1 : 0);
+		const prefix = truncateToWidth(treePrefix, Math.max(0, contentW - reserved), "");
+		const avail = Math.max(0, contentW - visibleWidth(prefix) - visibleWidth(leadTag) - (suffix ? visibleWidth(suffix) + 1 : 0));
+		const titleText = avail > visibleWidth(numPart) + 1
+			? ` ${truncateToWidth(th.fg(titleColor, pr.title), avail - visibleWidth(numPart) - 1, "…", false)}`
+			: "";
+		const linked = safeLink(`${numPart}${titleText}`, pr.url);
+		const pad = suffix ? " ".repeat(Math.max(1, contentW - visibleWidth(`${prefix}${leadTag}${linked}${suffix}`))) : "";
+		const lines = [`${prefix}${leadTag}${linked}${pad}${suffix}`];
 
 		// Line 2: reserved strictly for rare operational states not expressible via the 2 line-1 channels
 		const details: string[] = [];
@@ -411,20 +423,21 @@ export class WorkSidebarPanel implements Component {
 		const rightW = visibleWidth(rightStr);
 
 		const maxTitleW = Math.max(8, innerW - rightW - 3);
-		let titleStr: string;
+		let clippedTitle: string;
 		if (view.epic) {
-			const labelLink = th.fg("mdLink", th.bold(`▸ ${view.epic.label}`));
-			const baseTitle = `${labelLink}${th.fg("dim", ` #${view.epic.number}`)}`;
+			const numSuffix = th.fg("dim", ` #${view.epic.number}`);
 			const stTag = view.epic.status ? ` ${th.fg("dim", `· ${view.epic.status}`)}` : "";
-			// Only append epic status if it fits without chopping mid-word
-			titleStr = stTag && visibleWidth(baseTitle) + visibleWidth(stTag) <= maxTitleW
-				? `${baseTitle}${stTag}`
-				: baseTitle;
+			const numW = visibleWidth(numSuffix);
+			const stW = visibleWidth(stTag);
+			const labelRaw = `▸ ${view.epic.label}`;
+			const showStatus = stTag && visibleWidth(labelRaw) + numW + stW <= maxTitleW;
+			const labelBudget = Math.max(4, maxTitleW - numW - (showStatus ? stW : 0));
+			const labelClipped = truncateToWidth(th.fg("mdLink", th.bold(labelRaw)), labelBudget, "…", false);
+			clippedTitle = `${safeLink(labelClipped, view.epic.url)}${numSuffix}${showStatus ? stTag : ""}`;
 		} else {
-			titleStr = th.fg("accent", th.bold("👁 Shepherd"));
+			clippedTitle = truncateToWidth(th.fg("accent", th.bold("👁 Shepherd")), maxTitleW, "…", false);
 		}
 
-		const clippedTitle = truncateToWidth(titleStr, maxTitleW, "…", false);
 		const gap = Math.max(1, innerW - 2 - visibleWidth(clippedTitle) - rightW);
 		const headerContent = ` ${clippedTitle}${" ".repeat(gap)}${rightStr} `;
 
@@ -457,7 +470,8 @@ export class WorkSidebarPanel implements Component {
 		if (view.needsYou.length > 0) {
 			pushRow(th.fg("warning", th.bold(`⚠ Needs your ack (${view.needsYou.length})`)));
 			for (const item of view.needsYou) {
-				pushRow(` #${item.prNumber} ${th.fg("dim", `[${item.id}]`)} ${item.parkedSummary ?? item.summary}`);
+				const prLink = safeLink(th.fg("accent", th.bold(`#${item.prNumber}`)), item.prUrl);
+				pushRow(` ${prLink} ${th.fg("dim", `[${item.id}]`)} ${item.parkedSummary ?? item.summary}`);
 			}
 			pushRow("");
 		}
@@ -465,7 +479,7 @@ export class WorkSidebarPanel implements Component {
 		if (view.openBacklog.length > 0) {
 			pushRow(th.fg("accent", th.bold(`• Watch backlog (${view.openBacklog.length})`)));
 			for (const item of view.openBacklog) {
-				const prLink = th.fg("accent", th.bold(`PR #${item.prNumber}`));
+				const prLink = safeLink(th.fg("accent", th.bold(`PR #${item.prNumber}`)), item.prUrl);
 				const workTag = view.workingItemIds.has(item.id) ? ` ${th.fg("accent", "[working]")}` : "";
 				pushRow(` ${th.fg("muted", "•")} ${th.fg("dim", `#${item.id}`)} ${prLink}${workTag}`);
 				pushWrapped(th.fg("muted", item.summary), "   ");
@@ -554,7 +568,10 @@ export class WorkSidebarPanel implements Component {
 						: isFeature && !isBacklog
 							? th.fg("text", th.bold(node.title))
 							: th.fg(isBacklog ? "muted" : "text", node.title);
-					const linked = truncateToWidth(`${numPart} ${titlePart}`, linkBudget, "…", false);
+					const linked = safeLink(
+						truncateToWidth(`${numPart} ${titlePart}`, linkBudget, "…", false),
+						node.url
+					);
 					pushRow(`${lead}${linked}`);
 
 					const entries: Array<
