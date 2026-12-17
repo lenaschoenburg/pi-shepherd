@@ -182,6 +182,7 @@ export interface IdleNapEvalInput {
 
 export interface IdleNapDecision {
 	action: "nap" | "arm" | "disarm";
+	limitingClock?: "post-wake cooldown" | "PTY keyboard activity" | "shepherd activity";
 	delayMs?: number;
 	reason: string;
 }
@@ -224,6 +225,7 @@ export function evaluateIdleNap(input: IdleNapEvalInput): IdleNapDecision {
 		return {
 			action: "arm",
 			delayMs: remainingMs,
+			limitingClock,
 			reason: `waiting for ${limitingClock} idle window`,
 		};
 	}

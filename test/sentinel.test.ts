@@ -569,6 +569,7 @@ test("evaluateIdleNap disarms on active work, arms for exact remainder across sh
 	});
 	assert.equal(ptyLimited.action, "arm");
 	assert.equal(ptyLimited.delayMs, 15 * 60_000);
+	assert.equal(ptyLimited.limitingClock, "PTY keyboard activity");
 
 	// 3. PTY idle 30m, shepherd settled 8m ago -> arm for exact 12m remainder
 	const shepherdLimited = evaluateIdleNap({
@@ -595,6 +596,7 @@ test("evaluateIdleNap disarms on active work, arms for exact remainder across sh
 	});
 	assert.equal(extBuild.action, "arm");
 	assert.equal(extBuild.delayMs, 60_000);
+	assert.equal(extBuild.limitingClock, undefined);
 
 	// 5. Post-wake cooldown respected even if both clocks are old
 	const cooling = evaluateIdleNap({
@@ -608,6 +610,7 @@ test("evaluateIdleNap disarms on active work, arms for exact remainder across sh
 	});
 	assert.equal(cooling.action, "arm");
 	assert.equal(cooling.delayMs, 4 * 60_000);
+	assert.equal(cooling.limitingClock, "post-wake cooldown");
 
 	// 6. Both clocks >= 20m idle and no builds -> nap!
 	assert.equal(

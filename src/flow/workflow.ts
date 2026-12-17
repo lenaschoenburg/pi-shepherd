@@ -210,7 +210,7 @@ export function upsertFlowInLedger(
 		"activeConversationId" in patch && patch.activeConversationId === undefined
 			? { waitingForLocalSlot: undefined }
 			: {};
-	const merged = stripUndefined({ ...base, ...clearSlotWait, ...(patch.phase ? { reviewState: undefined } : {}), ...patch, updatedAt: now });
+	const merged = stripUndefined({ ...base, ...clearSlotWait, ...(patch.phase ? { reviewState: undefined, ciWaitAttempt: undefined } : {}), ...patch, updatedAt: now });
 	ledger.flows[input.flowId] = merged;
 	return merged;
 }
@@ -851,12 +851,12 @@ export function createPRDeliveryTask(params: {
 		});
 	}
 
-	async function sleepAfterStep(task: Parameters<PhaseFn>[0], cp: PRDeliveryCheckpoint, runtime: Parameters<PhaseFn>[1], context: Context, delay: number, statusLine: string) {
+	async function sleepAfterStep(task: Parameters<PhaseFn>[0], cp: PRDeliveryCheckpoint, runtime: Parameters<PhaseFn>[1], context: Context, delay: number, statusLine: string, ciWaitAttempt?: number) {
 		const seq = cp.seq + 1;
 		const controlKey = `ctl-${seq}`;
 		await runtime.commit(async tx => {
 			upsertFlowInLedger(await tx.doc(FlowLedgerDoc), task.input, task.id, runtime.now(), {
-				phase: cp.phase, botFixRound: cp.botFixRound, statusLine, controlKey,
+				phase: cp.phase, botFixRound: cp.botFixRound, statusLine, controlKey, ciWaitAttempt,
 			});
 			return { status: "sleeping", until: runtime.now() + delay, signals: [ControlSignal.key(controlKey)], checkpoint: stripUndefined({ ...cp, seq }) };
 		}, context);
@@ -1276,8 +1276,9 @@ export function createPRDeliveryTask(params: {
 					if (verdict === "WAIT_CI") {
 						const { watermark, delay } = ciWait(cp.watermark, task.input.pollActiveMs);
 						next.watermark = watermark;
-						if (!delay) return parkFailure(task, next, runtime, context, target, `WAIT_CI limit reached on ${sha}`);
-						return sleepAfterStep(task, next, runtime, context, delay, `Waiting for CI · attempt ${next.watermark.waitCount}/3 · backoff ${Math.ceil(delay / 1000)}s`);
+						if (!delay) return parkFailure(task, next, runtime, context, target, `CI wait limit reached (3/3) on ${sha}`);
+						return sleepAfterStep(task, next, runtime, context, delay,
+							`Waiting for CI · attempt ${watermark.waitCount}/3 · backoff ${Math.ceil(delay / 1000)}s`, watermark.waitCount);
 					}
 					if (verdict === "UNRELATED_FLAKE") {
 						return parkFailure(task, next, runtime, context, target, `Unrelated CI flake on #${cp.prNumber}: ${summary}`);

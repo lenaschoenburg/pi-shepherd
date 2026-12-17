@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { compactWidget, decisionRows, priority } from "../src/decisions.ts";
+import { formatDecisionReport, formatNapState } from "../src/format.ts";
 import { inbox } from "../src/inbox.ts";
 import { buildActiveFlowViews, FlowWatchOverlay } from "../src/flow/controller.ts";
 import type { FlowSummaryRecord } from "../src/flow/types.ts";
-import { WorkSidebarPanel } from "../src/sidebar.ts";
+import { SidebarController, WorkSidebarPanel } from "../src/sidebar.ts";
 import { createEmptyStore } from "../src/store.ts";
 import { prKey } from "../src/types.ts";
 import { buildWorkspaceView } from "../src/view.ts";
@@ -99,10 +100,23 @@ function record(n: number): FlowSummaryRecord {
 const records = Array.from({ length: 10 }, (_, i) => record(i + 1));
 const flows = buildActiveFlowViews({ flows: Object.fromEntries(records.map(f => [f.flowId, f])), pendingNotifications: [] }, new Map());
 
+test("nap status distinguishes genuine eligibility from blocked and retry deadlines", () => {
+	const idle = { kind: "idle" as const, reason: "post-wake cooldown", at: 480_000 };
+	assert.equal(formatNapState(idle, undefined, 0), "eligible in ~8m (post-wake cooldown)");
+	assert.equal(formatNapState(idle, "2 active flows", 0), "blocked by 2 active flows");
+	assert.equal(formatNapState(idle, undefined, idle.at), "checking eligibility");
+	assert.equal(formatNapState({ kind: "retry", reason: "blocked by external build", at: 60_000 }, undefined, 15_000),
+		"blocked by external build · recheck in 45s");
+});
+
 test("ten decisions: gates before approval and CI; widget hides quiet work and respects sidebar visibility", () => {
 	const store = createEmptyStore("/tmp");
 	const rows = decisionRows(store, flows);
+	assert.deepEqual(priority({ ...flows[0]!, ciWaitAttempt: 2 }), { tier: 2, label: "CI wait 2/3" });
 	assert.deepEqual(rows.map(r => r.tier), [0, 0, 1, 2, 2, 3, 3, 3, 3, 3]);
+	const status = formatDecisionReport(rows);
+	assert.match(status, /^NEEDS YOU: 2 · MERGE CANDIDATES: 1.*#1 · Ready.*#3 · Approved/s);
+	assert.doesNotMatch(status, /#6/);
 	for (const width of widths) {
 		const lines = compactWidget(rows, width, false, theme);
 		assert.ok(lines.length <= 2 && lines.every(l => visibleWidth(l) <= width));
@@ -113,6 +127,35 @@ test("ten decisions: gates before approval and CI; widget hides quiet work and r
 	store.items.push({ status: "needs_you", prNumber: 1, id: 42 } as typeof store.items[number]);
 	assert.match(plain(compactWidget(decisionRows(store, []), 80, false, theme)), /1 parked/);
 	assert.deepEqual(compactWidget(decisionRows(store, []), 80, true, theme), []);
+});
+
+test("a flow-only sidebar follows terminal resizes; a narrow toggle explains the fallback", async () => {
+	const store = createEmptyStore("/tmp");
+	const sidebar = new SidebarController({
+		getView: () => buildWorkspaceView({ epicCfg: null, store, armed: true, polling: false, epicLoading: false,
+			dispatchedIds: new Set(), activeFlows: flows }),
+		getViewMode: () => "stacks", onToggleViewMode() {}, onToggleArmed() {}, onRefresh() {},
+		renderWidget: (_width, visible) => [visible ? "sidebar" : "compact"],
+	});
+	const terminal = { columns: 80, rows: 20 };
+	const host = { terminal, requestRender() {}, showOverlay: () => ({ hide() {} }) } as unknown as TUI;
+	let message = "";
+	let widget!: { render(width: number): string[] };
+	const ctx = { mode: "tui", hasUI: true, ui: { theme,
+		setWidget(_name: string, factory: (tui: TUI, theme: Theme) => typeof widget) { widget = factory(host, theme); },
+		notify(text: string) { message = text; },
+	} } as unknown as ExtensionContext;
+	sidebar.mount(ctx);
+	await Promise.resolve();
+	assert.equal(sidebar.hasContent(), true);
+	sidebar.toggle(ctx);
+	assert.match(message, /105 columns/);
+	assert.deepEqual(widget.render(80), ["compact"]);
+	terminal.columns = 105;
+	assert.deepEqual(widget.render(105), ["sidebar"]);
+	sidebar.toggle(ctx);
+	assert.deepEqual(widget.render(105), ["compact"]);
+	sidebar.unmount();
 });
 
 test("sidebar fits ANSI, emoji, CJK and combining titles; keeps identifiers and state, including flow-only workspaces", () => {

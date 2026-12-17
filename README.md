@@ -12,7 +12,7 @@
 
 Polling runs inside Pi via batched `gh api graphql`. `pi-shepherd` adds three things:
 
-1. **Sidebar (`Alt+W` / `/sidebar`)** — A floating right-hand overlay with clickable OSC 8 links and two views:
+1. **Sidebar (`Alt+W` / `/sidebar`)** — A floating right-hand overlay with two views (105+ columns; narrower panes use compact above-editor status):
    - **`stacks`**: groups open PRs by actual git merge base (`main` first, then each integration branch as a bottom-to-top merge chain `1..N`).
    - **`epic`**: renders a GitHub epic as `Epic → Feature → Task → Open PRs` with issue statuses and milestone due dates.
    Works in plain git repos without an epic config by showing your watched PRs.
@@ -100,10 +100,10 @@ Optional. Machine-specific limits and environment variables that don't belong in
 | --- | --- |
 | `Alt+W` | Toggle the right-hand sidebar |
 | `/sidebar [stacks\|epic\|show\|hide\|toggle\|refresh]` | Switch sidebar view, show/hide, or refresh |
-| `/shepherd` | Open interactive menu (flows, parked items, watch/unwatch) |
+| `/shepherd` | Open the decision inbox; expand quiet reviews or manage watches and auto-wake |
 | `/shepherd on` / `off` | Enable or pause idle auto-wake and durable flow runner |
 | `/shepherd status [--poll] [--done]` | Show watched PRs, backlog, active flows, and sentinel status |
-| `/shepherd watch [flowId]` | Open live agent overlay for a running flow |
+| `/shepherd watch [flowId]` | Inspect a running, parked or finished flow (read-only). `[` / `]` switch flows, `↑` / `↓` scroll, `End` follows live output, `Esc` returns |
 | `/shepherd epic [--backfill]` | Watch your open PRs in the configured epic (+ `trackedPrs`), or your open PRs in the repo |
 | `/shepherd #123 [--backfill]` | Subscribe to one or more PR numbers |
 | `/shepherd refresh` | Poll watched PRs and refresh the epic tree immediately |

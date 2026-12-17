@@ -4,8 +4,36 @@
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { formatEtaCalibrationSummary, formatEtaCountdown } from "./ci-eta.ts";
+import { decisionSummary, type DecisionRow } from "./decisions.ts";
+import { formatRelativeDuration } from "./sentinel/types.ts";
 import { resolveWorktreeForBranch } from "./diff.ts";
 import type { BacklogItem, WatchStore, WorktreeInfo, WorktreeResolution } from "./types.ts";
+
+export interface NapTimer {
+	kind: "idle" | "retry";
+	reason: string;
+	at: number;
+}
+
+export function formatNapState(timer: NapTimer | undefined, blocked?: string, now = Date.now()): string {
+	if (blocked) return `blocked by ${blocked}`;
+	if (!timer || timer.at <= now) return "checking eligibility";
+	const left = timer.at - now;
+	if (timer.kind === "retry") return `${timer.reason} · recheck in ${Math.ceil(left / 1000)}s`;
+	const duration = formatRelativeDuration(left);
+	return `eligible in ${duration.startsWith("<") ? "" : "~"}${duration} (${timer.reason})`;
+}
+
+export function formatDecisionReport(rows: DecisionRow[]): string {
+	const lines = [decisionSummary(rows)];
+	for (const row of rows) {
+		if (row.tier >= 2) break;
+		const tag = row.flow?.repo ?? row.item?.repo ?? row.pr?.repo ?? "";
+		const staged = row.item?.draftReply || row.flow?.hasDraftReply ? " · draft not posted" : "";
+		lines.push(`- ${tag}${row.tag} · ${row.label}${staged} · ${row.title.replace(/\s+/g, " ")}`);
+	}
+	return lines.join("\n");
+}
 
 function formatWorktreeLine(res: WorktreeResolution): string {
 	if (res.worktreePath) {

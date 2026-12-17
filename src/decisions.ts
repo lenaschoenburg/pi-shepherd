@@ -19,6 +19,7 @@ export function priority(flow?: ActiveFlowView, pr?: Facts, parked = false): Dec
 	if (pr?.inMergeQueue || flow?.reviewState === "queued") {
 		return { tier: 2, label: pr?.mergeQueuePosition ? `Queue #${pr.mergeQueuePosition}` : "In queue" };
 	}
+	if (flow?.ciWaitAttempt) return { tier: 2, label: `CI wait ${flow.ciWaitAttempt}/3` };
 	if (pr?.checkState === "failing" || flow?.reviewState === "failed") return { tier: 2, label: "CI failing" };
 	if (flow?.pendingCi || flow?.reviewState === "ci" || pr?.checkState === "pending") {
 		return { tier: 2, label: pr?.ciEta?.waitingForRunner ? "CI queued" : pr?.ciEta ? `CI ${formatEtaCountdown(pr.ciEta.etaAt)}` : "CI pending" };
@@ -67,7 +68,7 @@ export function decisionRows(store: WatchStore, flows: ActiveFlowView[]): Decisi
 }
 
 export function decisionSummary(rows: DecisionRow[]): string {
-	return groups.map((label, i) => `${rows.filter(r => r.tier === i).length} ${label.toLowerCase()}`).join(" · ");
+	return groups.map((label, i) => `${label}: ${rows.filter(r => r.tier === i).length}`).join(" · ");
 }
 
 export function compactWidget(rows: DecisionRow[], width: number, sidebarVisible: boolean, theme: Theme): string[] {

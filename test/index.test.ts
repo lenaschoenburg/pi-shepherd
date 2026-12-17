@@ -25,7 +25,10 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 			getBranch: () => ["shepherd-mode", "shepherd-flow-armed"].map(customType => ({ type: "custom", customType, data: { armed } })),
 		},
 	};
-	type Tool = { execute(id: string, params: object, signal: undefined, update: undefined, context: object): Promise<{content: {text: string}[]}> };
+	type Tool = {
+		execute(id: string, params: object, signal: undefined, update: undefined, context: object): Promise<{content: {text: string}[]}>;
+		renderResult(result: object, options: object, theme: object, context: object): { render(width: number): string[] };
+	};
 	let tool!: Tool;
 	const pi = {
 		exec,
@@ -40,10 +43,19 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 		await emit("session_shutdown");
 		fs.rmSync(cwd, { recursive: true, force: true });
 	});
-	return { cwd, paths, entries, ctx, emit, execute: (params: object) => tool.execute("test", params, undefined, undefined, ctx) };
+	return { cwd, paths, entries, ctx, emit, tool, execute: (params: object) => tool.execute("test", params, undefined, undefined, ctx) };
 }
 
 const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+
+test("collapsed tool failures never display a success check", t => {
+	const pi = session(t, async () => ok(""));
+	const component = pi.tool.renderResult({ content: [{ type: "text", text: "Gate changed" }] },
+		{ expanded: false, isPartial: false }, { fg: (_: string, text: string) => text }, { isError: true });
+	const text = component.render(80).join("");
+	assert.match(text, /✗ Gate changed/);
+	assert.doesNotMatch(text, /✓/);
+});
 
 test("a green flow waiting on human review keeps its own repo and does not claim pending CI", () => {
 	const flow = {
@@ -68,6 +80,8 @@ test("unarmed session never probes for auto-nap; failed start stays unarmed and 
 	fs.writeFileSync(pi.paths.legacyLockPath, JSON.stringify({ pid: process.pid }));
 	const status = (await pi.execute({ action: "status" })).content[0]!.text;
 	assert.match(status, /flow runner active in another session/);
+	assert.match(status, /another session owns runner/);
+	assert.match(status, /^NEEDS YOU: 0.*Sentinel/s);
 	assert.match(status, /Sentinel/);
 	assert.equal(fs.existsSync(pi.paths.dbPath), false);
 	assert.equal(probes, 0);

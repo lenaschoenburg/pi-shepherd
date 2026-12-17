@@ -183,7 +183,8 @@ export type FlowSummaryRecord = {
 	statusLine: string;
 	pendingCi?: boolean;
 	observed?: FlowObservation;
-	/** Display-only result of the latest human review poll. Older ledgers omit it. */
+	/** Display-only hints from the current step. Older ledgers omit these. */
+	ciWaitAttempt?: number;
 	reviewState?: "approved" | "conflict" | "queued" | "failed" | "ci" | "review";
 	reviewRound: number;
 	botFixRound: number;

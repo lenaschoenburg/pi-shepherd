@@ -48,6 +48,9 @@ import {
 	buildFooterBadge,
 	buildWidgetLines,
 	formatItemDetail,
+	formatDecisionReport,
+	formatNapState,
+	type NapTimer,
 	formatStatusReport,
 	formatWakeMessage,
 } from "./format.ts";
@@ -305,7 +308,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let pollTimer: ReturnType<typeof setTimeout> | undefined;
 	let epicRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 	let idleNapTimer: ReturnType<typeof setTimeout> | undefined;
-	let idleNapTargetAtMs: number | null = null;
+	let napTimer: NapTimer | undefined;
 	let lastShepherdActivityMs = Date.now();
 	let napCooldownUntilMs = 0;
 	let idleSequence = 0;
@@ -429,7 +432,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			clearTimeout(idleNapTimer);
 			idleNapTimer = undefined;
 		}
-		idleNapTargetAtMs = null;
+		napTimer = undefined;
 	}
 
 	function buildFlowPrRefs(): FlowPrRef[] {
@@ -579,21 +582,27 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 	}
 
+	function napStatus(): string {
+		if (flowController.managedElsewhere) return "another session owns runner";
+		if (!armed || !flowController.ownsRunner) return "auto-wake off";
+		if (napInFlight) return "nap request in progress";
+		const count = flowController.getActiveFlowViews().filter(isActiveFlowWorking).length;
+		const blocker = count ? `${count} active flow${count === 1 ? "" : "s"}` : catchingUp ? "post-wake sync" :
+			compacting ? "compaction" : store.items.some(i => i.status === "open") ? "open backlog" :
+			!activeCtx?.isIdle() ? "active session" : isReservedByAnotherWake(activeCtx) ? "pending wake" : undefined;
+		return formatNapState(napTimer, blocker);
+	}
+
+	function decisionReport() {
+		return formatDecisionReport(decisionRows(store, flowController.managedElsewhere ? [] : flowController.getActiveFlowViews()));
+	}
+
 	async function formatSentinelStatusSection(): Promise<string | null> {
 		const cfg = loadSentinelHostConfig();
 		if (!cfg) return null;
 		const st = await fetchSentinelStatus(cfg);
-		if (!st) {
-			return `**Sentinel:** unreachable (${cfg.url})`;
-		}
-		let autoNapNote = "auto-nap=off";
-		if (cfg.autoNapIdleMin) {
-			const armedNote =
-				idleNapTargetAtMs !== null
-					? ` (armed: ~${formatRelativeDuration(Math.max(0, idleNapTargetAtMs - Date.now()))} left)`
-					: " (disarmed: active)";
-			autoNapNote = `auto-nap=${cfg.autoNapIdleMin}m idle${armedNote}`;
-		}
+		const autoNapNote = cfg.autoNapIdleMin ? `Auto-nap (${cfg.autoNapIdleMin}m idle): ${napStatus()}` : "Auto-nap: off";
+		if (!st) return `**Sentinel:** unreachable (${cfg.url}) | ${autoNapNote}`;
 		const compactPct = cfg.compactBeforeNapPercent ?? DEFAULT_COMPACT_BEFORE_NAP_PERCENT;
 		const compactNote = compactPct > 0 ? `compact>=${compactPct}%` : "compact=off";
 		const parts = [`**Sentinel:** ${st.status} (${cfg.url})`, `VM=${st.vmStatus}`, autoNapNote, compactNote];
@@ -623,9 +632,9 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (myGen !== generation) return;
 		disarmIdleNapTimer();
 		const sequence = idleSequence;
-		function retry(delayMs = 60_000) {
+		function retry(reason: string, delayMs = 60_000, kind: NapTimer["kind"] = "retry") {
 			if (sequence !== idleSequence || myGen !== generation) return;
-			idleNapTargetAtMs = Date.now() + delayMs;
+			napTimer = { kind, reason, at: Date.now() + delayMs };
 			idleNapTimer = setTimeout(() => {
 				if (sequence === idleSequence) void scheduleIdleNapCheck(myGen);
 			}, delayMs);
@@ -633,7 +642,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		try {
 			const cfg = loadSentinelHostConfig();
 			if (!cfg?.autoNapIdleMin || !canAutoNap(sequence)) return;
-			if (!flowController.ownsAutoNap) return retry();
+			if (!flowController.ownsAutoNap) return retry("another runner active");
 			const [safety, lastPtyInputMs] = await Promise.all([
 				checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec }),
 				getLatestUserPtyInputAtMs(exec),
@@ -646,15 +655,18 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				hasActiveWork: safety.hasActiveFlowWork, hasExternalBuild: safety.hasExternalBuild,
 			});
 			if (decision.action === "disarm") return;
-			if (decision.action === "arm") return retry(decision.delayMs);
+			if (decision.action === "arm") {
+				return decision.limitingClock ? retry(decision.limitingClock, decision.delayMs, "idle")
+					: retry("blocked by external build", decision.delayMs);
+			}
 			const target = computeAutoNapWakeAtMs(cfg, now);
-			if (!target || polling) return retry();
+			if (!target || polling) return retry(polling ? "GitHub poll in progress" : "no wake target");
 			await executeNap({
 				auto: { sequence, wakeAtMs: target.wakeAtMs },
 				reason: `auto-nap after ${cfg.autoNapIdleMin}m idle (wake by ${target.label})`,
 			});
 		} catch {
-			retry();
+			retry("nap check deferred");
 		}
 	}
 
@@ -1460,7 +1472,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			| { itemId?: number; repo?: string; prNumber?: number; kind?: string; actorKind?: string; summary?: string }
 			| undefined;
 		const header = details?.itemId
-			? `${theme.fg("accent", theme.bold(`👁 shepherd #${details.itemId}`))} ${theme.fg("muted", `PR #${details.prNumber}`)} ${theme.fg("dim", `(${details.kind})`)} — ${details.summary ?? ""}`
+			? `${theme.fg("accent", theme.bold(`👁 shepherd #${details.itemId}`))} ${theme.fg("muted", `PR #${details.prNumber}`)} ${theme.fg("dim", `(${details.kind?.replaceAll("_", " ") ?? "event"})`)} — ${details.summary ?? ""}`
 			: `${theme.fg("accent", theme.bold("👁 shepherd"))} event`;
 
 		if (options.expanded) {
@@ -1558,7 +1570,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					flowController.getFlowsStatusSection(ctx),
 					formatSentinelStatusSection(),
 				]);
-				const sections = [backlogReport, flowSection, sentinelSection].filter(Boolean);
+				const sections = [decisionReport(), sentinelSection, backlogReport, flowSection].filter(Boolean);
 				const text = truncateToolText(sections.join("\n\n---\n\n"));
 				return {
 					content: [{ type: "text", text }],
@@ -1811,6 +1823,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		renderCall(args, theme, context) {
 			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
 			const parts = [theme.fg("toolTitle", theme.bold("shepherd")), theme.fg("muted", args.action)];
+			if (args.flowId) parts.push(theme.fg("accent", args.flowId));
+			if (args.decision || args.command) parts.push(theme.fg("muted", args.decision ?? args.command!));
 			if (typeof args.id === "number") parts.push(theme.fg("accent", `#${args.id}`));
 			if (Array.isArray(args.prs) && args.prs.length > 0) {
 				parts.push(theme.fg("dim", args.prs.map((n: number) => `#${n}`).join(",")));
@@ -1823,7 +1837,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 		renderResult(result, { expanded, isPartial }, theme, context) {
 			if (isPartial) {
-				return new Text(theme.fg("warning", "Polling GitHub…"), 0, 0);
+				return new Text(theme.fg("muted", "Shepherd working…"), 0, 0);
 			}
 			const raw = result.content[0]?.type === "text" ? result.content[0].text : "";
 			const firstLine = raw.split(/\r?\n/)[0] ?? "OK";
@@ -1832,7 +1846,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			}
 			const hasMore = raw.includes("\n");
 			const hint = hasMore ? ` (${context.keyHint("app.tools.expand", "to expand")})` : "";
-			return new Text(`${theme.fg("success", "✓")} ${firstLine}${theme.fg("dim", hint)}`, 0, 0);
+			const icon = context.isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
+			return new Text(`${icon} ${firstLine}${theme.fg("dim", hint)}`, 0, 0);
 		},
 	});
 
@@ -2007,7 +2022,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					flowController.getFlowsStatusSection(ctx),
 					formatSentinelStatusSection(),
 				]);
-				const text = [backlogText, flowSection, sentinelSection].filter(Boolean).join("\n\n---\n\n");
+				const text = [decisionReport(), sentinelSection, backlogText, flowSection].filter(Boolean).join("\n\n---\n\n");
 				pi.sendMessage(
 					{
 						customType: STATUS_MESSAGE_TYPE,
@@ -2143,10 +2158,11 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const selection: InboxSelection = { expanded: false };
 			while (true) {
 				store = reloadStoreFromDisk(store);
-				const local = flowController.canCollect;
+				const local = !flowController.managedElsewhere;
 				const rows = decisionRows(store, local ? flowController.getActiveFlowViews() : []);
 				const mode = local ? armed ? "auto-wake ON" : "collect only" : "Flows managed in another session";
-				const id = await pickDecision(ctx, `Shepherd · ${mode}`, rows, selection);
+				const nap = loadSentinelHostConfig()?.autoNapIdleMin ? ` · Nap: ${napStatus()}` : "";
+				const id = await pickDecision(ctx, `Shepherd · ${mode}${nap}`, rows, selection);
 				if (!id) return;
 				selection.id = id;
 				if (id === "manage") break;

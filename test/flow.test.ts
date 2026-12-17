@@ -921,6 +921,9 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				startScheduling: true,
 			});
 
+			const readyDetails = await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!);
+			assert.match(readyDetails.join("\n"), /Reviewers:/);
+			assert.equal(calls.markedReady, 0, "inspecting a restored gate must not approve it");
 			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", message: "needs revisions" }), /explicit/);
 			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", decision: "reply" }), /Ready requires/);
 			await eng3.replyFlow({ flowId: "flow-42", decision: "approve", reviewers: ["override-reviewer"] });
@@ -958,6 +961,8 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				return l.flows["flow-42"]?.phase === "awaiting_human_decision";
 			});
 
+			const feedbackDetails = await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!);
+			assert.match(feedbackDetails.join("\n"), /review comment #\d+/);
 			assert.equal(calls.reviewReplies.length, 0, "MUST NOT auto-post reply to substantial human comment");
 
 			// #73808: private agent instructions can never become a public reply.
@@ -3985,6 +3990,7 @@ describe("prompt & config papercut guards", () => {
 			const readyNotif = ledger.pendingNotifications.find((n) => n.flowId === "copilot-cap-2" && n.message.includes("Ready-for-Human-Review"));
 			assert.ok(readyNotif, "Should notify Coordinator for Ready gate");
 			assert.match(readyNotif.message, /Bot review cap \(2\/2\) reached/);
+			assert.ok((await eng.inspectProgress(ledger.flows["copilot-cap-2"]!)).includes("Bot review 2/2"));
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

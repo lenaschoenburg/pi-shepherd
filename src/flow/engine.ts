@@ -1199,7 +1199,7 @@ export class PrFlowEngine {
 		}
 		if (cp.botReviewRound) lines.push(`Bot review ${cp.botReviewRound}/${input.maxBotReviewRounds ?? 2}`);
 		if (cp.humanAutoFixRounds) lines.push(`Auto-fix ${cp.humanAutoFixRounds}/${Math.max(1, Math.min(input.maxBotFixRounds, 3))}`);
-		if (cp.watermark.waitCount) lines.push(`CI wait attempt ${cp.watermark.waitCount}/3`);
+		if (cp.watermark.waitCount && !flow.ciWaitAttempt) lines.push(`CI wait attempt ${cp.watermark.waitCount}/3`);
 		if (cp.pendingFeedback?.length && cp.phase === "awaiting_human_decision") {
 			for (const target of cp.pendingFeedback) {
 				const location = target.kind === "review_thread" ? `review comment #${target.commentId ?? "?"} ${target.path ?? ""}`

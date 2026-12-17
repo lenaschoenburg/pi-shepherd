@@ -37,6 +37,7 @@ import {
 	resolveProjectRoot,
 	resolveStoragePaths,
 } from "./config.ts";
+import { formatGitHubReply } from "./github.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
 	type FlowLedgerState,
@@ -86,6 +87,7 @@ export interface ActiveFlowView {
 	pendingCi: boolean;
 	observed?: FlowSummaryRecord["observed"];
 	reviewState?: FlowSummaryRecord["reviewState"];
+	ciWaitAttempt?: number;
 	title: string;
 	branch: string;
 	baseBranch: string;
@@ -95,6 +97,7 @@ export interface ActiveFlowView {
 	phase: string;
 	state: "working" | "waiting" | "attention" | "paused";
 	badgeText: string;
+	hasDraftReply?: boolean;
 	detail?: string;
 	turns?: number;
 	costUsd: number;
@@ -130,6 +133,16 @@ function formatDuration(ms: number): string {
 	if (mins < 60) return `${mins}m${String(rem).padStart(2, "0")}s`;
 	const hrs = Math.floor(mins / 60);
 	return `${hrs}h${String(mins % 60).padStart(2, "0")}m`;
+}
+
+function attentionLabel(kind: string): string {
+	switch (kind) {
+		case "ready_for_human_gate": return "Ready";
+		case "ask_coordinator": return "Question";
+		case "human_feedback": return "Feedback";
+		case "stuck_or_failed": return "Stuck";
+		default: return kind.replaceAll("_", " ");
+	}
 }
 
 function humanPhaseLabel(phase: string): string {
@@ -194,14 +207,7 @@ export function buildActiveFlowViews(
 
 		if (f.pendingAttention) {
 			state = "attention";
-			badgeText =
-				f.pendingAttention.kind === "ready_for_human_gate"
-					? "Ready"
-					: f.pendingAttention.kind === "ask_coordinator"
-						? "Question"
-						: f.pendingAttention.kind === "human_feedback"
-							? "Feedback"
-							: "Stuck";
+			badgeText = attentionLabel(f.pendingAttention.kind);
 			detail = f.pendingAttention.summary.replace(/\s+/g, " ").trim().slice(0, 90);
 		} else if (f.phase === "paused") {
 			state = "paused";
@@ -226,6 +232,7 @@ export function buildActiveFlowViews(
 			repo: f.repo,
 			observed: f.observed,
 			reviewState: f.reviewState,
+			ciWaitAttempt: f.ciWaitAttempt,
 			pendingCi: (f.phase === "bot_review_loop" || f.phase === "human_review_loop") && f.pendingCi === true,
 			title: f.title,
 			branch: f.branch,
@@ -236,6 +243,7 @@ export function buildActiveFlowViews(
 			phase: f.phase,
 			state,
 			badgeText,
+			hasDraftReply: Boolean(f.pendingAttention?.draftReply),
 			detail,
 			turns: live?.turns,
 			costUsd,
@@ -248,13 +256,13 @@ export function buildActiveFlowViews(
 
 function formatFlowLine(f: FlowSummaryRecord, live?: LiveFlowActivity): string {
 	const prTag = f.prNumber ? `PR #${f.prNumber}` : f.branch;
-	const attention = f.pendingAttention ? ` ⚠ ${f.pendingAttention.kind}` : "";
+	const attention = f.pendingAttention ? ` ⚠ ${attentionLabel(f.pendingAttention.kind)}` : "";
 	const costVal = f.totalCostUsd + (live?.liveCostUsd ?? 0);
 	const cost = costVal > 0 ? ` ($${costVal.toFixed(2)})` : "";
 	const liveBits = live
 		? ` [t${live.turns} · ${formatDuration(Date.now() - (f.stepStartedAt ?? f.updatedAt))} · ${live.summary}]`
 		: "";
-	return `• ${f.flowId} [${f.phase}] ${prTag} — ${f.statusLine}${liveBits}${attention}${cost}`;
+	return `• ${f.flowId} [${humanPhaseLabel(f.phase)}] ${prTag} — ${f.statusLine}${liveBits}${attention}${cost}`;
 }
 
 function formatStatusReport(
@@ -389,7 +397,8 @@ export class FlowWatchOverlay implements Component {
 		try {
 			const snap = await this.#loadSnapshot(id);
 			if (this.#disposed || id !== this.#ids[this.#index]) return;
-			if (snap.flow?.phase !== this.#snapshot?.flow?.phase || snap.flow?.pendingAttention?.id !== this.#snapshot?.flow?.pendingAttention?.id) {
+			if (snap.flow?.phase !== this.#snapshot?.flow?.phase || snap.live?.conversationId !== this.#snapshot?.live?.conversationId ||
+				snap.flow?.pendingAttention?.id !== this.#snapshot?.flow?.pendingAttention?.id) {
 				this.#scrollTop = 0;
 				this.#follow = Boolean(snap.live && !snap.flow?.pendingAttention);
 			}
@@ -477,7 +486,7 @@ export class FlowWatchOverlay implements Component {
 				for (const info of snap.progress) pin(info);
 			} else {
 				body.push(attention?.question ?? attention?.summary ?? f.statusLine, ...snap.progress);
-				if (attention?.draftReply) body.push(t.bold("Staged reply · not posted"), attention.draftReply);
+				if (attention?.draftReply) body.push(t.bold("Staged reply · not posted"), formatGitHubReply(attention.draftReply));
 				if (costs) body.push(`Steps: ${costs.replaceAll("_", " ")}`);
 				if (f.lastSummary && f.lastSummary !== attention?.summary) body.push(t.bold("Summary"), f.lastSummary);
 				if (f.lastDiffStat) body.push(t.bold("Diff stat"), f.lastDiffStat);
@@ -593,6 +602,10 @@ export class FlowController {
 		return buildActiveFlowViews(this.#ledger, this.#live);
 	}
 
+	get managedElsewhere(): boolean {
+		return !this.#engine && hasLiveRunner(this.#projectRoot, true);
+	}
+
 	get canCollect(): boolean {
 		return !!this.#engine || !hasLiveRunner(this.#projectRoot);
 	}
@@ -630,7 +643,7 @@ export class FlowController {
 	async openWatchOverlay(ctx: ExtensionCommandContext, requestedId?: string): Promise<string | undefined> {
 		this.#ctx = ctx;
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
-		if (!this.canCollect) {
+		if (this.managedElsewhere) {
 			ctx.ui.notify("Flows managed in another session", "info");
 			return;
 		}
@@ -851,7 +864,6 @@ export class FlowController {
 		}
 	}
 
-
 	async #maybeDispatchWake(): Promise<void> {
 		if (!this.#armed || !this.#engine || !this.#ctx || this.#agentBusy) return;
 		if (!this.#ctx.isIdle() || this.#ctx.hasPendingMessages()) return;
@@ -867,17 +879,10 @@ export class FlowController {
 		this.#agentBusy = true;
 
 		const flow = this.#ledger.flows[next.flowId];
-		const firstLine =
-			next.message
-				.split("\n")
-				.map((l) => l.trim())
-				.find((l) => l.length > 0 && !l.startsWith("[shepherd:") && !l.startsWith("[pr-flow:")) ??
-			next.message.split("\n")[0] ??
-			"";
-		const summary = (flow?.pendingAttention?.summary ?? firstLine.replace(/^\[(?:shepherd|pr-flow):[^\]]+\]\s*/, ""))
-			.replace(/\s+/g, " ")
-			.trim()
-			.slice(0, 140);
+		const firstLine = next.message.replace(/^\[(?:shepherd|pr-flow):[^\]]+\]\s*/, "").trim().split("\n")[0] ?? "";
+		const attention = flow?.pendingAttention?.id === next.id ? flow.pendingAttention : undefined;
+		const summary = truncateToWidth((attention?.summary ?? firstLine).replace(/https?:\/\/\S+/g, "")
+			.replace(/\(\)/g, "").replace(/\s+/g, " ").trim(), 140);
 
 		this.#pi.sendMessage(
 			{
@@ -894,7 +899,7 @@ export class FlowController {
 					kind: next.kind,
 					phase: flow?.phase,
 					prNumber: flow?.prNumber,
-					attentionKind: flow?.pendingAttention?.kind,
+					attentionKind: attention?.kind,
 					summary,
 				},
 			},
@@ -1005,7 +1010,7 @@ export class FlowController {
 	#registerMessageRenderer(): void {
 		const renderCard = (
 			message: { content?: unknown; details?: unknown },
-			options: { expanded: boolean },
+			options: { expanded: boolean; keyHint: (key: "app.tools.expand", description: string) => string },
 			theme: Theme,
 		) => {
 			const details = message.details as
@@ -1037,16 +1042,13 @@ export class FlowController {
 							? "⚠"
 							: "⚡";
 
-			const flowTag = details?.flowId ? ` ${details.flowId}` : "";
-			const prTag = details?.prNumber ? ` ${theme.fg("muted", `PR #${details.prNumber}`)}` : "";
-			const phaseTag = details?.attentionKind
-				? ` ${theme.fg("dim", `(${details.attentionKind})`)}`
-				: details?.phase
-					? ` ${theme.fg("dim", `[${details.phase}]`)}`
-					: "";
-			const summaryText = details?.summary ? ` — ${details.summary}` : "";
-			const baseHeader = `${theme.fg(color, theme.bold(`${icon} shepherd${flowTag}`))}${prTag}${phaseTag}${summaryText}`;
-			const expandHint = theme.fg("dim", " (click to expand)");
+			const tag = details?.prNumber ? `#${details.prNumber}` : details?.flowId ?? "Shepherd";
+			const label = details?.attentionKind ? attentionLabel(details.attentionKind)
+				: details?.phase ? humanPhaseLabel(details.phase) : "";
+			const summary = details?.summary ? ` — ${truncateToWidth(details.summary, 70)}` : "";
+			const baseHeader = `${theme.fg(color, theme.bold(`${icon} ${tag} ${label}`))}${summary}`;
+			const hint = options.keyHint("app.tools.expand", "to expand");
+			const expandHint = hint ? theme.fg("dim", ` (${hint})`) : "";
 
 			const eventKey = details?.eventId;
 			const saved = eventKey ? this.#expandedEventIds.get(eventKey) : undefined;
