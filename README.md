@@ -63,7 +63,7 @@ Optional. Searched upward from the cwd, stopping before `$HOME`. Machine-indepen
   "trackedPrs": [12399],
   "ignoreChecks": [{ "workflow": "License Check", "whenStacked": true }],
   "flow": {
-    "models": { "review": "github-copilot/claude-opus-5.5:high" },
+    "models": { "review": "github-copilot/gpt-6.3-astra:xhigh" },
     "pr": { "labels": ["component/core"], "trimAutoReviewers": true }
   }
 }

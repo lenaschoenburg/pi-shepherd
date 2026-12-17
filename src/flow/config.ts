@@ -16,11 +16,11 @@ import type {
 export const DEFAULT_MODELS: FlowModelsConfig = {
 	implement: "github-copilot/gpt-6.3-astra:high",
 	simplify: "github-copilot/gpt-6.3-astra:high",
-	review: "github-copilot/claude-opus-5.5:high",
+	review: "github-copilot/gpt-6.3-astra:xhigh",
 	describe: "github-copilot/gemini-4-neon:high",
 	fix: "github-copilot/gpt-6.3-astra:high",
-	triage: "github-copilot/claude-opus-5.5:high",
-	ciTriage: "github-copilot/claude-sonnet-5.5:medium",
+	triage: "github-copilot/gpt-6.3-astra:high",
+	ciTriage: "github-copilot/gpt-6.3-astra:medium",
 };
 
 export const DEFAULT_PR_CONFIG: PrMetadataConfig = {

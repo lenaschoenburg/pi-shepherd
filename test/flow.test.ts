@@ -2741,7 +2741,7 @@ describe("prompt & config papercut guards", () => {
 
 		// Default config loads ciTriage model
 		fs.writeFileSync(path.join(tmpDir, ".shepherd.json"), JSON.stringify({ repo: "org/repo", ignoreChecks: [] }));
-		assert.equal(loadProjectFlowConfig(tmpDir, { hostConfigPath: path.join(tmpDir, "host.json") }).models.ciTriage, "github-copilot/claude-sonnet-5.5:medium");
+		assert.equal(loadProjectFlowConfig(tmpDir, { hostConfigPath: path.join(tmpDir, "host.json") }).models.ciTriage, "github-copilot/gpt-6.3-astra:medium");
 
 		let releaseHolder: (() => void) | undefined;
 		let notifyHolderStarted: (() => void) | undefined;
