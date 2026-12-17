@@ -21,6 +21,9 @@ export function draftPlan(snapshot: PrSnapshot, cp: Checkpoint, input: PRDeliver
 	if (checks.state === "success") {
 		delete watermark.seenFailedSha;
 		delete watermark.waitCount;
+		delete watermark.waitSha;
+	} else if (checks.state === "pending" && watermark.waitSha !== snapshot.headRefOid) {
+		delete watermark.seenFailedSha;
 	}
 	const maxBotReviewRounds = input.maxBotReviewRounds ?? 2;
 	const botReviewCapReached = (cp.botReviewRound ?? 0) >= maxBotReviewRounds;
@@ -112,7 +115,7 @@ export function acknowledge(cp: Checkpoint): Checkpoint {
 }
 
 /** Queued steps already paid for their slot in the previous checkpoint. */
-export function admitStep(input: PRDeliveryInput, cp: Checkpoint, step: QueuedAgentStep["step"] | "no_action"): Checkpoint | string {
+export function admitStep(input: PRDeliveryInput, cp: Checkpoint, step: QueuedAgentStep["step"]): Checkpoint | string {
 	if (cp.phase === "wait_local_slot") return cp;
 	if (step === "bot_fix") {
 		const botFixRound = cp.botFixRound + 1;
@@ -121,7 +124,7 @@ export function admitStep(input: PRDeliveryInput, cp: Checkpoint, step: QueuedAg
 		if (botReviewRound > (input.maxBotReviewRounds ?? 2)) return "Bot review cap reached";
 		return { ...cp, botFixRound, botReviewRound };
 	}
-	if ((step === "human_fix" || step === "no_action") && cp.phase !== "awaiting_human_decision") {
+	if (step === "human_fix" && cp.phase !== "awaiting_human_decision") {
 		const cap = Math.max(1, Math.min(input.maxBotFixRounds, 3));
 		const humanAutoFixRounds = (cp.humanAutoFixRounds ?? 0) + 1;
 		if (humanAutoFixRounds > cap) return `Ready auto-fix cap (${cap}) reached on PR #${cp.prNumber}`;

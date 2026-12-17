@@ -1268,11 +1268,9 @@ export function createPRDeliveryTask(params: {
 					const triaged = parseTriageVerdict(answerText);
 					const feedback = cp.pendingFeedback ?? [];
 					if (triaged.classification === "NO_ACTION") {
-						const admitted = admitStep(task.input, baseNext, "no_action");
-						if (typeof admitted === "string") return parkFailure(task, baseNext, runtime, context, "human_review_loop", admitted);
 						await runtime.commit(() => ({
 							status: "running",
-							checkpoint: stripUndefined({ ...acknowledge(admitted), phase: "human_review_loop", lastSummary: triaged.summary }),
+							checkpoint: stripUndefined({ ...acknowledge(baseNext), phase: "human_review_loop", lastSummary: triaged.summary }),
 						}), context);
 						notify();
 						return;

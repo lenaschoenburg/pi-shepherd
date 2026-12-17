@@ -62,11 +62,16 @@ export function parseReviewVerdict(text: string): ReviewVerdict {
 }
 
 function finalMarker<T extends string>(text: string, marker: string, allowed: readonly T[]): T | undefined {
-	const lines = text.trim().split(/\r?\n/);
-	const markers = lines.filter(line => line.toUpperCase().includes(marker));
-	if (markers.length !== 1 || markers[0] !== lines.at(-1)) return;
-	const line = markers[0]!.trim().toUpperCase();
-	return allowed.find(value => line === `${marker}: ${value}`);
+	let verdict: T | undefined;
+	for (const raw of text.split(/\r?\n/)) {
+		const line = raw.replace(/^[*`\s]+|[*`\s]+$/g, "").toUpperCase();
+		if (!line.startsWith(`${marker}:`)) continue;
+		const token = line.slice(marker.length + 1).trim();
+		const match = allowed.find(value => token === value);
+		if (!match || (verdict && verdict !== match)) return;
+		verdict = match;
+	}
+	return verdict;
 }
 
 export function parseCiTriageVerdict(text: string) {

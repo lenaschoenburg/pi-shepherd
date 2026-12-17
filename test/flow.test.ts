@@ -52,7 +52,7 @@ import {
 	parseTriageVerdict,
 	sanitizePrDescription,
 } from "../src/flow/verdicts.ts";
-import { ciWait, copilotAction, gateDecision, readyPlan, recoveryPhase } from "../src/flow/policy.ts";
+import { ciWait, copilotAction, draftPlan, gateDecision, readyPlan, recoveryPhase } from "../src/flow/policy.ts";
 import { createEmptyWatermark, FlowLedgerDoc, parseModelSpec, type PRDeliveryCheckpoint, type PRDeliveryInput } from "../src/flow/types.ts";
 import {
 	PrFlowEngine,
@@ -196,8 +196,23 @@ describe("delivery safety policy", () => {
 		assert.equal(copilotAction(requested, 1_800_000), "timeout");
 		assert.equal(recoveryPhase({ ...cp, phase: "wait_local_slot", waitReturnPhase: "bot_review_loop",
 			queuedStep: { step: "human_fix", prompt: "", modelSpec: "", readOnly: false, statusLine: "" } }, "implement"), "human_review_loop");
-		for (const text of ["", "CI_TRIAGE_VERDICT: CODE_FIX_NEEDED_extra", "CI_TRIAGE_VERDICT: WAIT_CI\nCI_TRIAGE_VERDICT: CODE_FIX_NEEDED", "CI_TRIAGE_VERDICT: CODE_FIX_NEEDED\nnot sure"]) {
+	});
+
+	it("accepts standalone Markdown verdicts but rejects malformed, missing and conflicting values", () => {
+		assert.equal(parseCiTriageVerdict("My CI_TRIAGE_VERDICT follows:\n `CI_TRIAGE_VERDICT: CODE_FIX_NEEDED` ").verdict, "CODE_FIX_NEEDED");
+		assert.equal(parseBotFixVerdict("**BOT_FIX_VERDICT: FIXED**\nBOT_FIX_VERDICT: FIXED"), "FIXED");
+		assert.equal(parseBotFixVerdict("BOT_FIX_VERDICT: WAIT_CI\n`BOT_FIX_VERDICT: FIXED`"), undefined);
+		for (const text of ["", "CI_TRIAGE_VERDICT: CODE_FIX_NEEDED_extra", "CI_TRIAGE_VERDICT: WAIT_CI\nCI_TRIAGE_VERDICT: CODE_FIX_NEEDED", "Maybe CI_TRIAGE_VERDICT: CODE_FIX_NEEDED"]) {
 			assert.equal(parseCiTriageVerdict(text).verdict, undefined);
+		}
+	});
+
+	it("rearms a manual same-head rerun but never resets WAIT_CI on pending", () => {
+		const snapshot = baseSnapshot({ checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] });
+		const sha = snapshot.headRefOid;
+		for (const waitSha of [undefined, sha]) {
+			const plan = draftPlan(snapshot, { ...cp, watermark: { ...cp.watermark, seenFailedSha: sha, waitSha } }, input, []);
+			assert.equal(plan.watermark.seenFailedSha, waitSha);
 		}
 	});
 
