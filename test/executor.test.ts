@@ -93,10 +93,26 @@ test("no fallback force or public replies after non-fast-forward, stale HEAD, cl
 	assert.deepEqual(calls, []);
 });
 
+test("records a public reply even if a later bot resolution fails", async () => {
+	const { gateway, input, cp, snapshot } = setup();
+	cp.waitStep = "bot_fix";
+	cp.readyPush = undefined;
+	snapshot.isDraft = true;
+	snapshot.threads[0]!.comments[0]!.actorKind = "bot";
+	gateway.resolveReviewThread = async () => { throw new Error("resolution failed"); };
+	const receipts: string[] = [];
+	await assert.rejects(publishWriter(gateway, input, cp, [{ threadId: "T", body: "Fixed", resolve: true }],
+		async () => {}, async id => { receipts.push(id); }), /resolution failed/);
+	assert.deepEqual(receipts, ["posted"]);
+});
+
 test("triage and writer share the same bounded executor rerun budget and pinned SHA", async () => {
 	const { gateway, input, cp, snapshot, calls } = setup();
 	cp.pendingCiChecks = [{ name: "CI", status: "COMPLETED", conclusion: "FAILURE", url: "https://github.com/org/project/actions/runs/123/job/42" }];
 	snapshot.isDraft = true;
+	snapshot.checks = [];
+	await assert.rejects(rerunFailures(gateway, input, cp, snapshot), /No settled/);
+	assert.deepEqual(calls, []);
 	snapshot.checks = cp.pendingCiChecks;
 	for (const step of ["ci_triage", "bot_fix"] as const) {
 		cp.waitStep = step;

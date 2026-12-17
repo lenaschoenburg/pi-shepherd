@@ -3586,6 +3586,10 @@ describe("prompt & config papercut guards", () => {
 					"TRIAGE_CLASSIFICATION: NO_ACTION\nTRIAGE_SUMMARY:\nCelebratory approval with no requested changes or remarks.\nDRAFT_REPLY:\n",
 				);
 			},
+			...Array.from({ length: 3 }, () => async () => {
+				promptsSeen.push("praise");
+				return fauxAssistantMessage("TRIAGE_CLASSIFICATION: NO_ACTION");
+			}),
 		]);
 
 		const approvedSnap = baseSnapshot({
@@ -3612,7 +3616,10 @@ describe("prompt & config papercut guards", () => {
 			async getCommitLog() { return "- sha-73674"; },
 			async openDraftPr() { return { number: 73674, url: approvedSnap.url, nodeId: "PR_73674", reused: false, notes: [] }; },
 			async updatePrBody() {},
-			async pollPrSnapshot() { return approvedSnap; },
+			async pollPrSnapshot() {
+				const review = approvedSnap.reviews[0]!;
+				return { ...approvedSnap, reviews: [{ ...review, id: `praise-${Math.min(3, promptsSeen.length)}` }] };
+			},
 			async requestCopilotReview() {},
 			async markPrReady() { return { notes: [] }; },
 			async replyToReviewComment() {},
@@ -3647,8 +3654,8 @@ describe("prompt & config papercut guards", () => {
 				return l.pendingNotifications.some((n) => n.flowId === "triage-no-action" && n.message.includes("ready to merge"));
 			}, 5_000);
 
-			// Only 1 LLM call occurred (human_triage) — human_fix was NEVER launched!
-			assert.equal(promptsSeen.length, 1);
+			// Four consecutive praise reviews must not spend the three-round writer allowance.
+			assert.equal(promptsSeen.length, 4);
 			assert.ok(promptsSeen[0]!.includes("review_body · APPROVED"));
 			assert.ok(promptsSeen[0]!.includes("let's go"));
 			const ledger = await eng.snapshotLedger();

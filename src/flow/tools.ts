@@ -6,9 +6,9 @@ import { defaultExec, type ExecFn } from "./github.ts";
 export type StagedReply = { threadId?: string; commentId?: number; body: string; resolve?: boolean };
 
 // Conversation ownership prevents a paused, aborted or retried step leaking replies to its successor.
-export const StepDoc = defineDoc<{ repo: string; replies: StagedReply[] }>({
+export const StepDoc = defineDoc<{ repo: string; replies: StagedReply[]; posted: { id: string; issue: boolean }[] }>({
 	kind: "pr_flow.step", version: 1, scope: "conversation", history: "latest", fork: "initial",
-	initial: () => ({ repo: "", replies: [] }), checkpointWhen: () => true,
+	initial: () => ({ repo: "", replies: [], posted: [] }), checkpointWhen: () => true,
 });
 
 function result(text: string, isError = false) {

@@ -875,7 +875,16 @@ export function createPRDeliveryTask(params: {
 			} catch (err) {
 				const msg = formatErrorMessage(err);
 				const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 160);
-				const cp = task.state.checkpoint;
+				let cp = task.state.checkpoint;
+				// A later POST or resolution may fail after GitHub accepted earlier replies.
+				if (cp.waitConversationId) {
+					const step = await runtime.snapshot(StepDoc, cp.waitConversationId, context);
+					if (step?.posted?.length) {
+						const watermark = markItemsSeen(cp.watermark, []);
+						for (const { id, issue } of step.posted) (issue ? watermark.seenIssueCommentIds : watermark.seenCommentIds).push(id);
+						cp = { ...cp, watermark };
+					}
+				}
 				const retryPhase = recoveryPhase(cp, fallbackRetryPhase);
 				await parkForAttention(task.id, task.input, cp, runtime, context, {
 					targetPhase: "awaiting_human_decision",
@@ -1247,7 +1256,14 @@ export function createPRDeliveryTask(params: {
 
 				const publish = async () => {
 					const staged = await runtime.snapshot(StepDoc, cp.waitConversationId!, context);
-					return publishWriter(gateway, task.input, cp, staged?.replies ?? [], () => reserveMutation(runtime, context, cp.seq));
+					return publishWriter(gateway, task.input, cp, staged?.replies ?? [],
+						() => reserveMutation(runtime, context, cp.seq),
+						async (id, issue) => {
+							await runtime.commit(async tx => {
+								(await tx.doc(StepDoc, cp.waitConversationId!)).posted.push({ id, issue });
+								return undefined;
+							}, context);
+						});
 				};
 
 				if (step === "ci_triage" || step === "bot_fix") {
@@ -1263,17 +1279,16 @@ export function createPRDeliveryTask(params: {
 						if (!delay) return parkFailure(task, next, runtime, context, target, `WAIT_CI limit reached on ${sha}`);
 						return sleepAfterStep(task, next, runtime, context, delay, "waiting for CI workflow to finish");
 					}
-					if (verdict === "RERAN_FLAKE" || verdict === "UNRELATED_FLAKE") {
-						const count = (cp.watermark.flakeRerunSha === sha ? cp.watermark.flakeRerunCount ?? 0 : 0) + 1;
-						if (verdict === "UNRELATED_FLAKE" || count > MAX_FLAKE_RERUNS_PER_SHA) {
-							return parkFailure(task, next, runtime, context, target, `Unrelated CI flake on #${cp.prNumber}: ${summary}`);
-						}
+					if (verdict === "UNRELATED_FLAKE") {
+						return parkFailure(task, next, runtime, context, target, `Unrelated CI flake on #${cp.prNumber}: ${summary}`);
+					}
+					if (verdict === "RERAN_FLAKE") {
 						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber!);
 						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, target)) return;
 						await reserveMutation(runtime, context, cp.seq);
 						next.watermark = await rerunFailures(gateway, task.input, cp, current);
 						if (step === "bot_fix") next.botFixRound = Math.max(0, cp.botFixRound - 1);
-						return sleepAfterStep(task, next, runtime, context, task.input.pollActiveMs, `re-ran flaky CI job (${count}/${MAX_FLAKE_RERUNS_PER_SHA})`);
+						return sleepAfterStep(task, next, runtime, context, task.input.pollActiveMs, `re-ran flaky CI job (${next.watermark.flakeRerunCount}/${MAX_FLAKE_RERUNS_PER_SHA})`);
 					}
 					if (verdict === "CODE_FIX_NEEDED") {
 						const round = cp.botFixRound + 1;

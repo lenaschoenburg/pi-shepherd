@@ -1,4 +1,4 @@
-import { extractWorkflowRunId } from "../checks.ts";
+import { classifyPrChecks, extractWorkflowRunId } from "../checks.ts";
 import { markItemsSeen } from "../feedback.ts";
 import type { GitHubGateway, PrSnapshot } from "./github.ts";
 import { lifecycle } from "./policy.ts";
@@ -18,20 +18,24 @@ export async function rerunFailures(gateway: GitHubGateway, input: PRDeliveryInp
 	verify(snapshot, cp, input, true);
 	const sha = snapshot.headRefOid;
 	const wm = cp.watermark;
-	const count = (wm.flakeRerunSha === sha ? wm.flakeRerunCount ?? 0 : 0) + 1;
-	if (count > MAX_FLAKE_RERUNS_PER_SHA) throw new Error(`Flake rerun limit reached on ${sha}`);
-	const ids = new Set(cp.pendingCiChecks?.map(c => extractWorkflowRunId(c.url)).filter((id): id is string => !!id));
-	if (!ids.size || !gateway.rerunFailedJobs) throw new Error("No rerunnable GitHub Actions failure");
-	for (const id of [...ids].slice(0, 2)) {
+	const count = wm.flakeRerunSha === sha ? wm.flakeRerunCount ?? 0 : 0;
+	if (count >= MAX_FLAKE_RERUNS_PER_SHA) throw new Error(`Flake rerun limit reached on ${sha}`);
+	const current = classifyPrChecks(snapshot.checks, snapshot.baseRefName !== input.defaultBranch, input.ignoreChecks, snapshot);
+	const assigned = new Set(cp.pendingCiChecks?.map(c => extractWorkflowRunId(c.url)));
+	const failed = current.failedChecks.map(c => extractWorkflowRunId(c.url)).filter((id): id is string => !!id && assigned.has(id));
+	const ids = [...new Set(failed)].slice(0, MAX_FLAKE_RERUNS_PER_SHA - count);
+	if (!ids.length || current.pendingCount || !gateway.rerunFailedJobs) throw new Error("No settled, assigned GitHub Actions failure to rerun");
+	for (const id of ids) {
 		if (!await gateway.rerunFailedJobs(input.repo, id)) throw new Error(`Could not rerun workflow ${id}`);
 	}
-	return { ...wm, seenFailedSha: undefined, flakeRerunSha: sha, flakeRerunCount: count };
+	return { ...wm, seenFailedSha: undefined, flakeRerunSha: sha, flakeRerunCount: count + ids.length };
 }
 
 /** Validate the entire batch before the first mutation. Never fall back to posting on the PR. */
 export async function publishWriter(
 	gateway: GitHubGateway, input: PRDeliveryInput, cp: PRDeliveryCheckpoint, replies: readonly StagedReply[],
 	beforeWrite: () => Promise<void>,
+	onPosted?: (id: string, issue: boolean) => Promise<void>,
 ): Promise<BotWatermark> {
 	const { repo, branch, worktree } = input;
 	const number = cp.prNumber;
@@ -78,6 +82,7 @@ export async function publishWriter(
 			: await gateway.replyToIssueComment(repo, number, reply.body);
 		if (!id) throw new Error("GitHub did not confirm a reply node ID; inspect before retrying");
 		watermark = markItemsSeen(watermark, [{ ...target, id }]);
+		await onPosted?.(id, target.kind === "issue_comment");
 		if (reply.resolve) await gateway.resolveReviewThread(target.threadId!);
 	}
 	return watermark;
