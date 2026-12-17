@@ -1,3 +1,5 @@
+import { collectNewBotFeedback, collectNewHumanAndSelfFeedback, markAllSnapshotNoiseSeen, markItemsSeen } from "../feedback.ts";
+import { toCheckSnapshot } from "../checks.ts";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -40,7 +42,7 @@ import {
 } from "../ci-eta.ts";
 import { scalePollDelayForRateLimit } from "../github.ts";
 import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
-import { hasShepherdConfig } from "../store.ts";
+import { hasShepherdConfig, loadBotLogins } from "../store.ts";
 import { acquirePidLock, loadProjectFlowConfig, releasePidLock } from "./config.ts";
 import {
 	classifyPrChecks,
@@ -567,160 +569,6 @@ function upsertFlowInLedger(
 	return merged;
 }
 
-function collectNewBotFeedback(snapshot: PrSnapshot, watermark: BotWatermark): HumanFeedbackItem[] {
-	const seenComments = new Set(watermark.seenCommentIds);
-	const seenIssue = new Set(watermark.seenIssueCommentIds);
-	const items: HumanFeedbackItem[] = [];
-
-	for (const thread of snapshot.threads) {
-		if (thread.isResolved || thread.isOutdated) continue;
-		const last = thread.comments.at(-1);
-		if (!last || last.actorKind !== "bot") continue;
-		if (seenComments.has(last.id)) continue;
-		items.push({
-			id: last.id,
-			kind: "review_thread",
-			author: last.author,
-			body: last.body,
-			path: thread.path,
-			line: thread.line,
-			commentId: last.databaseId,
-			threadId: thread.id,
-		});
-	}
-
-	for (const c of snapshot.issueComments) {
-		if (c.actorKind !== "bot" || seenIssue.has(c.id)) continue;
-		// Skip purely empty or badge-only noise without actionable text
-		if (c.body.trim().length < 12) continue;
-		items.push({
-			id: c.id,
-			kind: "issue_comment",
-			author: c.author,
-			body: c.body,
-			commentId: c.databaseId,
-		});
-	}
-
-	return items;
-}
-
-function collectNewHumanAndSelfFeedback(
-	snapshot: PrSnapshot,
-	watermark: BotWatermark,
-): { human: HumanFeedbackItem[]; self: HumanFeedbackItem[]; bot: HumanFeedbackItem[] } {
-	const seenComments = new Set(watermark.seenCommentIds);
-	const seenIssue = new Set(watermark.seenIssueCommentIds);
-	const seenReviews = new Set(watermark.seenReviewIds);
-
-	const human: HumanFeedbackItem[] = [];
-	const self: HumanFeedbackItem[] = [];
-	const bot: HumanFeedbackItem[] = [];
-
-	for (const thread of snapshot.threads) {
-		if (thread.isResolved || thread.isOutdated) continue;
-		const last = thread.comments.at(-1);
-		if (!last || seenComments.has(last.id)) continue;
-		const item: HumanFeedbackItem = {
-			id: last.id,
-			kind: "review_thread",
-			author: last.author,
-			body: last.body,
-			path: thread.path,
-			line: thread.line,
-			commentId: last.databaseId,
-			threadId: thread.id,
-		};
-		if (last.actorKind === "human") {
-			human.push(item);
-		} else if (last.actorKind === "self") {
-			// Skip self replies inside unresolved bot-authored threads (e.g. REST reply before resolve)
-			// so Pi's own bot replies never self-echo as author instructions.
-			if (thread.comments[0]?.actorKind === "bot") bot.push(item);
-			else self.push(item);
-		} else {
-			bot.push(item);
-		}
-	}
-
-	for (const review of snapshot.reviews) {
-		if (seenReviews.has(review.id)) continue;
-		if (!review.body.trim()) continue;
-		const item: HumanFeedbackItem = {
-			id: review.id,
-			kind: "review_body",
-			author: review.author,
-			body: review.body,
-			reviewId: review.id,
-			reviewState: review.state,
-		};
-		if (review.actorKind === "human") human.push(item);
-		else if (review.actorKind === "self") self.push(item);
-		else bot.push(item);
-	}
-
-	for (const c of snapshot.issueComments) {
-		if (seenIssue.has(c.id) || !c.body.trim()) continue;
-		const item: HumanFeedbackItem = {
-			id: c.id,
-			kind: "issue_comment",
-			author: c.author,
-			body: c.body,
-			commentId: c.databaseId,
-		};
-		if (c.actorKind === "human") human.push(item);
-		else if (c.actorKind === "self") self.push(item);
-		else bot.push(item);
-	}
-
-	return { human, self, bot };
-}
-
-function markItemsSeen(watermark: BotWatermark, items: readonly HumanFeedbackItem[]): BotWatermark {
-	const next: BotWatermark = {
-		...watermark,
-		seenReviewIds: [...watermark.seenReviewIds],
-		seenCommentIds: [...watermark.seenCommentIds],
-		seenIssueCommentIds: [...watermark.seenIssueCommentIds],
-	};
-	for (const item of items) {
-		if (item.kind === "review_thread" && !next.seenCommentIds.includes(item.id)) {
-			next.seenCommentIds.push(item.id);
-		} else if (item.kind === "issue_comment" && !next.seenIssueCommentIds.includes(item.id)) {
-			next.seenIssueCommentIds.push(item.id);
-		} else if (item.kind === "review_body" && !next.seenReviewIds.includes(item.id)) {
-			next.seenReviewIds.push(item.id);
-		}
-	}
-	return next;
-}
-
-function markAllSnapshotNoiseSeen(snapshot: PrSnapshot, watermark: BotWatermark): BotWatermark {
-	const next: BotWatermark = {
-		...watermark,
-		lastSha: snapshot.headRefOid,
-		seenReviewIds: [...watermark.seenReviewIds],
-		seenCommentIds: [...watermark.seenCommentIds],
-		seenIssueCommentIds: [...watermark.seenIssueCommentIds],
-	};
-	for (const r of snapshot.reviews) {
-		if (isCopilotLogin(r.author)) {
-			if (r.commitOid === snapshot.headRefOid) {
-				next.copilotReviewedForSha = snapshot.headRefOid;
-			}
-			if (
-				next.copilotRequestedForSha &&
-				(r.commitOid === next.copilotRequestedForSha || r.commitOid === snapshot.headRefOid)
-			) {
-				next.copilotCompleted = true;
-			}
-		}
-		if (r.actorKind === "bot" && !next.seenReviewIds.includes(r.id)) {
-			next.seenReviewIds.push(r.id);
-		}
-	}
-	return next;
-}
 
 /**
  * Build the `PRDeliveryTask` durable state machine.
@@ -767,19 +615,6 @@ export function createPRDeliveryTask(params: {
 		return input.ignoreChecks;
 	}
 
-	function toCheckSnapshots(items: readonly PrCheckItem[]): CheckItemSnapshot[] {
-		return items.map((c) => ({
-			kind: "check_run",
-			name: c.name,
-			workflowName: c.workflow,
-			status: c.status || "COMPLETED",
-			conclusion: c.conclusion || null,
-			detailsUrl: c.url,
-			startedAt: c.startedAt,
-			completedAt: c.completedAt,
-			runCreatedAt: c.runCreatedAt,
-		}));
-	}
 
 	function computeSnapshotEtas(
 		snapshot: PrSnapshot,
@@ -789,7 +624,7 @@ export function createPRDeliveryTask(params: {
 	): { ciEtaTag: string; mqTag: string } {
 		if (!getCiStats) return { ciEtaTag: "", mqTag: "" };
 		const stats = getCiStats();
-		const checkSnaps = toCheckSnapshots(snapshot.checks);
+		const checkSnaps = snapshot.checks.map(toCheckSnapshot);
 		recordCheckObservations(stats, snapshot.headRefOid, checkSnaps, now, { scope: "pr" });
 		if (snapshot.mergeQueueEntry) {
 			if (snapshot.mergeQueueEntry.checks.length > 0) {
@@ -3722,7 +3557,7 @@ export class PrFlowEngine {
 		options: PrFlowEngineOptions & { projectRoot: string; lockPath?: string; startScheduling?: boolean },
 	): Promise<PrFlowEngine> {
 		const callbacks = options.callbacks ?? {};
-		const gateway = options.gateway ?? createGitHubGateway();
+		const gateway = options.gateway ?? createGitHubGateway(undefined, { botLogins: loadBotLogins(options.projectRoot) });
 
 		let engineRef: PrFlowEngine | undefined;
 		const notify = () => {

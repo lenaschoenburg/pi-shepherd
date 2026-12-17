@@ -11,7 +11,7 @@
  * systematic bias via a clamped EMA `scaleFactor`, and surfaces bad misses in `shepherd status`.
  */
 
-import { classifyChecks, deduplicateChecks } from "./diff.ts";
+import { classifyChecks, deduplicateChecks } from "./checks.ts";
 import type {
 	ActiveEtaPrediction,
 	CheckItemSnapshot,

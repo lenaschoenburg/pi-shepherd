@@ -74,6 +74,7 @@ All keys are optional. Flow defaults (models, round limits) live in `src/flow/co
 - `repo` + `epic`: enables the nested GitHub issue tree and `/shepherd epic`.
 - `trackedPrs`: extra PR numbers to track even if not linked from the epic.
 - `ignoreChecks`: checks to ignore by `workflow`, `name`, or `namePrefix` (add `"whenStacked": true` to ignore only on PRs not targeting `main`/`master`).
+- `botLogins`: optional list of GitHub user logins to treat as automation in watch and flow mode. GitHub Bot accounts are detected automatically. Switching repositories clears inherited logins.
 - `flow`: overrides for durable PR delivery flows (`models`, `pr` metadata, `hooks`, and `ignoreChecks`).
 
 **Nested configs:** `.shepherd.json` files are discovered upward (stopping before `$HOME`) and merged outermost → innermost. A nested `.shepherd.json` scopes its own store and can overwrite any scalar/array field, clear inherited keys with `null` (or `[]` for arrays like `ignoreChecks`), or switch `repo` (which resets parent repo-scoped fields such as `epic`, `trackedPrs`, `ignoreChecks`, and `flow.pr`).

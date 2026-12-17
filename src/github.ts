@@ -1,3 +1,5 @@
+import { appendPendingSuiteChecks, parseContextNodes, PENDING_SUITE_STATUSES, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
+import { threadComments } from "./feedback.ts";
 /**
  * Thin GitHub (`gh`) and local `git worktree` I/O layer.
  */
@@ -31,7 +33,6 @@ export type ExecFn = (
 
 const BATCH_SIZE = 8;
 const MAX_PAGINATION_PAGES = 10;
-const PENDING_SUITE_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "PENDING"]);
 
 const PR_FIELDS_FRAGMENT = `
 fragment PrFields on PullRequest {
@@ -71,7 +72,8 @@ fragment PrFields on PullRequest {
       path
       line
       originalLine
-      comments(first: 15) {
+      rootComments: comments(first: 1) { nodes { id body createdAt author { __typename login } pullRequestReview { id } } }
+      comments(last: 15) {
         nodes {
           id
           body
@@ -143,6 +145,7 @@ interface RawAuthor {
 }
 
 interface RawThreadNode {
+	rootComments?: RawThreadNode["comments"];
 	id?: string;
 	isResolved?: boolean;
 	isOutdated?: boolean;
@@ -158,24 +161,6 @@ interface RawThreadNode {
 			pullRequestReview?: { id?: string } | null;
 		}>;
 	};
-}
-
-interface RawContextNode {
-	__typename?: string;
-	name?: string;
-	status?: string;
-	conclusion?: string | null;
-	detailsUrl?: string;
-	startedAt?: string;
-	completedAt?: string;
-	checkSuite?: {
-		createdAt?: string;
-		workflowRun?: { createdAt?: string; workflow?: { name?: string } | null } | null;
-	} | null;
-	context?: string;
-	state?: string;
-	targetUrl?: string;
-	createdAt?: string;
 }
 
 interface RawMergeQueuePeer {
@@ -210,12 +195,6 @@ interface RawMergeQueueEntry {
 			nodes?: RawMergeQueuePeer[];
 		} | null;
 	} | null;
-}
-
-interface RawCheckSuiteNode {
-	status?: string;
-	conclusion?: string | null;
-	workflowRun?: { createdAt?: string; workflow?: { name?: string } | null } | null;
 }
 
 interface RawPrNode {
@@ -277,7 +256,7 @@ function parseThreadNodes(nodes: RawThreadNode[] | undefined): ReviewThreadSnaps
 	const out: ReviewThreadSnapshot[] = [];
 	for (const n of nodes ?? []) {
 		if (!n?.id) continue;
-		const comments = (n.comments?.nodes ?? [])
+		const comments = threadComments(n.rootComments?.nodes, n.comments?.nodes)
 			.filter((c) => Boolean(c?.id))
 			.map((c) => ({
 				id: c.id!,
@@ -297,72 +276,6 @@ function parseThreadNodes(nodes: RawThreadNode[] | undefined): ReviewThreadSnaps
 		});
 	}
 	return out;
-}
-
-function parseContextNodes(nodes: RawContextNode[] | undefined): CheckItemSnapshot[] {
-	const out: CheckItemSnapshot[] = [];
-	for (const n of nodes ?? []) {
-		if (!n) continue;
-		if (n.__typename === "CheckRun" && n.name) {
-			out.push({
-				kind: "check_run",
-				name: n.name,
-				workflowName: n.checkSuite?.workflowRun?.workflow?.name ?? undefined,
-				status: n.status ?? "COMPLETED",
-				conclusion: n.conclusion ?? null,
-				detailsUrl: n.detailsUrl ?? undefined,
-				startedAt: n.startedAt ?? undefined,
-				completedAt: n.completedAt ?? undefined,
-				runCreatedAt: n.checkSuite?.workflowRun?.createdAt ?? n.checkSuite?.createdAt ?? undefined,
-			});
-		} else if (n.__typename === "StatusContext" && n.context) {
-			out.push({
-				kind: "status_context",
-				name: n.context,
-				status: "COMPLETED",
-				conclusion: n.state ?? null,
-				detailsUrl: n.targetUrl ?? undefined,
-				startedAt: n.createdAt ?? undefined,
-				completedAt: n.createdAt ?? undefined,
-			});
-		}
-	}
-	return out;
-}
-
-function appendPendingSuiteChecks(
-	checks: CheckItemSnapshot[],
-	suites: readonly RawCheckSuiteNode[] | undefined
-): void {
-	if (!suites || suites.length === 0) return;
-	const pendingWorkflows = new Set<string>();
-	for (const c of checks) {
-		const isPending =
-			c.kind === "status_context"
-				? c.conclusion === "PENDING" || c.conclusion === "EXPECTED"
-				: PENDING_SUITE_STATUSES.has(c.status.toUpperCase()) || (!c.conclusion && c.status.toUpperCase() !== "COMPLETED");
-		if (isPending && c.workflowName) {
-			pendingWorkflows.add(c.workflowName.trim().toLowerCase());
-		}
-	}
-	for (const s of suites) {
-		if (!s?.workflowRun) continue;
-		const status = (s.status ?? "").toUpperCase();
-		if (!PENDING_SUITE_STATUSES.has(status)) continue;
-		const wfName = s.workflowRun.workflow?.name?.trim();
-		if (!wfName) continue;
-		const wfLower = wfName.toLowerCase();
-		if (pendingWorkflows.has(wfLower)) continue;
-		pendingWorkflows.add(wfLower);
-		checks.push({
-			kind: "check_run",
-			name: "(workflow queued)",
-			workflowName: wfName,
-			status,
-			conclusion: null,
-			runCreatedAt: s.workflowRun.createdAt ?? undefined,
-		});
-	}
 }
 
 async function runGraphql(
@@ -404,7 +317,8 @@ async function fetchRemainingThreads(
 						pageInfo { hasNextPage endCursor }
 						nodes {
 							id isResolved isOutdated path line originalLine
-							comments(first: 30) {
+							rootComments: comments(first: 1) { nodes { id body createdAt author { __typename login } pullRequestReview { id } } }
+							comments(last: 30) {
 								nodes { id body createdAt author { __typename login } pullRequestReview { id } }
 							}
 						}

@@ -87,6 +87,7 @@ import {
 	createEmptyStore,
 	getStoreDir,
 	loadProjectIgnoreChecks,
+	loadBotLogins,
 	loadStore,
 	reloadStoreFromDisk,
 	resolveProjectRoot,
@@ -342,6 +343,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			}
 		},
 		getCiStats: () => {
+			// Observation and save are synchronous; never start from the stale UI snapshot.
+			store = reloadStoreFromDisk(store);
 			store.ciStats = ensureCiTimingStats(store.ciStats);
 			return store.ciStats;
 		},
@@ -368,8 +371,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			persistSidebarViewMode();
 			renderUI(activeCtx);
 		},
-		onToggleArmed: () => {
-			armed = !armed;
+		onToggleArmed: async () => {
+			if (!activeCtx || !(await toggleRunner(activeCtx))) return;
 			persistArmedMode();
 			renderUI(activeCtx);
 			scheduleNextPoll(generation);
@@ -863,18 +866,30 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		return store.defaultRepo;
 	}
 
+	async function toggleRunner(ctx: ExtensionContext): Promise<boolean> {
+		const next = !armed;
+		try {
+			await flowController.setRunnerArmed(ctx, next);
+			armed = next;
+			return true;
+		} catch (error) {
+			ctx.ui.notify(String(error), "warning");
+			return false;
+		}
+	}
+
 	function tryDispatchNext(ctx: ExtensionContext | null = activeCtx): boolean {
-		if (!armed || !ctx || compacting) return false;
+		if (!armed || !flowController.ownsRunner || !ctx || compacting) return false;
 		if (!ctx.isIdle()) return false;
 		if (isReservedByAnotherWake(ctx)) return false;
 
 		store = reloadStoreFromDisk(store);
 		// Automatically skip passive wake events for PRs owned by an active durable flow
-		const ownedPrs = flowController.getOwnedPrNumbers();
+		const ownedPrs = flowController.getOwnedPrKeys();
 		const skipIds = new Set<number>(dispatchedIds);
 		if (ownedPrs.size > 0) {
 			for (const item of store.items) {
-				if (ownedPrs.has(item.prNumber)) skipIds.add(item.id);
+				if (item.kind !== "ci_passed" && ownedPrs.has(prKey(item.repo, item.prNumber))) skipIds.add(item.id);
 			}
 		}
 		const next = pickNextDispatchableItem(store, skipIds, cachedWorktrees);
@@ -994,6 +1009,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				// writes during our network call are never overwritten by stale memory.
 				store = reloadStoreFromDisk(store);
 
+				if (!flowController.canCollect) return;
 				const allSnapshots = [];
 				for (const res of repoResults) {
 					if (res.viewerLogin) store.viewerLogin = res.viewerLogin;
@@ -1004,6 +1020,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 				const pollNowMs = Date.now();
 				const diff = applyPollSnapshots(store, allSnapshots, {
+					ownedPrs: flowController.getOwnedPrKeys(),
+					botLogins: loadBotLogins(projectRoot),
 					now: pollNowMs,
 					viewerLogin: store.viewerLogin,
 					dispatchedIds,
@@ -1209,8 +1227,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			}
 		}
 
-		if (backfillSnapshots.length > 0) {
+		if (backfillSnapshots.length > 0 && flowController.canCollect) {
 			const diff = applyPollSnapshots(store, backfillSnapshots, {
+				ownedPrs: flowController.getOwnedPrKeys(),
+				botLogins: loadBotLogins(projectRoot),
 				now,
 				viewerLogin: store.viewerLogin,
 				dispatchedIds,
@@ -1618,10 +1638,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				}
 
 				if (typeof params.armed === "boolean") {
-					armed = params.armed;
-					persistArmedMode();
 					try {
-						await flowController.setRunnerArmed(ctx, armed);
+						await flowController.setRunnerArmed(ctx, params.armed);
+						armed = params.armed;
+						persistArmedMode();
 						void scheduleIdleNapCheck(generation);
 					} catch (err) {
 						messages.push(
@@ -1904,10 +1924,10 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const sub = tokens[0]?.toLowerCase() ?? "";
 
 			if (sub === "on") {
-				armed = true;
-				persistArmedMode();
 				try {
 					await flowController.setRunnerArmed(ctx, true);
+					armed = true;
+					persistArmedMode();
 					void scheduleIdleNapCheck(generation);
 				} catch (err) {
 					if (ctx.hasUI) {
@@ -1916,6 +1936,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 							"warning"
 						);
 					}
+					return;
 				}
 				renderUI(ctx);
 				scheduleNextPoll(generation);
@@ -2146,8 +2167,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 			choices.push({
 				label: armed ? "Pause auto-wake (switch to collect only)" : "Turn auto-wake ON (drain backlog & sleep)",
-				run: () => {
-					armed = !armed;
+				run: async () => {
+					if (!(await toggleRunner(ctx))) return;
 					persistArmedMode();
 					renderUI(ctx);
 					scheduleNextPoll(generation);

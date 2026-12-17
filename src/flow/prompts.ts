@@ -374,7 +374,7 @@ export function buildDescribePrPrompt(params: {
 		"## Writing Style ('written by humans, for humans')",
 		"- Lead with the concrete problem or motivation in 1-2 plain sentences — no throat-clearing ('This PR introduces...').",
 		"- Do NOT narrate the diff file-by-file; the reviewer already has the diff. Focus on the shape of the change, non-obvious trade-offs ('why this way instead of X'), and any tricky spot worth looking closely at.",
-		"- **Plain technical facts over opaque helper names:** When referencing an existing internal helper, say plainly what library or mechanism it uses (e.g. 'reuses Zeebe's existing Jackson-based `MsgPackConverter` internally so Jackson stays out of the public API', NOT 'backed internally by `MsgPackConverter.convertToMap`, keeping the public API free of Jackson').",
+		"- **Plain technical facts over opaque helper names:** When referencing an existing internal helper, say plainly what library or mechanism it uses and why that matters to callers.",
 		"- **Active, conversational 'before -> after' (no abstract headings):** Ban abstract `'X vs. Y:'` noun-phrase headings and passive policy prose. Write each 'Worth checking' bullet as 1-2 short active sentences ('Previously X; now Y, because Z').",
 		"- **Plain verbs over nominalized AI-ese:** Say 'reading `rawValue` after the reader closes', NOT 'cursor-closed isolation of `rawValue`'. Avoid bold-prefix bullet spam (`- **Improved X:** ...`), emoji headers, and buzzwords ('comprehensive', 'robust', 'streamlined', 'cleanly', 'ensures', 'leverages').",
 		"- **No test laundry lists:** Omit generic `'Tests cover A, B, C, D...'` comma-soup summaries — the test diff is right below. Mention testing ONLY if there is a notable gap, manual check, or non-obvious harness.",

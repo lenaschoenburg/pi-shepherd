@@ -1,3 +1,7 @@
+import { checkDisplayName, classifyChecks, summarizeCheckState } from "./checks.ts";
+export * from "./checks.ts";
+import { classifyActor, isSelfReply } from "./feedback.ts";
+export { classifyActor } from "./feedback.ts";
 /**
  * Pure, deterministic diffing, check classification, coalescing, watermark sync,
  * and dispatch selection for `shepherd`.
@@ -37,33 +41,6 @@ export const CI_FAIL_SETTLE_MS = 25_000;
 const MAX_DONE_ITEMS = 80;
 const MAX_COMMENT_BODY_CHARS = 3000;
 
-const REAL_FAILURE_CONCLUSIONS = new Set([
-	"FAILURE",
-	"TIMED_OUT",
-	"ACTION_REQUIRED",
-	"STARTUP_FAILURE",
-	"ERROR",
-]);
-
-const PENDING_CHECK_STATUSES = new Set([
-	"QUEUED",
-	"IN_PROGRESS",
-	"PENDING",
-	"WAITING",
-	"REQUESTED",
-]);
-
-const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
-
-export interface ClassifiedChecks {
-	deduped: CheckItemSnapshot[];
-	failures: FailedCheckInfo[];
-	pendingCount: number;
-	passedCount: number;
-	cancelledOnly: boolean;
-	allGreen: boolean;
-}
-
 export interface PollDiffResult {
 	newItems: BacklogItem[];
 	updatedItemIds: number[];
@@ -82,219 +59,14 @@ export interface PollDiffOptions {
 	ciSettleMs?: number;
 	/** Optional project-configured check ignore rules (e.g. non-blocking license checks on stacked PRs). */
 	ignoreChecks?: IgnoreCheckRule[];
-}
-
-export interface ClassifyChecksOptions {
-	baseRefName?: string;
-	ignoreChecks?: readonly IgnoreCheckRule[];
-	rollupState?: string;
-	checksTruncated?: boolean;
-}
-
-export function isStackedBase(baseRefName: string | undefined): boolean {
-	if (!baseRefName) return false;
-	const lower = baseRefName.trim().toLowerCase();
-	return lower !== "" && lower !== "main" && lower !== "master";
-}
-
-export function matchesIgnoreCheckRule(
-	check: CheckItemSnapshot,
-	baseRefName: string | undefined,
-	rules: readonly IgnoreCheckRule[] | undefined
-): boolean {
-	if (!rules || rules.length === 0) return false;
-	const stacked = isStackedBase(baseRefName);
-	const wfLower = (check.workflowName ?? "").toLowerCase();
-	const nameLower = check.name.toLowerCase();
-
-	for (const rule of rules) {
-		if (!rule.workflow && !rule.name && !rule.namePrefix) continue;
-		if (rule.whenStacked && !stacked) continue;
-		if (rule.workflow && wfLower !== rule.workflow.toLowerCase()) continue;
-		if (rule.name && nameLower !== rule.name.toLowerCase()) continue;
-		if (rule.namePrefix && !nameLower.startsWith(rule.namePrefix.toLowerCase())) continue;
-		return true;
-	}
-	return false;
-}
-
-export function classifyActor(authorType: string, authorLogin: string, viewerLogin: string | null): ActorKind {
-	if (authorType === "Bot" || authorLogin.endsWith("[bot]")) {
-		return "bot";
-	}
-	if (viewerLogin && authorLogin.toLowerCase() === viewerLogin.toLowerCase()) {
-		return "self";
-	}
-	return "human";
+	botLogins?: readonly string[];
+	ownedPrs?: ReadonlySet<string>;
 }
 
 function truncateText(text: string, maxChars: number): string {
 	const trimmed = text.trim();
 	if (trimmed.length <= maxChars) return trimmed;
 	return `${trimmed.slice(0, maxChars - 1)}…`;
-}
-
-function checkTimestamp(c: CheckItemSnapshot): number {
-	const raw = c.completedAt ?? c.startedAt;
-	if (!raw) return 0;
-	const ms = Date.parse(raw);
-	return Number.isFinite(ms) ? ms : 0;
-}
-
-function checkIdentity(c: CheckItemSnapshot): string {
-	return `${c.kind}::${c.workflowName ?? ""}::${c.name}`;
-}
-
-function checkDisplayName(c: { name: string; workflowName?: string }): string {
-	return c.workflowName ? `${c.workflowName} / ${c.name}` : c.name;
-}
-
-function isCheckPending(c: CheckItemSnapshot): boolean {
-	if (c.kind === "status_context") {
-		return c.conclusion === "PENDING" || c.conclusion === "EXPECTED" || PENDING_CHECK_STATUSES.has(c.status);
-	}
-	return c.status !== "COMPLETED" || PENDING_CHECK_STATUSES.has(c.status);
-}
-
-function isCheckRealFailure(c: CheckItemSnapshot): boolean {
-	if (isCheckPending(c)) return false;
-	return c.conclusion !== null && REAL_FAILURE_CONCLUSIONS.has(c.conclusion);
-}
-
-/**
- * Deduplicate re-runs of the same check on a commit by keeping the most recent run.
- * Also collapses duplicate cancelled runs when a newer run of the same check name
- * is running or succeeded.
- */
-export function deduplicateChecks(checks: CheckItemSnapshot[]): CheckItemSnapshot[] {
-	const byKey = new Map<string, CheckItemSnapshot>();
-
-	for (const c of checks) {
-		const key = checkIdentity(c);
-		const existing = byKey.get(key);
-		if (!existing) {
-			byKey.set(key, c);
-			continue;
-		}
-		// An active/queued rerun ALWAYS supersedes a completed historical attempt on the same commit,
-		// even when the newly queued rerun has no startedAt/completedAt timestamp yet!
-		const prevPending = isCheckPending(existing);
-		const nextPending = isCheckPending(c);
-		if (nextPending && !prevPending) {
-			byKey.set(key, c);
-			continue;
-		}
-		if (prevPending && !nextPending) {
-			continue;
-		}
-		const prevTs = checkTimestamp(existing);
-		const nextTs = checkTimestamp(c);
-		if (nextTs > prevTs) {
-			byKey.set(key, c);
-		} else if (nextTs === prevTs) {
-			// Tie-break: prefer active/non-cancelled over cancelled
-			const prevCancelled = existing.conclusion === "CANCELLED";
-			const nextCancelled = c.conclusion === "CANCELLED";
-			if (prevCancelled && !nextCancelled) {
-				byKey.set(key, c);
-			}
-		}
-	}
-
-	return Array.from(byKey.values());
-}
-
-export function classifyChecks(
-	checks: CheckItemSnapshot[],
-	options: ClassifyChecksOptions = {}
-): ClassifiedChecks {
-	const hadRawFailureOrCancelled = checks.some(
-		(c) => !isCheckPending(c) && (isCheckRealFailure(c) || c.conclusion === "CANCELLED" || c.conclusion === "STALE")
-	);
-	const allDeduped = deduplicateChecks(checks);
-	let ignoredPendingCount = 0;
-	const deduped: CheckItemSnapshot[] = [];
-	for (const c of allDeduped) {
-		if (matchesIgnoreCheckRule(c, options.baseRefName, options.ignoreChecks)) {
-			if (isCheckPending(c)) ignoredPendingCount++;
-			continue;
-		}
-		deduped.push(c);
-	}
-	const failures: FailedCheckInfo[] = [];
-	let pendingCount = 0;
-	let passedCount = 0;
-	let cancelledCount = 0;
-
-	for (const c of deduped) {
-		if (isCheckPending(c)) {
-			pendingCount++;
-			continue;
-		}
-		if (c.conclusion === "CANCELLED" || c.conclusion === "STALE") {
-			cancelledCount++;
-			continue;
-		}
-		if (isCheckRealFailure(c)) {
-			failures.push({
-				name: c.name,
-				workflowName: c.workflowName,
-				conclusion: c.conclusion ?? "FAILURE",
-				detailsUrl: c.detailsUrl,
-			});
-			continue;
-		}
-		if (c.conclusion && PASSING_CONCLUSIONS.has(c.conclusion)) {
-			if (c.conclusion === "SUCCESS") {
-				passedCount++;
-			}
-		}
-	}
-
-	// Fail-closed guards: never declare green if GitHub's aggregate rollup is PENDING/EXPECTED,
-	// if check pagination was truncated, or if GitHub's rollup is FAILURE/ERROR that is NOT
-	// explained by any raw failed/cancelled/stale check (active, ignored, or superseded by a rerun)!
-	const rollupUpper = (options.rollupState ?? "").toUpperCase();
-	if (
-		failures.length === 0 &&
-		(options.checksTruncated === true || !hadRawFailureOrCancelled) &&
-		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
-	) {
-		failures.push({
-			name: options.checksTruncated
-				? "(truncated statusCheckRollup failure — check GitHub)"
-				: `(GitHub statusCheckRollup ${rollupUpper})`,
-			conclusion: rollupUpper,
-		});
-	}
-	if (
-		pendingCount === 0 &&
-		((ignoredPendingCount === 0 && (rollupUpper === "PENDING" || rollupUpper === "EXPECTED")) ||
-			options.checksTruncated === true)
-	) {
-		pendingCount = 1;
-	}
-
-	const cancelledOnly = failures.length === 0 && pendingCount === 0 && cancelledCount > 0 && passedCount === 0;
-	const allGreen = failures.length === 0 && pendingCount === 0 && passedCount > 0;
-
-	return {
-		deduped,
-		failures,
-		pendingCount,
-		passedCount,
-		cancelledOnly,
-		allGreen,
-	};
-}
-
-export function summarizeCheckState(
-	classified: ClassifiedChecks
-): "green" | "failing" | "pending" | "unknown" {
-	if (classified.failures.length > 0) return "failing";
-	if (classified.pendingCount > 0) return "pending";
-	if (classified.allGreen) return "green";
-	return "unknown";
 }
 
 /**
@@ -364,7 +136,7 @@ function addUnique(arr: string[], value: string): void {
 function buildThreadPayload(
 	thread: ReviewThreadSnapshot,
 	comments: ReviewThreadSnapshot["comments"],
-	viewerLogin: string | null
+	viewerLogin: string | null, botLogins?: readonly string[]
 ): ReviewThreadPayload {
 	return {
 		threadId: thread.id,
@@ -374,7 +146,7 @@ function buildThreadPayload(
 		comments: comments.map((c) => ({
 			id: c.id,
 			author: c.authorLogin,
-			actorKind: classifyActor(c.authorType, c.authorLogin, viewerLogin),
+			actorKind: classifyActor(c.authorType, c.authorLogin, viewerLogin, botLogins),
 			body: truncateText(c.body, MAX_COMMENT_BODY_CHARS),
 			createdAt: c.createdAt,
 		})),
@@ -395,6 +167,7 @@ function describeReviewer(authorLogin: string, actorKind: ActorKind): string {
 
 function allocateItem(
 	store: WatchStore,
+	owned: ReadonlySet<string> | undefined,
 	snapshot: PrSnapshot,
 	now: number,
 	fields: Omit<
@@ -411,7 +184,8 @@ function allocateItem(
 		| "updatedAt"
 		| "status"
 	>
-): BacklogItem {
+): BacklogItem | undefined {
+	if (fields.kind !== "ci_passed" && owned?.has(prKey(snapshot.repo, snapshot.number))) return;
 	const item: BacklogItem = {
 		id: store.nextItemId++,
 		repo: snapshot.repo,
@@ -477,7 +251,15 @@ export function applyPollSnapshots(
 		hasPendingCiBuffer: false,
 	};
 
+	const { botLogins } = options;
 	const now = options.now;
+	for (const item of store.items) {
+		if (item.status !== "open" || item.kind === "ci_passed" || !options.ownedPrs?.has(prKey(item.repo, item.prNumber))) continue;
+		item.status = "done";
+		item.updatedAt = now;
+		item.resolutionNote = "Owned by delivery flow";
+		result.autoClosedItemIds.push(item.id);
+	}
 	const viewerLogin = options.viewerLogin ?? store.viewerLogin;
 	const ciSettleMs = options.ciSettleMs ?? CI_FAIL_SETTLE_MS;
 	const ignoreChecks = options.ignoreChecks;
@@ -674,12 +456,8 @@ export function applyPollSnapshots(
 		const standaloneReplies: ReviewThreadPayload[] = [];
 
 		for (const thread of snap.reviewThreads) {
-			const rootAuthor = thread.comments[0];
-			const isBotThread =
-				rootAuthor !== undefined &&
-				classifyActor(rootAuthor.authorType, rootAuthor.authorLogin, viewerLogin) === "bot";
 
-			const newComments = thread.comments.filter((c, idx) => {
+			const newComments = thread.comments.filter((c) => {
 				if (seenThreadCommentSet.has(c.id)) return false;
 
 				// Ignore comments belonging to an unsubmitted PENDING review (leave unseen so they
@@ -689,11 +467,9 @@ export function applyPollSnapshots(
 					return false;
 				}
 
-				const actorKind = classifyActor(c.authorType, c.authorLogin, viewerLogin);
+				const actorKind = classifyActor(c.authorType, c.authorLogin, viewerLogin, botLogins);
 
-				// Avoid self-echo: self replies on already-resolved threads or inside bot-authored threads
-				// (e.g. Copilot / PIT) are closing/status replies, not new review instructions.
-				if (actorKind === "self" && idx > 0 && (thread.isResolved || isBotThread)) {
+				if (isSelfReply(actorKind, c.id, thread.comments[0]?.id)) {
 					addUnique(wm.seenThreadCommentIds, c.id);
 					seenThreadCommentSet.add(c.id);
 					return false;
@@ -724,7 +500,7 @@ export function applyPollSnapshots(
 				parentReview.body.trim() === "" &&
 				thread.comments[0]?.id !== newComments[0]?.id;
 
-			const payload = buildThreadPayload(thread, newComments, viewerLogin);
+			const payload = buildThreadPayload(thread, newComments, viewerLogin, botLogins);
 
 			if (firstReviewId && parentReview && !seenReviewSet.has(firstReviewId) && !isReplyOnlyShell) {
 				const list = groupedByReview.get(firstReviewId) ?? [];
@@ -749,7 +525,7 @@ export function applyPollSnapshots(
 
 			const threads = groupedByReview.get(review.id) ?? [];
 			const trimmedBody = review.body.trim();
-			const actorKind = classifyActor(review.authorType, review.authorLogin, viewerLogin);
+			const actorKind = classifyActor(review.authorType, review.authorLogin, viewerLogin, botLogins);
 
 			addUnique(wm.seenReviewIds, review.id);
 			seenReviewSet.add(review.id);
@@ -770,7 +546,7 @@ export function applyPollSnapshots(
 			// Bare APPROVED with no body and no inline threads -> enqueue pr_approved so Coordinator wakes up
 			if (review.state === "APPROVED" && trimmedBody === "" && threads.length === 0) {
 				const who = describeReviewer(review.authorLogin, actorKind);
-				const item = allocateItem(store, snap, now, {
+				const item = allocateItem(store, options.ownedPrs, snap, now, {
 					kind: "pr_approved",
 					actorKind,
 					actorLogin: review.authorLogin,
@@ -780,7 +556,7 @@ export function applyPollSnapshots(
 						reviewState: review.state,
 					},
 				});
-				result.newItems.push(item);
+				if (item) result.newItems.push(item);
 				continue;
 			}
 
@@ -794,7 +570,7 @@ export function applyPollSnapshots(
 						? "approved with comment"
 						: "reviewed";
 
-			const item = allocateItem(store, snap, now, {
+			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "review_submitted",
 				actorKind,
 				actorLogin: review.authorLogin,
@@ -806,7 +582,7 @@ export function applyPollSnapshots(
 					threads: threads.length > 0 ? threads : undefined,
 				},
 			});
-			result.newItems.push(item);
+			if (item) result.newItems.push(item);
 		}
 
 		// Emit standalone thread replies (grouped into 1 item per poll for this PR)
@@ -828,7 +604,7 @@ export function applyPollSnapshots(
 							.map((l) => `@${l}`)
 							.join(", ");
 
-			const item = allocateItem(store, snap, now, {
+			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "thread_reply",
 				actorKind: combinedKind,
 				actorLogin: firstAuthor,
@@ -837,7 +613,7 @@ export function applyPollSnapshots(
 					threads: standaloneReplies,
 				},
 			});
-			result.newItems.push(item);
+			if (item) result.newItems.push(item);
 		}
 
 		// 4. Top-level PR issue comments (all new comments — human, self, and bot — deduplicated by comment.id)
@@ -849,10 +625,10 @@ export function applyPollSnapshots(
 			const cleaned = stripHtmlComments(comment.body);
 			if (!cleaned) continue;
 
-			const actorKind = classifyActor(comment.authorType, comment.authorLogin, viewerLogin);
+			const actorKind = classifyActor(comment.authorType, comment.authorLogin, viewerLogin, botLogins);
 			const who = describeReviewer(comment.authorLogin, actorKind);
 			const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 80) ?? "";
-			const item = allocateItem(store, snap, now, {
+			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "pr_comment",
 				actorKind,
 				actorLogin: comment.authorLogin,
@@ -862,18 +638,18 @@ export function applyPollSnapshots(
 					issueCommentBody: truncateText(cleaned, MAX_COMMENT_BODY_CHARS),
 				},
 			});
-			result.newItems.push(item);
+			if (item) result.newItems.push(item);
 		}
 
 		// 5. Merge conflict detection (transition into DIRTY)
 		if (snap.mergeStateStatus === "DIRTY" && wm.mergeStateStatus !== "DIRTY") {
-			const item = allocateItem(store, snap, now, {
+			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "merge_conflict",
 				actorKind: "ci",
 				summary: `Merge conflict with ${snap.baseRefName}`,
 				details: {},
 			});
-			result.newItems.push(item);
+			if (item) result.newItems.push(item);
 		} else if (snap.mergeStateStatus !== "DIRTY" && wm.mergeStateStatus === "DIRTY") {
 			// Conflict resolved -> auto-close open merge_conflict item
 			for (const item of store.items) {
@@ -896,13 +672,13 @@ export function applyPollSnapshots(
 		const nowInQueue = Boolean(snap.isInMergeQueue);
 		watched.inMergeQueue = nowInQueue;
 		if (wm.isInMergeQueue && !nowInQueue) {
-			const item = allocateItem(store, snap, now, {
+			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "merge_queue_ejected",
 				actorKind: "ci",
 				summary: "Ejected from the merge queue (PR is still open — inspect failure and re-enqueue)",
 				details: {},
 			});
-			result.newItems.push(item);
+			if (item) result.newItems.push(item);
 		} else if (!wm.isInMergeQueue && nowInQueue) {
 			// Entered merge queue -> auto-close any open merge_queue_ejected or pr_approved item
 			for (const item of store.items) {
@@ -1078,7 +854,7 @@ export function applyPollSnapshots(
 						existingOpen.updatedAt = now;
 						result.updatedItemIds.push(existingOpen.id);
 					} else {
-						const item = allocateItem(store, snap, now, {
+						const item = allocateItem(store, options.ownedPrs, snap, now, {
 							kind: "ci_failed",
 							actorKind: "ci",
 							summary: formatCiFailureSummary(flushed),
@@ -1086,7 +862,7 @@ export function applyPollSnapshots(
 								failedChecks: flushed,
 							},
 						});
-						result.newItems.push(item);
+						if (item) result.newItems.push(item);
 					}
 				} else {
 					result.hasPendingCiBuffer = true;
@@ -1099,7 +875,7 @@ export function applyPollSnapshots(
 			const note = typeof watched.onGreen === "string" && watched.onGreen.trim() ? watched.onGreen.trim() : undefined;
 			watched.onGreen = undefined;
 			watched.onGreenArmedAt = undefined;
-			const item = allocateItem(store, snap, now, {
+			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "ci_passed",
 				actorKind: "ci",
 				summary: note
@@ -1109,7 +885,7 @@ export function applyPollSnapshots(
 					onGreenNote: note,
 				},
 			});
-			result.newItems.push(item);
+			if (item) result.newItems.push(item);
 		}
 	}
 
@@ -1141,7 +917,7 @@ export function applyPollSnapshots(
 						.join(", ")}`
 				: "";
 
-		const item = allocateItem(store, snap, now, {
+		const item = allocateItem(store, options.ownedPrs, snap, now, {
 			kind: "pr_merged",
 			actorKind: "ci",
 			summary: `Merged into ${snap.baseRefName}${queueSuffix}${childSuffix}`,
@@ -1151,7 +927,7 @@ export function applyPollSnapshots(
 				stackedChildren: stackedChildren.length > 0 ? stackedChildren : undefined,
 			},
 		});
-		result.newItems.push(item);
+		if (item) result.newItems.push(item);
 	}
 
 	pruneOldDoneItems(store);

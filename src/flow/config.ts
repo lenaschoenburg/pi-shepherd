@@ -327,6 +327,11 @@ function liveLockPid(lockPath: string): number | null {
 	}
 }
 
+export function hasLiveRunner(projectRoot: string): boolean {
+	const { lockPath } = resolveStoragePaths(projectRoot);
+	return fs.existsSync(lockPath) && liveLockPid(lockPath) !== null;
+}
+
 /** Power is host-wide even though the runner locks are per project. */
 export function isSoleFlowRunner(projectRoot: string): boolean {
 	const { dir, lockPath } = resolveStoragePaths(projectRoot);

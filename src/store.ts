@@ -109,6 +109,7 @@ function mergeShepherdLayer(
 		delete nextBase.epic;
 		delete nextBase.trackedPrs;
 		delete nextBase.ignoreChecks;
+		delete nextBase.botLogins;
 		if (isPlainObject(nextBase.flow)) {
 			delete nextBase.flow.ignoreChecks;
 			delete nextBase.flow.pr;
@@ -170,6 +171,11 @@ export function loadMergedShepherdConfig(cwd: string): MergedShepherdConfig {
 		merged = mergeShepherdLayer(merged, layers[i]!.data);
 	}
 	return { nearestDir, raw: merged };
+}
+
+export function loadBotLogins(projectRoot: string): string[] {
+	const { botLogins } = loadMergedShepherdConfig(projectRoot).raw;
+	return Array.isArray(botLogins) ? botLogins.filter((login): login is string => typeof login === "string" && !!login.trim()).map(login => login.trim()) : [];
 }
 
 export function hasShepherdConfig(cwd: string): boolean {

@@ -17,6 +17,7 @@ import {
 	createEmptyStore,
 	findEpicConfig,
 	loadProjectIgnoreChecks,
+	loadBotLogins,
 	loadStore,
 	resolveProjectRoot,
 	saveStore,
@@ -145,6 +146,35 @@ describe("classifyChecks", () => {
 });
 
 describe("applyPollSnapshots — reviews & comments", () => {
+	it("#73941: retires only owned passive items, advances watermarks and preserves onGreen", () => {
+		const store = createEmptyStore("/tmp");
+		const a = baseSnapshot();
+		const b = baseSnapshot({ repo: "other/app" });
+		const watched = addWatched(store, a);
+		addWatched(store, b);
+		const comment = { id: "old", body: "Automated report", createdAt: "", updatedAt: "", authorLogin: "Reports", authorType: "User" };
+		const options = { now: 1, viewerLogin: "me", botLogins: ["reports"] };
+		applyPollSnapshots(store, [{ ...a, issueComments: [comment] }], options);
+		watched.onGreen = true;
+		const event = { issueComments: [{ ...comment, id: "new" }], checks: [{ kind: "check_run" as const, name: "CI", status: "COMPLETED", conclusion: "SUCCESS" }] };
+		const result = applyPollSnapshots(store, [{ ...a, ...event }, { ...b, ...event }], { ...options, ownedPrs: new Set([prKey(a.repo, a.number)]) });
+		assert.equal(store.items[0]?.status, "done");
+		assert.deepEqual(result.newItems.map(i => [i.repo, i.kind, i.actorKind]), [[a.repo, "ci_passed", "ci"], [b.repo, "pr_comment", "bot"]]);
+		assert.ok(watched.watermark?.seenIssueCommentIds.includes("new"));
+		assert.deepEqual(applyPollSnapshots(store, [{ ...a, ...event }], options).newItems, []);
+	});
+
+	it("layers botLogins and clears them across repositories", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bot-config-"));
+		const sub = path.join(dir, "sub");
+		try {
+			fs.mkdirSync(sub);
+			fs.writeFileSync(path.join(dir, ".shepherd.json"), JSON.stringify({ repo: "a/b", botLogins: ["reports"] }));
+			assert.deepEqual(loadBotLogins(sub), ["reports"]);
+			fs.writeFileSync(path.join(sub, ".shepherd.json"), JSON.stringify({ repo: "other/app" }));
+			assert.deepEqual(loadBotLogins(sub), []);
+		} finally { fs.rmSync(dir, { recursive: true, force: true }); }
+	});
 	it("coalesces bot reviews into one item per review and surfaces new bot issue comments once with HTML comments stripped", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
 		store.viewerLogin = "alice";
@@ -614,7 +644,7 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 		assert.equal(d2.newItems[0]!.details.threads?.[0]?.threadId, "T_draft");
 	});
 
-	it("ignores self replies inside unresolved bot-authored threads (e.g. REST reply before resolve) while keeping self replies on human threads", () => {
+	it("suppresses self reply echoes on unresolved bot and human threads", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
 		store.viewerLogin = "alice";
 		const baseline = baseSnapshot({
@@ -655,7 +685,7 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 		});
 		addWatched(store, baseline);
 
-		// Poll lands right after REST reply on unresolved Copilot thread (no echo!) + self reply on unresolved human thread (captured!)
+		// Both replies may have been posted by Pi.
 		const next = baseSnapshot({
 			reviews: [
 				{
@@ -708,10 +738,7 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 		});
 
 		const diff = applyPollSnapshots(store, [next], { now: 2000, viewerLogin: "alice" });
-		assert.equal(diff.newItems.length, 1);
-		assert.equal(diff.newItems[0]!.actorKind, "self");
-		assert.equal(diff.newItems[0]!.details.threads?.length, 1);
-		assert.equal(diff.newItems[0]!.details.threads?.[0]?.threadId, "T_human");
+		assert.deepEqual(diff.newItems, []);
 	});
 });
 

@@ -1,8 +1,12 @@
+import { appendPendingWorkflowSuites, parseCheckContextNodes, parseContextNodes, isCheckPending, isCheckRealFailure, toCheckSnapshot, type PrCheckItem } from "../checks.ts";
+export { appendPendingWorkflowSuites, classifyPrChecks, countActiveSiblingsInFailedWorkflows, extractWorkflowRunId, type PrCheckItem, type CheckSummary } from "../checks.ts";
+import { classifyActorKind, threadComments } from "../feedback.ts";
+export { classifyActorKind, isCopilotLogin } from "../feedback.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { GraphqlRateLimit, MergeQueueEntrySnapshot, MergeQueuePeerSnapshot } from "../types.ts";
-import type { CopilotEffort, IgnoreCheckRule, PrMetadataConfig } from "./types.ts";
+import type { CopilotEffort, PrMetadataConfig } from "./types.ts";
 
 export interface ExecResult {
 	stdout: string;
@@ -43,18 +47,6 @@ export const defaultExec: ExecFn = (cmd, args, options) =>
 	});
 
 export type ActorKind = "bot" | "self" | "human";
-
-export interface PrCheckItem {
-	name: string;
-	workflow?: string;
-	status: string;
-	conclusion: string;
-	url?: string;
-	timestamp?: string;
-	startedAt?: string;
-	completedAt?: string;
-	runCreatedAt?: string;
-}
 
 export interface PrReviewItem {
 	id: string;
@@ -121,13 +113,6 @@ export interface PrSnapshot {
 	issueComments: PrIssueComment[];
 }
 
-export interface CheckSummary {
-	state: "pending" | "success" | "failure";
-	failedChecks: PrCheckItem[];
-	pendingCount: number;
-	totalChecks: number;
-}
-
 export interface OpenDraftParams {
 	repo: string;
 	worktree: string;
@@ -178,37 +163,6 @@ export interface GitHubGateway {
 	rerunFailedJobs?(repo: string, runId: string): Promise<boolean>;
 }
 
-const KNOWN_BOT_LOGINS = new Set([
-	"copilot",
-	"copilot-pull-request-reviewer",
-	"github-actions",
-	"dependabot",
-	"renovate",
-	"codecov",
-	"sonarcloud",
-	"camunda-bot",
-]);
-
-export function classifyActorKind(
-	login: string | undefined,
-	typename: string | undefined,
-	prAuthor: string | undefined,
-): ActorKind {
-	const clean = (login ?? "").trim().toLowerCase();
-	if (typename === "Bot" || clean.endsWith("[bot]") || KNOWN_BOT_LOGINS.has(clean)) {
-		return "bot";
-	}
-	if (prAuthor && clean && clean === prAuthor.trim().toLowerCase()) {
-		return "self";
-	}
-	return "human";
-}
-
-export function isCopilotLogin(login: string | undefined): boolean {
-	const clean = (login ?? "").trim().toLowerCase();
-	return clean === "copilot" || clean === "copilot-pull-request-reviewer" || clean === "copilot-pull-request-reviewer[bot]";
-}
-
 /**
  * Strip backticks around bare git commit SHAs (7–40 hex chars) so GitHub
  * auto-links commits cleanly (e.g. `Fixed in abc1234`).
@@ -218,197 +172,6 @@ export function formatGitHubReply(body: string): string {
 }
 
 /** Extract the GitHub Actions workflow run ID from a CheckRun `detailsUrl`. */
-export function extractWorkflowRunId(url: string | undefined): string | undefined {
-	if (!url) return undefined;
-	const match = url.match(/\/actions\/runs\/(\d+)(?:\/|$)/);
-	return match?.[1];
-}
-
-function matchesIgnoreRule(check: PrCheckItem, isStacked: boolean, rule: IgnoreCheckRule): boolean {
-	if (rule.whenStacked && !isStacked) return false;
-	const checkName = check.name.toLowerCase();
-	const workflow = (check.workflow ?? "").toLowerCase();
-	if (rule.workflow) {
-		const target = rule.workflow.toLowerCase();
-		if (workflow !== target && !checkName.includes(target)) return false;
-	}
-	if (rule.name) {
-		const target = rule.name.toLowerCase();
-		if (checkName !== target && !checkName.includes(target)) return false;
-	}
-	if (rule.namePrefix) {
-		const target = rule.namePrefix.toLowerCase();
-		if (!checkName.startsWith(target)) return false;
-	}
-	return Boolean(rule.workflow || rule.name || rule.namePrefix);
-}
-
-const FAILED_CONCLUSIONS = new Set(["FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "ERROR"]);
-const PENDING_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "WAITING", "PENDING", "REQUESTED", "EXPECTED"]);
-
-function deduplicatePrChecks(checks: readonly PrCheckItem[]): PrCheckItem[] {
-	// Deduplicate re-runs by (workflow, name): pending/queued reruns ALWAYS beat completed attempts
-	// (even when a newly queued rerun has no startedAt/completedAt timestamp yet).
-	const latestByKey = new Map<string, PrCheckItem>();
-	for (const check of checks) {
-		const key = `${(check.workflow ?? "").toLowerCase()}\0${check.name.toLowerCase()}`;
-		const prev = latestByKey.get(key);
-		if (!prev) {
-			latestByKey.set(key, check);
-			continue;
-		}
-		const prevPending = isPrCheckPending(prev);
-		const curPending = isPrCheckPending(check);
-		if (curPending && !prevPending) {
-			latestByKey.set(key, check);
-			continue;
-		}
-		if (prevPending && !curPending) {
-			continue;
-		}
-		const prevTs = prev.timestamp ?? "";
-		const curTs = check.timestamp ?? "";
-		if (curTs > prevTs) {
-			latestByKey.set(key, check);
-		}
-	}
-	return [...latestByKey.values()];
-}
-
-function isPrCheckPending(check: PrCheckItem): boolean {
-	const status = check.status.toUpperCase();
-	return PENDING_STATUSES.has(status) || (!check.conclusion && status !== "COMPLETED");
-}
-
-/**
- * Count how many checks belonging to the SAME workflow run (matching run ID from `url`,
- * or workflow name when run ID is absent) as any failed check are still pending/in-progress.
- *
- * Inspects ALL raw checks (including ignored checks) because even an ignored sibling job
- * inside the same GitHub Actions run keeps the run `in_progress` and causes
- * `gh run rerun <id> --failed` to fail with "This workflow is already running".
- */
-export function countActiveSiblingsInFailedWorkflows(
-	allChecks: readonly PrCheckItem[],
-	failedChecks: readonly PrCheckItem[],
-	options?: { rollupState?: string; checksTruncated?: boolean },
-): number {
-	if (failedChecks.length === 0) return 0;
-
-	const failedRunIds = new Set<string>();
-	const failedWorkflows = new Set<string>();
-	for (const fc of failedChecks) {
-		const runId = extractWorkflowRunId(fc.url);
-		if (runId) {
-			failedRunIds.add(runId);
-		} else if (fc.workflow) {
-			failedWorkflows.add(fc.workflow.toLowerCase());
-		}
-	}
-
-	let active = 0;
-	for (const check of deduplicatePrChecks(allChecks)) {
-		if (!isPrCheckPending(check)) continue;
-		const runId = extractWorkflowRunId(check.url);
-		if (runId && failedRunIds.has(runId)) {
-			active++;
-			continue;
-		}
-		if (!runId && check.workflow && failedWorkflows.has(check.workflow.toLowerCase())) {
-			active++;
-			continue;
-		}
-		// Fallback: if failed check had a runId but sibling check lacked URL, match by workflow name
-		if (
-			!runId &&
-			check.workflow &&
-			failedChecks.some((fc) => fc.workflow?.toLowerCase() === check.workflow?.toLowerCase())
-		) {
-			active++;
-		}
-	}
-
-	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
-	if (active === 0 && options?.checksTruncated && (rollupUpper === "PENDING" || rollupUpper === "EXPECTED")) {
-		return 1;
-	}
-	return active;
-}
-
-export function classifyPrChecks(
-	checks: readonly PrCheckItem[],
-	isStacked: boolean,
-	ignoreChecks: readonly IgnoreCheckRule[],
-	options?: { rollupState?: string; checksTruncated?: boolean },
-): CheckSummary {
-	const hadRawFailureOrCancelled = checks.some((c) => {
-		if (isPrCheckPending(c)) return false;
-		const conc = c.conclusion.toUpperCase();
-		return FAILED_CONCLUSIONS.has(conc) || conc === "CANCELLED" || conc === "STALE";
-	});
-	const allDeduped = deduplicatePrChecks(checks);
-	let ignoredPendingCount = 0;
-	const relevant: PrCheckItem[] = [];
-	for (const c of allDeduped) {
-		if (ignoreChecks.some((r) => matchesIgnoreRule(c, isStacked, r))) {
-			if (isPrCheckPending(c)) ignoredPendingCount++;
-			continue;
-		}
-		relevant.push(c);
-	}
-	if (relevant.length === 0) {
-		return { state: "pending", failedChecks: [], pendingCount: 0, totalChecks: 0 };
-	}
-
-	const failedChecks: PrCheckItem[] = [];
-	let pendingCount = 0;
-
-	for (const check of relevant) {
-		if (isPrCheckPending(check)) {
-			pendingCount++;
-			continue;
-		}
-		const conclusion = check.conclusion.toUpperCase();
-		if (FAILED_CONCLUSIONS.has(conclusion)) {
-			failedChecks.push(check);
-		}
-		// CANCELLED, SKIPPED, NEUTRAL, STALE, SUCCESS are non-failing
-	}
-
-	// Fail-closed guards: never declare green if GitHub's aggregate rollup is still PENDING/EXPECTED,
-	// if check pagination was truncated, or if GitHub's rollup reports FAILURE/ERROR that is NOT
-	// explained by any raw failed/cancelled/stale check (active, ignored, or superseded by a rerun)!
-	const rollupUpper = (options?.rollupState ?? "").toUpperCase();
-	if (
-		failedChecks.length === 0 &&
-		(options?.checksTruncated === true || !hadRawFailureOrCancelled) &&
-		(rollupUpper === "FAILURE" || rollupUpper === "ERROR")
-	) {
-		failedChecks.push({
-			name: options?.checksTruncated
-				? "(truncated statusCheckRollup failure — check GitHub)"
-				: `(GitHub statusCheckRollup ${rollupUpper})`,
-			status: "COMPLETED",
-			conclusion: rollupUpper,
-		});
-	}
-	if (
-		pendingCount === 0 &&
-		((ignoredPendingCount === 0 && (rollupUpper === "PENDING" || rollupUpper === "EXPECTED")) ||
-			options?.checksTruncated === true)
-	) {
-		pendingCount = 1;
-	}
-
-	if (failedChecks.length > 0) {
-		return { state: "failure", failedChecks, pendingCount, totalChecks: relevant.length };
-	}
-	if (pendingCount > 0) {
-		return { state: "pending", failedChecks: [], pendingCount, totalChecks: relevant.length };
-	}
-	return { state: "success", failedChecks: [], pendingCount: 0, totalChecks: relevant.length };
-}
-
 const PR_TEMPLATE_CANDIDATES = [
 	".github/pull_request_template.md",
 	".github/PULL_REQUEST_TEMPLATE.md",
@@ -499,6 +262,7 @@ async function runOrThrow(
 
 const POLL_PR_QUERY = `
 query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
   rateLimit { remaining resetAt cost }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
@@ -587,7 +351,8 @@ query($owner: String!, $name: String!, $number: Int!) {
           isOutdated
           path
           line
-          comments(first: 15) {
+          rootComments: comments(first: 1) { nodes { id databaseId body createdAt author { __typename login } } }
+          comments(last: 15) {
             nodes {
               id
               databaseId
@@ -732,84 +497,9 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
 `;
 
 const MAX_CHECK_PAGES = 10;
-const PENDING_SUITE_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "PENDING"]);
-
-/**
- * GitHub's `statusCheckRollup` only aggregates created `CheckRun` / `StatusContext` nodes.
- * Right after a push (or between DAG waves), a workflow `CheckSuite` (e.g. `CI`) can sit in
- * `QUEUED` or `IN_PROGRESS` for several minutes with 0 `CheckRun`s yet — making `statusCheckRollup`
- * temporarily look `SUCCESS` across only the fast sibling workflows.
- *
- * Synthesize a pending check item for any non-completed `workflowRun` CheckSuite that does not yet
- * have an active pending CheckRun so CI is never declared green prematurely.
- */
-// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw checkSuite nodes
-export function appendPendingWorkflowSuites(checks: PrCheckItem[], suiteNodes: readonly any[] | undefined): void {
-	if (!suiteNodes || suiteNodes.length === 0) return;
-	const pendingWorkflows = new Set<string>();
-	for (const c of checks) {
-		if (isPrCheckPending(c) && c.workflow) {
-			pendingWorkflows.add(c.workflow.trim().toLowerCase());
-		}
-	}
-	for (const s of suiteNodes) {
-		if (!s || !s.workflowRun) continue;
-		const status = String(s.status ?? "").toUpperCase();
-		if (!PENDING_SUITE_STATUSES.has(status)) continue;
-		const wfName = typeof s.workflowRun?.workflow?.name === "string" ? s.workflowRun.workflow.name.trim() : "";
-		if (!wfName) continue;
-		const wfLower = wfName.toLowerCase();
-		if (pendingWorkflows.has(wfLower)) continue;
-		pendingWorkflows.add(wfLower);
-		checks.push({
-			name: "(workflow queued)",
-			workflow: wfName,
-			status,
-			conclusion: "",
-			...(typeof s.workflowRun?.createdAt === "string" ? { runCreatedAt: s.workflowRun.createdAt } : {}),
-		});
-	}
-}
-
-// biome-ignore lint/suspicious/noExplicitAny: GraphQL raw context nodes
-function parseCheckContextNodes(nodes: readonly any[] | undefined): PrCheckItem[] {
-	const out: PrCheckItem[] = [];
-	for (const c of nodes ?? []) {
-		if (!c) continue;
-		if (typeof c.name === "string") {
-			out.push({
-				name: c.name,
-				workflow: c.checkSuite?.workflowRun?.workflow?.name,
-				status: String(c.status ?? ""),
-				conclusion: String(c.conclusion ?? ""),
-				url: c.detailsUrl,
-				timestamp: String(c.completedAt ?? c.startedAt ?? ""),
-				startedAt: typeof c.startedAt === "string" ? c.startedAt : undefined,
-				completedAt: typeof c.completedAt === "string" ? c.completedAt : undefined,
-				runCreatedAt:
-					typeof c.checkSuite?.workflowRun?.createdAt === "string"
-						? c.checkSuite.workflowRun.createdAt
-						: typeof c.checkSuite?.createdAt === "string"
-							? c.checkSuite.createdAt
-							: undefined,
-			});
-		} else if (typeof c.context === "string") {
-			const st = String(c.state ?? "").toUpperCase();
-			out.push({
-				name: c.context,
-				status: st === "PENDING" || st === "EXPECTED" ? "PENDING" : "COMPLETED",
-				conclusion: st === "PENDING" || st === "EXPECTED" ? "" : st,
-				url: c.targetUrl,
-				timestamp: String(c.createdAt ?? ""),
-			});
-		}
-	}
-	return out;
-}
-
 export function createGitHubGateway(
 	exec: ExecFn = defaultExec,
-	options?: { codeownersSettleMs?: number },
+	options?: { codeownersSettleMs?: number; botLogins?: readonly string[] },
 ): GitHubGateway {
 	const codeownersSettleMs = options?.codeownersSettleMs ?? (exec === defaultExec ? 6_000 : 0);
 	async function graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
@@ -1089,7 +779,7 @@ export function createGitHubGateway(
 				rollupState === "SUCCESS" &&
 				Boolean(headOid) &&
 				pollOpts?.knownGreenSha === headOid &&
-				checks.every((c) => !isPrCheckPending(c) && !FAILED_CONCLUSIONS.has(c.conclusion.toUpperCase()));
+				checks.every((c) => !isCheckPending(toCheckSnapshot(c)) && !isCheckRealFailure(toCheckSnapshot(c)));
 
 			let cursor: string | null =
 				!page1CleanGreen && rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor
@@ -1119,7 +809,7 @@ export function createGitHubGateway(
 			const reviews: PrReviewItem[] = (pr.reviews?.nodes ?? []).map((r: any) => ({
 				id: String(r.id),
 				author: String(r.author?.login ?? "unknown"),
-				actorKind: classifyActorKind(r.author?.login, r.author?.__typename, prAuthor),
+				actorKind: classifyActorKind(r.author?.login, r.author?.__typename, data.viewer?.login ?? prAuthor, options?.botLogins),
 				state: String(r.state ?? ""),
 				body: String(r.body ?? ""),
 				commitOid: r.commit?.oid,
@@ -1132,11 +822,11 @@ export function createGitHubGateway(
 				isOutdated: Boolean(t.isOutdated),
 				path: String(t.path ?? ""),
 				line: typeof t.line === "number" ? t.line : undefined,
-				comments: (t.comments?.nodes ?? []).map((c: any) => ({
+				comments: threadComments(t.rootComments?.nodes, t.comments?.nodes).map((c: any) => ({
 					id: String(c.id),
 					databaseId: Number(c.databaseId ?? 0),
 					author: String(c.author?.login ?? "unknown"),
-					actorKind: classifyActorKind(c.author?.login, c.author?.__typename, prAuthor),
+					actorKind: classifyActorKind(c.author?.login, c.author?.__typename, data.viewer?.login ?? prAuthor, options?.botLogins),
 					body: String(c.body ?? ""),
 					createdAt: String(c.createdAt ?? ""),
 				})),
@@ -1146,7 +836,7 @@ export function createGitHubGateway(
 				id: String(c.id),
 				databaseId: Number(c.databaseId ?? 0),
 				author: String(c.author?.login ?? "unknown"),
-				actorKind: classifyActorKind(c.author?.login, c.author?.__typename, prAuthor),
+				actorKind: classifyActorKind(c.author?.login, c.author?.__typename, data.viewer?.login ?? prAuthor, options?.botLogins),
 				body: String(c.body ?? ""),
 				createdAt: String(c.createdAt ?? ""),
 			}));
@@ -1164,18 +854,6 @@ export function createGitHubGateway(
 					// Fall back to lightweight summary from main query
 				}
 			}
-			const toCheckSnaps = (nodes: readonly any[] | undefined) =>
-				parseCheckContextNodes(nodes).map((item) => ({
-					kind: "check_run" as const,
-					name: item.name,
-					workflowName: item.workflow,
-					status: item.status || "COMPLETED",
-					conclusion: item.conclusion || null,
-					detailsUrl: item.url,
-					startedAt: item.startedAt,
-					completedAt: item.completedAt,
-					runCreatedAt: item.runCreatedAt,
-				}));
 			const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw?.mergeQueue?.entries?.nodes ?? [])
 				.filter((p: any) => Boolean(p && typeof p.position === "number"))
 				.map((p: any) => ({
@@ -1183,7 +861,7 @@ export function createGitHubGateway(
 					prNumber: typeof p.pullRequest?.number === "number" ? Number(p.pullRequest.number) : undefined,
 					state: String(p.state ?? "QUEUED"),
 					headCommitOid: typeof p.headCommit?.oid === "string" ? p.headCommit.oid : undefined,
-					checks: toCheckSnaps(p.headCommit?.statusCheckRollup?.contexts?.nodes),
+					checks: parseContextNodes(p.headCommit?.statusCheckRollup?.contexts?.nodes),
 				}));
 			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw?.id
 				? {
@@ -1193,7 +871,7 @@ export function createGitHubGateway(
 						estimatedTimeToMergeSec:
 							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
 						headCommitOid: typeof mqRaw.headCommit?.oid === "string" ? mqRaw.headCommit.oid : undefined,
-						checks: toCheckSnaps(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
+						checks: parseContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
 						...(mqPeers.length > 0 ? { peers: mqPeers } : {}),
 					}
 				: undefined;

@@ -4,14 +4,14 @@
  *
  * Exposes:
  *   - `getActiveFlowViews()` -> projected into shepherd's `[stacks]` & `[epic]` sidebar
- *   - `getOwnedPrNumbers()`  -> suppresses duplicate passive shepherd wakes on flow-owned PRs
+ *   - `getOwnedPrKeys()`  -> suppresses duplicate passive shepherd wakes on flow-owned PRs
  *   - `executeFlowAction()`  -> backs the unified `shepherd` tool (`start`, `inspect`, `reply`, `control`, `status`)
  *   - `/shepherd watch [id]` live-tail overlay + custom `shepherd-flow-event` message renderer
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import type { CiTimingStats } from "../types.ts";
+import { prKey, type CiTimingStats } from "../types.ts";
 import {
 	type ExtensionAPI,
 	type ExtensionCommandContext,
@@ -32,6 +32,7 @@ import {
 	applyFlowOverrides,
 	loadProjectFlowConfig,
 	isSoleFlowRunner,
+	hasLiveRunner,
 	migrateLegacyFlowStoreIfNeeded,
 	resolveProjectRoot,
 	resolveStoragePaths,
@@ -602,11 +603,15 @@ export class FlowController {
 		return buildActiveFlowViews(this.#ledger, this.#live);
 	}
 
-	getOwnedPrNumbers(): Set<number> {
-		const owned = new Set<number>();
+	get canCollect(): boolean {
+		return !!this.#engine || !hasLiveRunner(this.#projectRoot);
+	}
+
+	getOwnedPrKeys(): Set<string> {
+		const owned = new Set<string>();
 		for (const f of Object.values(this.#ledger.flows)) {
 			if (!TERMINAL_PHASES.has(f.phase) && f.prNumber !== undefined) {
-				owned.add(f.prNumber);
+				owned.add(prKey(f.repo, f.prNumber));
 			}
 		}
 		return owned;
