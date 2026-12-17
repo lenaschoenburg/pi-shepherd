@@ -17,7 +17,7 @@ function result(text: string, isError = false) {
 
 export const stageReply = defineTool({
 	name: "stage_pr_reply",
-	description: "Stage one public reply to assigned feedback. Use threadId or commentId. Only Draft bot threads may be resolved. Nothing posts until the step succeeds.",
+	description: "Stage one public reply to an assigned non-self inline review thread (never top-level PR comments or the PR author's own comments). Only Draft bot threads may be resolved. Nothing posts until the step succeeds.",
 	parameters: obj({ threadId: opt(str()), commentId: opt(num()), body: str(), resolve: opt(bool()) }),
 	replay: "safe",
 	async execute(args, api, context) {

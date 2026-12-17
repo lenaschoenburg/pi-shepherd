@@ -198,7 +198,7 @@ export function buildBotFixPrompt(params: {
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
 		"- **Draft PR commit hygiene:** prefer folding small fixes into logical local commits (amend or rebase). Do not push, rerun jobs or mutate GitHub; Shepherd publishes after success.",
-		"- Use stage_pr_reply({ commentId, body, resolve: true }) for each assigned inline bot thread with plain-text SHAs. Omit resolve for PR comments. Only stage final public text.",
+		"- Use stage_pr_reply({ commentId, body, resolve: true }) ONLY for assigned inline bot review threads with plain-text SHAs. Never reply to top-level PR comments or author comments. Only stage final public text.",
 		"- If you are genuinely stuck or a failure needs architectural guidance, call `ask_coordinator`.",
 		"- End your final message with an explicit verdict line on its own line: `BOT_FIX_VERDICT: FIXED` | `BOT_FIX_VERDICT: RERAN_FLAKE` | `BOT_FIX_VERDICT: WAIT_CI` | `BOT_FIX_VERDICT: UNRELATED_FLAKE`.",
 	);
@@ -250,6 +250,7 @@ export function buildHumanFixPrompt(params: {
 	extraGuidance?: string;
 	isDraft?: boolean;
 	hasConflict?: boolean;
+	allowStageReply?: boolean;
 }): string {
 	const prLabel = params.isDraft ? `Draft PR #${params.prNumber}` : `PR #${params.prNumber}`;
 	const sections = [
@@ -288,6 +289,8 @@ export function buildHumanFixPrompt(params: {
 			? `${rebaseRule}\n- For any additional review-comment or CI fixes unrelated to the conflict, commit them cleanly on top.`
 			: `- For review-comment or CI fixes with no merge conflict, commit as a new additive follow-up Conventional Commit (do NOT force-push/rewrite reviewed commits). If a conflict appears, stop and report it; only explicit GitHub CONFLICTING permits a rebase.`;
 
+	const hasReviewThreads = params.feedback?.some((f) => f.kind === "review_thread") ?? false;
+	const canReply = (params.allowStageReply ?? true) && hasReviewThreads;
 	sections.push(
 		"",
 		"## Instructions",
@@ -297,11 +300,13 @@ export function buildHumanFixPrompt(params: {
 		"- **NEVER block waiting on CI or GitHub events inside this step** (do NOT run `gh event listen`, `gh run watch`, `gh pr checks --watch`, or `sleep` polling loops — the workflow poller watches CI after you finish).",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
-		...(!params.isDraft || params.feedback?.length
+		...(canReply
 			? [
-					"- Use stage_pr_reply({ commentId, body }) for assigned comments. Only stage final public text, never private guidance. Leave human review threads UNRESOLVED.",
+					"- Use stage_pr_reply({ commentId, body }) ONLY for assigned non-self inline review threads. Never reply to top-level PR comments or the PR author's own comments. Only stage final public text, never private guidance. Leave human review threads UNRESOLVED.",
 				]
-			: []),
+			: [
+					"- Do NOT call stage_pr_reply or post any GitHub comment for this step (never reply publicly to top-level PR comments or the PR author's own comments).",
+				]),
 		"- Call `ask_coordinator` if anything is unclear.",
 	);
 

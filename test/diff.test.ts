@@ -369,7 +369,7 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 	it("captures author's own unresolved PR review comments as actorKind='self'", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
 		store.viewerLogin = "alice";
-		addWatched(store, baseSnapshot());
+		const watched = addWatched(store, baseSnapshot());
 
 		const selfReview = baseSnapshot({
 			reviews: [
@@ -414,11 +414,10 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 		});
 
 		const diff = applyPollSnapshots(store, [selfReview], { now: 2000, viewerLogin: "alice" });
-		assert.equal(diff.newItems.length, 2);
+		assert.equal(diff.newItems.length, 1);
 		assert.equal(diff.newItems[0]!.kind, "review_submitted");
 		assert.equal(diff.newItems[0]!.actorKind, "self");
-		assert.equal(diff.newItems[1]!.kind, "pr_comment");
-		assert.equal(diff.newItems[1]!.actorKind, "self");
+		assert.ok(watched.watermark?.seenIssueCommentIds.includes("IC_self"));
 	});
 
 	it("does NOT self-echo Pi's replies on touched or resolved threads, while preserving concurrent new self threads", () => {

@@ -58,16 +58,19 @@ export async function publishWriter(
 		const target = matches?.[0];
 		if (!target || matches?.length !== 1 || assigned.has(target.id) || !reply.body.trim()) throw new Error("Unassigned or duplicate reply target");
 		assigned.add(target.id);
-		if (target.kind === "review_thread") {
-			const thread = current.threads.find(t => t.id === target.threadId);
-			if (!target.commentId || !thread || thread.isResolved || thread.isOutdated || thread.comments.at(-1)?.id !== target.id) {
-				throw new Error("Review thread changed while the writer was working");
-			}
-			if (reply.resolve && (!draft || thread.comments[0]?.actorKind !== "bot" || thread.comments.some(c => c.actorKind === "human"))) {
-				throw new Error("Only Draft bot threads may be resolved");
-			}
-		} else if (target.kind !== "issue_comment" || reply.resolve || !current.issueComments.some(c => c.id === target.id)) {
-			throw new Error("Invalid PR comment target");
+		if (target.kind !== "review_thread") {
+			throw new Error("Autonomous writer steps cannot post top-level PR comments");
+		}
+		const thread = current.threads.find(t => t.id === target.threadId);
+		const last = thread?.comments.at(-1);
+		if (!target.commentId || !thread || thread.isResolved || thread.isOutdated || last?.id !== target.id) {
+			throw new Error("Review thread changed while the writer was working");
+		}
+		if (last.actorKind === "self") {
+			throw new Error("Never post public GitHub replies to the PR author's own comments");
+		}
+		if (reply.resolve && (!draft || thread.comments[0]?.actorKind !== "bot" || thread.comments.some(c => c.actorKind === "human"))) {
+			throw new Error("Only Draft bot threads may be resolved");
 		}
 		return { target, reply };
 	});
@@ -77,12 +80,10 @@ export async function publishWriter(
 	}
 	let watermark = cp.watermark;
 	for (const { target, reply } of batch) {
-		const id = target.kind === "review_thread"
-			? await gateway.replyToReviewComment(repo, number, target.commentId!, reply.body)
-			: await gateway.replyToIssueComment(repo, number, reply.body);
+		const id = await gateway.replyToReviewComment(repo, number, target.commentId!, reply.body);
 		if (!id) throw new Error("GitHub did not confirm a reply node ID; inspect before retrying");
 		watermark = markItemsSeen(watermark, [{ ...target, id }]);
-		await onPosted?.(id, target.kind === "issue_comment");
+		await onPosted?.(id, false);
 		if (reply.resolve) await gateway.resolveReviewThread(target.threadId!);
 	}
 	return watermark;

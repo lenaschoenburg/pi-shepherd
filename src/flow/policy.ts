@@ -40,8 +40,8 @@ export function draftPlan(snapshot: PrSnapshot, cp: Checkpoint, input: PRDeliver
 /** Only these observations can produce automatic work on a Ready PR. */
 export function readyPlan(snapshot: PrSnapshot, cp: Checkpoint, input: PRDeliveryInput, rules: IgnoreCheckRule[]) {
 	const { checks, settledRed } = checkFacts(snapshot, input, rules);
-	const { human, self, bot } = collectNewHumanAndSelfFeedback(snapshot, cp.watermark);
-	const watermark = markItemsSeen(cp.watermark, bot);
+	const { human, self, bot, ignored } = collectNewHumanAndSelfFeedback(snapshot, cp.watermark);
+	const watermark = markItemsSeen(cp.watermark, [...bot, ...ignored]);
 	watermark.lastSha = snapshot.headRefOid;
 	watermark.wasInMergeQueue = snapshot.inMergeQueue;
 	watermark.reviewersTrimmedInHumanLoop = true;

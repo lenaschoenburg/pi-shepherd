@@ -1859,7 +1859,7 @@ export function createPRDeliveryTask(params: {
 					return startAgentStep(task.id, task.input, next, runtime, context, plan.kind === "fix" ? {
 						step: "human_fix", modelSpec: task.input.models.fix, readOnly: false, returnPhase: "human_review_loop",
 						readyPush: plan.hasConflict ? "conflict" : "additive",
-						prompt: buildHumanFixPrompt({ ...args, reason: plan.reason, failedChecks: plan.failedChecks, hasConflict: plan.hasConflict }),
+						prompt: buildHumanFixPrompt({ ...args, reason: plan.reason, failedChecks: plan.failedChecks, hasConflict: plan.hasConflict, allowStageReply: false }),
 						statusLine: `auto-handling ${plan.reason} on PR #${snapshot.number}`,
 					} : {
 						step: "human_triage", modelSpec: task.input.models.triage, readOnly: true,

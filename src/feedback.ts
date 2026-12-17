@@ -86,7 +86,7 @@ export function collectNewBotFeedback(snapshot: PrSnapshot, watermark: BotWaterm
 export function collectNewHumanAndSelfFeedback(
 	snapshot: PrSnapshot,
 	watermark: BotWatermark,
-): { human: HumanFeedbackItem[]; self: HumanFeedbackItem[]; bot: HumanFeedbackItem[] } {
+): { human: HumanFeedbackItem[]; self: HumanFeedbackItem[]; bot: HumanFeedbackItem[]; ignored: HumanFeedbackItem[] } {
 	const seenComments = new Set(watermark.seenCommentIds);
 	const seenIssue = new Set(watermark.seenIssueCommentIds);
 	const seenReviews = new Set(watermark.seenReviewIds);
@@ -94,6 +94,7 @@ export function collectNewHumanAndSelfFeedback(
 	const human: HumanFeedbackItem[] = [];
 	const self: HumanFeedbackItem[] = [];
 	const bot: HumanFeedbackItem[] = [];
+	const ignored: HumanFeedbackItem[] = [];
 
 	for (const thread of snapshot.threads) {
 		if (thread.isResolved || thread.isOutdated) continue;
@@ -144,11 +145,13 @@ export function collectNewHumanAndSelfFeedback(
 			commentId: c.databaseId,
 		};
 		if (c.actorKind === "human") human.push(item);
-		else if (c.actorKind === "self") self.push(item);
+		// Top-level PR conversation comments authored by the PR author (e.g. replying to reviewers)
+		// must NEVER trigger automated bot work or self-replies; absorb them silently.
+		else if (c.actorKind === "self") ignored.push(item);
 		else bot.push(item);
 	}
 
-	return { human, self, bot };
+	return { human, self, bot, ignored };
 }
 
 export function markItemsSeen(watermark: BotWatermark, items: readonly HumanFeedbackItem[]): BotWatermark {

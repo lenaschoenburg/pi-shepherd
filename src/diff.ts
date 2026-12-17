@@ -627,6 +627,8 @@ export function applyPollSnapshots(
 			if (!cleaned) continue;
 
 			const actorKind = classifyActor(comment.authorType, comment.authorLogin, viewerLogin, botLogins);
+			// Ignore top-level PR comments written by the PR author (typically replying to reviewers).
+			if (actorKind === "self") continue;
 			const who = describeReviewer(comment.authorLogin, actorKind);
 			const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim())?.trim().slice(0, 80) ?? "";
 			const item = allocateItem(store, options.ownedPrs, snap, now, {
