@@ -397,6 +397,69 @@ describe("pure helpers & config", () => {
 });
 
 describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen", () => {
+	it("reopens 081bdd6 v1 polling, gate, slot and paused checkpoints with their original signal keys", async () => {
+		const { Harness, createRegistry, defineExtension, defineTask } = await import("@earendil-works/pi-durable");
+		const { ControlSignal, GateDecisionSignal } = await import("../src/flow/types.ts");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-v1-"));
+		const db = path.join(dir, "legacy.flows.sqlite");
+		const { models } = makeModelsWithFaux();
+		const ctx = BACKGROUND_CONTEXT;
+		const phases = ["bot_review_loop", "human_review_loop", "awaiting_ready_ack", "awaiting_human_decision", "wait_local_slot", "paused"];
+		// Independent v1 producer: do not use the current task's initial() or checkpoint helpers.
+		const legacy = defineTask<PRDeliveryInput, { phase: string }, void>({
+			abort: async () => assert.fail("unexpected abort"),
+			name: "pr_flow.delivery", version: 1, initial: () => ({ phase: "seed" }),
+			phases: {
+				...Object.fromEntries(phases.map(p => [p, () => assert.fail("fixture woke before reload")])),
+				seed: async (task, runtime, context) => {
+					const { flowId: phase, prNumber, worktree, repo, branch, title, baseBranch } = task.input;
+					const gate = phase.startsWith("awaiting");
+					await runtime.commit(async tx => {
+						const ledger = await tx.doc(FlowLedgerDoc);
+						ledger.flows[phase] = { flowId: phase, taskId: Number(task.id), phase, prNumber, worktree, repo, branch, title, baseBranch,
+							controlKey: "ctl-7", reviewRound: 0, botFixRound: 0, totalCostUsd: 0, createdAt: 1, updatedAt: 1, statusLine: phase,
+							...(gate ? { gateKey: "gate-7", pendingAttention: { id: "gate-7", flowId: phase, phase, askedAt: 1, summary: "v1", kind: phase === "awaiting_ready_ack" ? "ready_for_human_gate" : "stuck_or_failed" } } : {}) };
+						return { status: "sleeping", signals: [ControlSignal.key("ctl-7"), ...(gate ? [GateDecisionSignal.key("gate-7")] : [])],
+							checkpoint: { phase, seq: 7, prNumber, reviewRound: 0, botFixRound: 0,
+								watermark: { seenReviewIds: [], seenCommentIds: [], seenIssueCommentIds: [] },
+								...(phase === "paused" ? { resumePhase: "human_review_loop" } : {}),
+								...(phase === "awaiting_human_decision" ? { pendingRetryPhase: "human_review_loop", pendingError: "v1" } : {}),
+								...(phase === "wait_local_slot" ? { queuedStep: { step: "bot_fix", readOnly: false, prompt: "v1", statusLine: "queued", modelSpec: "faux/writer:high", returnPhase: "bot_review_loop" } } : {}) } };
+					}, context);
+				},
+			},
+		});
+		const registry = createRegistry();
+		registry.install(defineExtension({ name: "pr-flow-workflow", tasks: [legacy] }));
+		const old = await Harness.open(await openNodeSqliteStorage(db), { registry, models }, ctx);
+		const root = await old.root(ctx);
+		for (const [i, flowId] of phases.entries()) {
+			await root.commit(tx => tx.createTask(legacy, makeInput(path.join(dir, flowId), { flowId, prNumber: i + 1 }), { ownership: { kind: "conversation" } }), ctx);
+		}
+		old.resume();
+		await waitForCondition(async () => Object.keys((await old.snapshot(FlowLedgerDoc, ctx))?.flows ?? {}).length === phases.length);
+		await old.close(ctx);
+		const gateway: GitHubGateway = {
+			...createGitHubGateway(async () => assert.fail("unexpected GitHub request")),
+			pollPrSnapshot: async (_repo, number) => baseSnapshot({ number, state: "MERGED" }),
+			markPrReady: async () => ({ notes: [] }), setIssueStatus: async () => {},
+		};
+		const eng = await PrFlowEngine.open({ storage: await openNodeSqliteStorage(db), projectRoot: dir, models, gateway, startScheduling: true });
+		try {
+			for (const flowId of phases) {
+				if (flowId.startsWith("awaiting")) await eng.replyFlow({ flowId, decision: flowId === "awaiting_ready_ack" ? "approve" : "retry" });
+				else await eng.controlFlow({ flowId, command: flowId === "paused" ? "resume" : "pause" });
+			}
+			await waitForCondition(async () => {
+				const { flows } = await eng.snapshotLedger();
+				return phases.every(p => flows[p].phase === (p.startsWith("awaiting") || p === "paused" ? "done" : "paused"));
+			});
+			for (const f of Object.values((await eng.snapshotLedger()).flows)) assert.equal(f.lastConversationId, undefined);
+		} finally {
+			await eng.close();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 	it("runs implement (with parked ask_coordinator surviving restart) -> simplify/review loop -> open_draft -> bot loop -> Ready gate (surviving restart) -> human triage (nit + parked substantial) -> merge", async () => {
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-e2e-"));
 		const dbPath = path.join(tmpDir, "flow.sqlite");
