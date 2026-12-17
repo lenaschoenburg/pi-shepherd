@@ -210,7 +210,7 @@ export function upsertFlowInLedger(
 		"activeConversationId" in patch && patch.activeConversationId === undefined
 			? { waitingForLocalSlot: undefined }
 			: {};
-	const merged = stripUndefined({ ...base, ...clearSlotWait, ...patch, updatedAt: now });
+	const merged = stripUndefined({ ...base, ...clearSlotWait, ...(patch.phase ? { reviewState: undefined } : {}), ...patch, updatedAt: now });
 	ledger.flows[input.flowId] = merged;
 	return merged;
 }
@@ -1277,7 +1277,7 @@ export function createPRDeliveryTask(params: {
 						const { watermark, delay } = ciWait(cp.watermark, task.input.pollActiveMs);
 						next.watermark = watermark;
 						if (!delay) return parkFailure(task, next, runtime, context, target, `WAIT_CI limit reached on ${sha}`);
-						return sleepAfterStep(task, next, runtime, context, delay, "waiting for CI workflow to finish");
+						return sleepAfterStep(task, next, runtime, context, delay, `Waiting for CI · attempt ${next.watermark.waitCount}/3 · backoff ${Math.ceil(delay / 1000)}s`);
 					}
 					if (verdict === "UNRELATED_FLAKE") {
 						return parkFailure(task, next, runtime, context, target, `Unrelated CI flake on #${cp.prNumber}: ${summary}`);
@@ -1937,6 +1937,8 @@ export function createPRDeliveryTask(params: {
 					const ledger = await tx.doc(FlowLedgerDoc);
 					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
 						phase: "human_review_loop",
+						reviewState: snapshot.mergeable === "CONFLICTING" ? "conflict" : snapshot.inMergeQueue ? "queued" :
+							readyToMerge ? "approved" : checks.state === "failure" ? "failed" : checks.state === "pending" ? "ci" : "review",
 						pendingCi: checks.state === "pending" || checks.pendingCount > 0,
 						prNumber: snapshot.number,
 						prUrl: snapshot.url,

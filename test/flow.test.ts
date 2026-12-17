@@ -61,9 +61,11 @@ import {
 	deriveLiveActivity,
 	formatErrorMessage,
 	formatStepCostBreakdown,
-	selectWidgetFlows,
 } from "../src/flow/engine.ts";
 import { scalePollDelayForRateLimit } from "../src/github.ts";
+import { buildActiveFlowViews } from "../src/flow/controller.ts";
+import { decisionRows } from "../src/decisions.ts";
+import { createEmptyStore } from "../src/store.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 
 function makeModelsWithFaux() {
@@ -3237,22 +3239,16 @@ describe("prompt & config papercut guards", () => {
 			mk("hr-quiet-4", "human_review_loop", { updatedAt: 6000 }),
 			mk("draft-poll", "bot_review_loop", { updatedAt: 5000 }),
 			mk("queued-build", "wait_local_slot", { updatedAt: 4000 }),
-			mk("needs-ack", "awaiting_ready_ack", { updatedAt: 3000 }),
+			mk("needs-ack", "awaiting_ready_ack", { updatedAt: 3000, pendingAttention: { kind: "ready_for_human_gate", summary: "Review" } }),
 			mk("working-impl", "implement", { activeConversationId: 42, updatedAt: 2000 }),
 			mk("hr-working", "human_fix", { activeConversationId: 43, updatedAt: 2500 }),
 		] as any;
 
-		const { visible, overflowCount } = selectWidgetFlows(flows, 4);
-		assert.deepEqual(
-			visible.map((f) => f.flowId),
-			["hr-working", "working-impl", "needs-ack", "queued-build"],
-		);
-		assert.equal(overflowCount, 1); // only draft-poll overflowed; all 4 quiet human_review_loop PRs were omitted!
-
-		// When all flows are quiet human_review_loop, widget hides completely
-		const allQuiet = selectWidgetFlows(flows.slice(0, 4), 4);
-		assert.equal(allQuiet.visible.length, 0);
-		assert.equal(allQuiet.overflowCount, 0);
+		const views = buildActiveFlowViews({ flows, pendingNotifications: [] }, new Map());
+		const rows = decisionRows(createEmptyStore("/tmp"), views);
+		assert.deepEqual(rows.filter(r => r.tier < 3).map(r => r.flow?.flowId),
+			["needs-ack", "hr-working", "working-impl", "draft-poll", "queued-build"]);
+		assert.equal(rows.filter(r => r.tier === 3).length, 4);
 	});
 
 	it("waits for all non-ignored pending checks to finish before running ci_triage on external StatusContext failures", async () => {

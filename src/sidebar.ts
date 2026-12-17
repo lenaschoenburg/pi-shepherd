@@ -10,13 +10,13 @@ import {
 	backgroundAnsi,
 	getTerminalColorMode,
 	type Component,
-	hyperlink,
 	type OverlayHandle,
 	type TUI,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@earendil-works/pi-tui";
+import { priority } from "./decisions.ts";
 import { formatEtaCountdown } from "./ci-eta.ts";
 import type {
 	ActiveFlowView,
@@ -38,6 +38,7 @@ export interface SidebarCallbacks {
 	onToggleViewMode: () => void;
 	onToggleArmed: () => void;
 	onRefresh: () => void;
+	renderWidget: (width: number, visible: boolean, theme: Theme) => string[];
 }
 
 type HeaderAction = "toggle-view" | "toggle-auto" | "refresh" | "close";
@@ -130,11 +131,6 @@ function formatIssueDot(
 	return theme.fg("dim", "○");
 }
 
-function safeLink(text: string, url: string | undefined): string {
-	if (!url || !/^https?:\/\//i.test(url)) return text;
-	return hyperlink(text, url);
-}
-
 function paintWithBg(line: string, bgAnsi: string): string {
 	if (!bgAnsi) return line;
 	const restored = line.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
@@ -200,7 +196,6 @@ export class WorkSidebarPanel implements Component {
 			return { handled: true, render: false };
 		}
 
-		// Leave "press" unconsumed so Pi's native OSC 8 handler opens clicked links on left-click.
 		if (event.type === "click" && event.button === "left" && event.y === 1) {
 			for (const hb of this.headerHitboxes) {
 				if (event.x >= hb.startX && event.x < hb.endX) {
@@ -252,17 +247,10 @@ export class WorkSidebarPanel implements Component {
 						? th.fg("warning", "◔")
 						: th.fg("dim", "·");
 
-		const lead = `${treePrefix}${styledPill} ${ciIcon} `;
-
-		let issueSuffix = "";
-		let issueSuffixW = 0;
-		if (options?.showIssueTag && pr.ownerIssueNumber && contentW >= 46) {
-			const tagText = `#${pr.ownerIssueNumber}`;
-			issueSuffix = safeLink(th.fg("dim", tagText), pr.ownerIssueUrl);
-			issueSuffixW = 1 + tagText.length;
-		}
-
-		const linkBudget = Math.max(8, contentW - visibleWidth(lead) - issueSuffixW);
+		const state = priority(pr.activeFlow, pr, pr.hasNeedsYou);
+		const label = state.tier < 2 ? state.label.toUpperCase() : state.tier === 3 ? "" : state.label;
+		const suffix = label ? th.fg(state.tier === 0 ? "warning" : state.tier === 1 ? "success" : "muted", label)
+			: options?.showIssueTag && pr.ownerIssueNumber && contentW >= 46 ? th.fg("dim", `#${pr.ownerIssueNumber}`) : "";
 
 		const numColor = isChangesRequested
 			? "error"
@@ -276,32 +264,18 @@ export class WorkSidebarPanel implements Component {
 				? th.fg(numColor, th.bold(`#${pr.number}`))
 				: th.fg(numColor, `#${pr.number}`);
 		const titleColor = pr.isDraft ? "dim" : isApproved ? "text" : "muted";
-		const prText = `${numPart} ${th.fg(titleColor, pr.title)}`;
-		const clipped = truncateToWidth(prText, linkBudget, "…", false);
-		const linked = safeLink(clipped, pr.url);
-
-		let line1: string;
-		if (issueSuffix) {
-			const pad = Math.max(1, contentW - visibleWidth(lead) - visibleWidth(clipped) - (issueSuffixW - 1));
-			line1 = `${lead}${linked}${" ".repeat(pad)}${issueSuffix}`;
-		} else {
-			line1 = `${lead}${linked}`;
-		}
-		const lines = [line1];
+		const tag = `${styledPill} ${ciIcon} ${numPart}`;
+		const prefix = truncateToWidth(treePrefix, Math.max(0, contentW - visibleWidth(tag + suffix) - 1), "");
+		const lead = `${prefix}${tag} `;
+		const titleW = contentW - visibleWidth(lead + suffix);
+		const title = titleW > 1 ? truncateToWidth(th.fg(titleColor, pr.title), titleW - 1, "…", true) + " " : "";
+		const lines = [`${lead}${title}${suffix}`];
 
 		// Line 2: reserved strictly for rare operational states not expressible via the 2 line-1 channels
 		const details: string[] = [];
-		if (pr.activeFlow) {
-			if (pr.activeFlow.state === "attention") {
-				details.push(th.fg("warning", th.bold(`⚠ ${pr.activeFlow.badgeText}`)));
-			} else if (pr.activeFlow.state === "working") {
-				const hint = pr.activeFlow.detail ? ` ${th.fg("dim", `· ${pr.activeFlow.detail}`)}` : "";
-				details.push(`${th.fg("accent", th.bold(`✦ ${pr.activeFlow.badgeText}`))}${hint}`);
-			} else if (pr.activeFlow.state === "paused") {
-				details.push(th.fg("dim", "⏸ flow paused"));
-			}
+		if (pr.activeFlow?.state === "attention" && label !== pr.activeFlow.badgeText.toUpperCase()) {
+			details.push(th.fg("warning", pr.activeFlow.badgeText));
 		}
-		if (pr.hasNeedsYou) details.push(th.fg("warning", th.bold("needs ack")));
 		if (pr.inMergeQueue) {
 			const posPart = pr.mergeQueuePosition && pr.mergeQueuePosition > 1 ? ` #${pr.mergeQueuePosition}` : "";
 			const etaPart = pr.mergeQueueEta ? ` · ${formatEtaCountdown(pr.mergeQueueEta.etaAt)}` : "";
@@ -310,12 +284,8 @@ export class WorkSidebarPanel implements Component {
 					? ` ${th.fg("error", `(⚠ #${pr.mergeQueueEta.aheadFailingPosition} failing)`)}`
 					: "";
 			details.push(`${th.fg("warning", `in merge queue${posPart}${etaPart}`)}${aheadWarn}`);
-		} else if (pr.checkState === "pending" && pr.ciEta) {
-			const qPart = pr.ciEta.waitingForRunner ? " (queued)" : "";
-			details.push(th.fg("dim", `CI ${formatEtaCountdown(pr.ciEta.etaAt)}${qPart}`));
 		}
-		if (pr.conflicting) details.push(th.fg("error", "merge conflict"));
-		if (options?.showStackDetails !== false) {
+		if (state.tier !== 3 && options?.showStackDetails !== false) {
 			if (pr.crossIssueBasePr) details.push(th.fg("dim", `stacked on #${pr.crossIssueBasePr}`));
 			else if (pr.externalBaseBranch) details.push(th.fg("dim", `on ${pr.externalBaseBranch}`));
 		}
@@ -348,9 +318,12 @@ export class WorkSidebarPanel implements Component {
 				? th.fg("dim", flow.badgeText)
 				: th.fg("accent", flow.badgeText);
 		const issueTag = options?.showIssueTag && flow.issueNumber ? ` ${th.fg("dim", `#${flow.issueNumber}`)}` : "";
-		const line1 = `${treePrefix}${icon} ${th.fg("text", flow.branch)} ${th.fg("dim", "·")} ${phaseStyled}${issueTag}`;
+		const state = priority(flow);
+		const line1 = flow.prNumber
+			? `${treePrefix}${icon} #${flow.prNumber} ${th.fg(state.tier === 1 ? "success" : state.tier === 0 ? "warning" : "muted", state.label.toUpperCase())} ${flow.title}`
+			: `${treePrefix}${icon} ${phaseStyled} ${flow.branch}${issueTag}`;
 		const lines = [line1];
-		if (flow.detail) {
+		if (flow.detail && state.tier === 0) {
 			lines.push(`${continuationIndent}  ${th.fg("dim", flow.detail)}`);
 		}
 		return lines;
@@ -424,7 +397,8 @@ export class WorkSidebarPanel implements Component {
 		const th = this.theme;
 		const view = this.getView();
 
-		const panelWidth = Math.max(26, width);
+		if (width < 4) return [];
+		const panelWidth = width;
 		const innerW = panelWidth - 2;
 		const bgAnsi = th.colors?.toolPendingBg ? backgroundAnsi(th.colors.toolPendingBg, getTerminalColorMode()) : "";
 		const border = (s: string) => th.fg("borderMuted", s);
@@ -464,7 +438,7 @@ export class WorkSidebarPanel implements Component {
 		const maxTitleW = Math.max(8, innerW - rightW - 3);
 		let titleStr: string;
 		if (view.epic) {
-			const labelLink = safeLink(th.fg("mdLink", th.bold(`▸ ${view.epic.label}`)), view.epic.url);
+			const labelLink = th.fg("mdLink", th.bold(`▸ ${view.epic.label}`));
 			const baseTitle = `${labelLink}${th.fg("dim", ` #${view.epic.number}`)}`;
 			const stTag = view.epic.status ? ` ${th.fg("dim", `· ${view.epic.status}`)}` : "";
 			// Only append epic status if it fits without chopping mid-word
@@ -508,9 +482,7 @@ export class WorkSidebarPanel implements Component {
 		if (view.needsYou.length > 0) {
 			pushRow(th.fg("warning", th.bold(`⚠ Needs your ack (${view.needsYou.length})`)));
 			for (const item of view.needsYou) {
-				const prLink = safeLink(th.fg("accent", th.bold(`PR #${item.prNumber}`)), item.prUrl);
-				pushRow(` ${th.fg("warning", "•")} ${th.fg("dim", `#${item.id}`)} ${prLink}`);
-				pushWrapped(th.fg("text", item.parkedSummary ?? item.summary), "   ");
+				pushRow(` #${item.prNumber} ${th.fg("dim", `[${item.id}]`)} ${item.parkedSummary ?? item.summary}`);
 			}
 			pushRow("");
 		}
@@ -518,7 +490,7 @@ export class WorkSidebarPanel implements Component {
 		if (view.openBacklog.length > 0) {
 			pushRow(th.fg("accent", th.bold(`• Watch backlog (${view.openBacklog.length})`)));
 			for (const item of view.openBacklog) {
-				const prLink = safeLink(th.fg("accent", th.bold(`PR #${item.prNumber}`)), item.prUrl);
+				const prLink = th.fg("accent", th.bold(`PR #${item.prNumber}`));
 				const workTag = view.workingItemIds.has(item.id) ? ` ${th.fg("accent", "[working]")}` : "";
 				pushRow(` ${th.fg("muted", "•")} ${th.fg("dim", `#${item.id}`)} ${prLink}${workTag}`);
 				pushWrapped(th.fg("muted", item.summary), "   ");
@@ -607,10 +579,7 @@ export class WorkSidebarPanel implements Component {
 						: isFeature && !isBacklog
 							? th.fg("text", th.bold(node.title))
 							: th.fg(isBacklog ? "muted" : "text", node.title);
-					const linked = safeLink(
-						truncateToWidth(`${numPart} ${titlePart}`, linkBudget, "…", false),
-						node.url
-					);
+					const linked = truncateToWidth(`${numPart} ${titlePart}`, linkBudget, "…", false);
 					pushRow(`${lead}${linked}`);
 
 					const entries: Array<
@@ -701,6 +670,11 @@ export class WorkSidebarPanel implements Component {
 			}
 		}
 
+		if (!view.epic && !view.stackGroups.length) {
+			for (const flow of view.prePrFlows) {
+				for (const line of this.renderPrePrFlowLines(flow, "", "", th)) pushRow(line);
+			}
+		}
 		if (bodyLines.length === 0) {
 			pushRow(th.fg("dim", "No epic config or watched PRs."));
 			pushRow(th.fg("dim", "Use /shepherd to subscribe."));
@@ -747,8 +721,8 @@ export class WorkSidebarPanel implements Component {
 
 		const hintRaw =
 			this.maxScroll > 0
-				? ` ${this.scrollOffset + 1}-${this.scrollOffset + visibleCount}/${totalBody} · scroll · click · Alt+W `
-				: " click links · Alt+W hide ";
+				? ` ${this.scrollOffset + 1}-${this.scrollOffset + visibleCount}/${totalBody} · scroll · Alt+W `
+				: " Alt+W hide ";
 		const maxHintW = Math.max(0, innerW - 2);
 		const hintClipped = maxHintW >= 8 ? truncateToWidth(hintRaw, maxHintW, "…", false) : "";
 		const hintW = visibleWidth(hintClipped);
@@ -779,7 +753,7 @@ export class SidebarController {
 
 	hasContent(): boolean {
 		const v = this.callbacks.getView();
-		return Boolean(v.epic) || v.summary.watchedPrs > 0 || v.needsYou.length > 0 || v.openBacklog.length > 0;
+		return Boolean(v.epic) || v.summary.activeFlows > 0 || v.summary.watchedPrs > 0 || v.needsYou.length > 0 || v.openBacklog.length > 0;
 	}
 
 	mount(ctx: ExtensionContext) {
@@ -795,9 +769,8 @@ export class SidebarController {
 			this.activeTheme = theme;
 			queueMicrotask(() => this.sync());
 			return {
-				render(): string[] {
-					return [];
-				},
+				render: (width: number) => this.callbacks.renderWidget(width,
+					Boolean(this.overlayHandle) && tui.terminal.columns >= MIN_TERMINAL_WIDTH, theme),
 				invalidate: () => {
 					this.panel?.invalidate();
 				},
@@ -806,19 +779,20 @@ export class SidebarController {
 					if (this.activeTui === tui) this.activeTui = null;
 				},
 			};
-		});
+		}, { placement: "aboveEditor" });
 	}
 
 	setVisible(visible: boolean, ctx?: ExtensionContext) {
 		if (ctx) this.activeCtx = ctx;
+		if (visible && this.activeTui && this.activeTui.terminal.columns < MIN_TERMINAL_WIDTH) {
+			ctx?.ui.notify(`Sidebar needs ${MIN_TERMINAL_WIDTH} columns; showing compact status above the editor.`, "info");
+		}
 		this.userHidden = !visible;
 		this.sync();
 	}
 
 	toggle(ctx?: ExtensionContext): boolean {
-		if (ctx) this.activeCtx = ctx;
-		this.userHidden = !this.userHidden;
-		this.sync();
+		this.setVisible(this.userHidden || (this.activeTui?.terminal.columns ?? Infinity) < MIN_TERMINAL_WIDTH, ctx);
 		return !this.userHidden;
 	}
 
@@ -832,6 +806,7 @@ export class SidebarController {
 		}
 		if (this.userHidden || !this.hasContent()) {
 			this.unmountOverlay();
+			this.activeTui.requestRender();
 			return;
 		}
 

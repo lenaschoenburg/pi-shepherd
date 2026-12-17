@@ -23,7 +23,7 @@ import {
 	type Component,
 	type TUI,
 	Text,
-	hyperlink,
+	wrapTextWithAnsi,
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
@@ -47,12 +47,10 @@ import {
 import {
 	PrFlowEngine,
 	formatStepCostBreakdown,
-	selectWidgetFlows,
 	type HungToolAlert,
 	type LiveFlowActivity,
 } from "./engine.ts";
 
-const WIDGET_KEY = "shepherd-flows";
 const ARMED_ENTRY_TYPE = "shepherd-flow-armed";
 const LEGACY_ARMED_ENTRY_TYPE = "pr-flow-armed";
 const WAKE_MESSAGE_TYPE = "shepherd-flow-event";
@@ -87,6 +85,7 @@ export interface ActiveFlowView {
 	repo: string;
 	pendingCi: boolean;
 	observed?: FlowSummaryRecord["observed"];
+	reviewState?: FlowSummaryRecord["reviewState"];
 	title: string;
 	branch: string;
 	baseBranch: string;
@@ -170,7 +169,7 @@ function humanPhaseLabel(phase: string): string {
 		case "paused":
 			return "paused";
 		default:
-			return phase;
+			return phase.replaceAll("_", " ");
 	}
 }
 
@@ -196,12 +195,12 @@ export function buildActiveFlowViews(
 			state = "attention";
 			badgeText =
 				f.pendingAttention.kind === "ready_for_human_gate"
-					? "ready for review gate"
+					? "Ready"
 					: f.pendingAttention.kind === "ask_coordinator"
-						? "agent needs reply"
+						? "Question"
 						: f.pendingAttention.kind === "human_feedback"
-							? "human feedback"
-							: "needs attention";
+							? "Feedback"
+							: "Stuck";
 			detail = f.pendingAttention.summary.replace(/\s+/g, " ").trim().slice(0, 90);
 		} else if (f.phase === "paused") {
 			state = "paused";
@@ -225,6 +224,7 @@ export function buildActiveFlowViews(
 			flowId: f.flowId,
 			repo: f.repo,
 			observed: f.observed,
+			reviewState: f.reviewState,
 			pendingCi: (f.phase === "bot_review_loop" || f.phase === "human_review_loop") && f.pendingCi === true,
 			title: f.title,
 			branch: f.branch,
@@ -720,8 +720,6 @@ export class FlowController {
 					);
 				}
 			}
-		} else {
-			this.#renderUi();
 		}
 	}
 
@@ -775,7 +773,6 @@ export class FlowController {
 		if (running.length === 0) {
 			this.#live.clear();
 			this.#stopLiveTimer();
-			this.#renderUi();
 			this.#hooks.onStateChanged();
 			return;
 		}
@@ -799,7 +796,6 @@ export class FlowController {
 				}
 			}),
 		);
-		this.#renderUi();
 		this.#hooks.onStateChanged();
 
 		for (const { flow, alert } of newAlerts) {
@@ -867,66 +863,6 @@ export class FlowController {
 		}
 	}
 
-	#renderUi(): void {
-		const ctx = this.#ctx;
-		if (!ctx?.hasUI) return;
-
-		const { visible, overflowCount } = selectWidgetFlows(Object.values(this.#ledger.flows), 4);
-
-		if (visible.length === 0) {
-			ctx.ui.setWidget(WIDGET_KEY, undefined);
-			return;
-		}
-
-		const theme = ctx.ui.theme;
-		const widgetLines: string[] = [];
-		for (const f of visible) {
-			const tag = f.prNumber ? `#${f.prNumber}` : f.flowId;
-			const tagUrl = f.prNumber
-				? f.prUrl || (f.repo ? `https://github.com/${f.repo}/pull/${f.prNumber}` : undefined)
-				: f.issueNumber && f.repo
-					? `https://github.com/${f.repo}/issues/${f.issueNumber}`
-					: undefined;
-			const styledTag = tagUrl ? hyperlink(theme.fg("accent", tag), tagUrl) : theme.fg("accent", tag);
-			const live = this.#live.get(f.flowId);
-			const warn = f.pendingAttention ? theme.fg("warning", ` ⚠ ${f.pendingAttention.kind}`) : "";
-
-			if (live && f.activeConversationId !== undefined && !f.waitingForLocalSlot) {
-				const elapsed = formatDuration(Date.now() - (f.stepStartedAt ?? f.updatedAt));
-				const cost = f.totalCostUsd + live.liveCostUsd;
-				const costTag = cost > 0 ? ` · $${cost.toFixed(2)}` : "";
-				widgetLines.push(
-					theme.fg("dim", "shepherd ") +
-						styledTag +
-						` [${f.phase}] ` +
-						theme.fg("dim", `t${live.turns} · ${elapsed}${costTag} · `) +
-						live.summary +
-						warn,
-				);
-				if (live.toolOutputTail) {
-					widgetLines.push(theme.fg("dim", `  └─ ${live.toolOutputTail}`));
-				}
-			} else {
-				const cleanStatus = f.statusLine
-					.replace(/^(?:Draft )?PR #\d+:\s*/i, "")
-					.replace(/\s*→\s*next:\s*/i, " → ");
-				const arrowIdx = cleanStatus.indexOf(" → ");
-				const styledStatus =
-					arrowIdx >= 0
-						? cleanStatus.slice(0, arrowIdx) +
-							theme.fg("dim", " → ") +
-							theme.fg("muted", cleanStatus.slice(arrowIdx + 3))
-						: cleanStatus;
-				widgetLines.push(
-					theme.fg("dim", "shepherd ") + styledTag + theme.fg("dim", " · ") + styledStatus + warn,
-				);
-			}
-		}
-		if (overflowCount > 0) {
-			widgetLines.push(theme.fg("dim", `shepherd +${overflowCount} more active`));
-		}
-		ctx.ui.setWidget(WIDGET_KEY, widgetLines, { placement: "aboveEditor" });
-	}
 
 	async #maybeDispatchWake(): Promise<void> {
 		if (!this.#armed || !this.#engine || !this.#ctx || this.#agentBusy) return;
@@ -1033,7 +969,6 @@ export class FlowController {
 					this.#ledger = ledger;
 					this.#detectNewlyOpenedPrs(ledger);
 					this.#syncLiveTimer();
-					this.#renderUi();
 					this.#hooks.onStateChanged();
 					if (ledger.pendingNotifications.some((n) => n.deliveredAt === undefined)) {
 						this.#scheduleWake(300);
@@ -1053,7 +988,6 @@ export class FlowController {
 			this.#knownPrsByFlow.set(f.flowId, f.prNumber ?? -1);
 		}
 		this.#syncLiveTimer();
-		this.#renderUi();
 		this.#hooks.onStateChanged();
 		if (startScheduling) this.#scheduleWake(500);
 		return this.#engine;
@@ -1070,7 +1004,6 @@ export class FlowController {
 		const closing = this.#engine;
 		this.#engine = undefined;
 		await closing.close();
-		this.#renderUi();
 		this.#hooks.onStateChanged();
 	}
 
@@ -1184,7 +1117,6 @@ export class FlowController {
 				try {
 					const ledger = await tempEng.snapshotLedger();
 					this.#ledger = ledger;
-					this.#renderUi();
 					if (params.flowId && ledger.flows[params.flowId]) {
 						const [recent, live] = await Promise.all([
 							tempEng.inspectRecentConversation(params.flowId, 12),

@@ -3,6 +3,7 @@
  * into a single ready-to-render `WorkspaceView` so UI components stay completely dumb.
  */
 
+import { priority } from "./decisions.ts";
 import type { ActiveFlowView } from "./flow/controller.ts";
 import {
 	prKey,
@@ -352,8 +353,13 @@ export function buildWorkspaceView(input: BuildWorkspaceViewInput): WorkspaceVie
 	const stackGroups: StackGroupView[] = [];
 	for (const [baseBranch, roots] of groupRootsByBase.entries()) {
 		const isDefault = isDefaultBranch(baseBranch);
-		// Within default branch: ready PRs before drafts, then PR number; within stack bases: PR number
+		// Only reorder independent roots; preserve stack dependencies.
 		roots.sort((a, b) => {
+			if (isDefault) {
+				const rank = (p: PrRowView) => Math.min(2, priority(p.activeFlow, p, p.hasNeedsYou).tier);
+				const diff = rank(a.pr) - rank(b.pr);
+				if (diff) return diff;
+			}
 			if (isDefault && a.pr.isDraft !== b.pr.isDraft) return a.pr.isDraft ? 1 : -1;
 			return a.pr.number - b.pr.number;
 		});

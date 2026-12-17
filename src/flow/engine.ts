@@ -339,40 +339,6 @@ function createAskCoordinatorExtension(
 	});
 }
 
-function widgetFlowTier(f: FlowSummaryRecord): number | null {
-	if (TERMINAL_FLOW_PHASES.has(f.phase)) return null;
-	// Tier 0: actively running a sub-agent step right now
-	if (f.activeConversationId !== undefined && !f.waitingForLocalSlot) return 0;
-	// Tier 1: parked waiting for Coordinator/human decision or Ready gate
-	if (f.pendingAttention || f.phase === "awaiting_ready_ack" || f.phase === "awaiting_human_decision") return 1;
-	// Hide quiet PRs sitting passively in human review (already visible in the right-hand sidebar)
-	if (f.phase === "human_review_loop") return null;
-	// Tier 2: queued for local build slot or actively transitioning PR state
-	if (f.phase === "wait_local_slot" || f.waitingForLocalSlot || f.phase === "open_draft" || f.phase === "ready_for_human") {
-		return 2;
-	}
-	// Tier 3: Draft CI/bot polling or paused
-	return 3;
-}
-
-/**
- * Select up to `maxVisible` flows for the above-editor status widget, prioritizing
- * actively working and needs-attention agents while omitting quiet `human_review_loop` PRs.
- */
-export function selectWidgetFlows(
-	flows: readonly FlowSummaryRecord[],
-	maxVisible = 4,
-): { visible: FlowSummaryRecord[]; overflowCount: number } {
-	const ranked: Array<{ flow: FlowSummaryRecord; tier: number }> = [];
-	for (const f of flows) {
-		const tier = widgetFlowTier(f);
-		if (tier !== null) ranked.push({ flow: f, tier });
-	}
-	ranked.sort((a, b) => a.tier - b.tier || b.flow.updatedAt - a.flow.updatedAt);
-	const visible = ranked.slice(0, maxVisible).map((r) => r.flow);
-	return { visible, overflowCount: Math.max(0, ranked.length - visible.length) };
-}
-
 export interface HungToolThresholds {
 	/** Minimum tool open duration before a silent hang triggers (default 8m). */
 	silentOpenAfterMs?: number;

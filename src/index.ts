@@ -103,6 +103,7 @@ import {
 	type WatchStore,
 	type WorktreeInfo,
 } from "./types.ts";
+import { compactWidget, decisionRows } from "./decisions.ts";
 import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
 const STATUS_KEY = "shepherd";
@@ -364,6 +365,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	flowController.register();
 
 	const sidebar = new SidebarController({
+		renderWidget: (width, visible, theme) => compactWidget(decisionRows(store, flowController.getActiveFlowViews()), width, visible, theme),
 		getView: () =>
 			buildWorkspaceView({
 				epicCfg: epicConfig,
