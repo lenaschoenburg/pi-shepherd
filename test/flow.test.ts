@@ -534,30 +534,70 @@ describe("pure helpers & config", () => {
 });
 
 describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen", () => {
-	it("reopens 081bdd6 v1 polling, gate, slot and paused checkpoints with their original signal keys", async () => {
-		const { Harness, createRegistry, defineExtension, defineTask } = await import("@earendil-works/pi-durable");
-		const { ControlSignal, GateDecisionSignal } = await import("../src/flow/types.ts");
+	it("reopens 11 simultaneous 081bdd6 v1 sleepers, including a live ask_coordinator tool, without re-submission", async () => {
+		const { Harness, createRegistry, configure, defineExtension, defineTask, defineTool, SubmissionSettled } = await import("@earendil-works/pi-durable");
+		const { obj, str } = await import("@earendil-works/pi-schema");
+		const { ControlSignal, GateDecisionSignal, HelpAnswerSignal } = await import("../src/flow/types.ts");
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-v1-"));
 		const db = path.join(dir, "legacy.flows.sqlite");
-		const { models } = makeModelsWithFaux();
+		const { models, faux } = makeModelsWithFaux();
 		const ctx = BACKGROUND_CONTEXT;
-		const phases = ["bot_review_loop", "human_review_loop", "awaiting_ready_ack", "awaiting_human_decision", "wait_local_slot", "paused"];
+		const phases = ["bot_review_loop", "human_review_loop", "awaiting_ready_ack", "awaiting_human_decision", "wait_local_slot", "paused",
+			"bot_review_loop:2", "human_review_loop:2", "paused:2", "awaiting_ready_ack:2", "wait_agent"];
+		let turns = 0;
+		faux.setResponses([
+			async () => {
+				turns++;
+				return fauxAssistantMessage([fauxToolCall("ask_coordinator", { question: "Continue?" })], { stopReason: "toolUse" });
+			},
+			async conversation => {
+				turns++;
+				assert.match(JSON.stringify(conversation.messages), /Already handled/);
+				return fauxAssistantMessage("TRIAGE_CLASSIFICATION: NO_ACTION");
+			},
+		]);
+		const bridge = defineExtension({ name: "pr-flow-coordinator-bridge", tools: [defineTool({
+			name: "ask_coordinator", description: "v1 parked question", parameters: obj({ question: str() }), replay: "safe",
+			async execute(args, api, context) {
+				await api.commit(async tx => {
+					const flow = (await tx.doc(FlowLedgerDoc)).flows.wait_agent!;
+					flow.pendingAttention = { id: "help", kind: "ask_coordinator", flowId: "wait_agent", phase: "human_triage",
+						targetTaskId: Number(api.taskId), summary: args.question, askedAt: 1 };
+				}, context);
+				return { kind: "sleep", signals: [HelpAnswerSignal.key("answer")], checkpoint: { flowId: "wait_agent", phase: "human_triage" } };
+			},
+		})] });
 		// Independent v1 producer: do not use the current task's initial() or checkpoint helpers.
 		const legacy = defineTask<PRDeliveryInput, { phase: string }, void>({
 			abort: async () => assert.fail("unexpected abort"),
 			name: "pr_flow.delivery", version: 1, initial: () => ({ phase: "seed" }),
 			phases: {
-				...Object.fromEntries(phases.map(p => [p, () => assert.fail("fixture woke before reload")])),
+				...Object.fromEntries(phases.map(p => [p.split(":")[0], () => assert.fail("fixture woke before reload")])),
 				seed: async (task, runtime, context) => {
-					const { flowId: phase, prNumber, worktree, repo, branch, title, baseBranch } = task.input;
+					const { flowId, prNumber, worktree, repo, branch, title, baseBranch } = task.input;
+					const phase = flowId.split(":")[0]!;
 					const gate = phase.startsWith("awaiting");
+					let conversationId: ConversationId | undefined;
+					if (phase === "wait_agent") {
+						await runtime.commit(async tx => {
+							const child = await tx.createConversation({ ownership: { kind: "task", taskId: task.id } });
+							conversationId = child.id;
+							await configure(tx, child.id, { model: { provider: "faux", modelId: "reviewer" }, cwd: dir, extensions: [bridge], instructions: "[pr-flow:wait_agent:human_triage]" });
+							return undefined;
+						}, context);
+						await runtime.memo("conv.7", Number(conversationId), context);
+						const child = await runtime.conversation(conversationId!, context);
+						await child!.submit({ type: "input", content: "Triage", requestId: "pr-flow-wait_agent-step-7", notify: { taskId: task.id, key: "sub-7" } }, context);
+					}
 					await runtime.commit(async tx => {
 						const ledger = await tx.doc(FlowLedgerDoc);
-						ledger.flows[phase] = { flowId: phase, taskId: Number(task.id), phase, prNumber, worktree, repo, branch, title, baseBranch,
+						ledger.flows[flowId] = { flowId, taskId: Number(task.id), phase, prNumber, worktree, repo, branch, title, baseBranch,
+							...(conversationId ? { phase: "human_triage", activeConversationId: Number(conversationId), lastConversationId: Number(conversationId) } : {}),
 							controlKey: "ctl-7", reviewRound: 0, botFixRound: 0, totalCostUsd: 0, createdAt: 1, updatedAt: 1, statusLine: phase,
-							...(gate ? { gateKey: "gate-7", pendingAttention: { id: "gate-7", flowId: phase, phase, askedAt: 1, summary: "v1", kind: phase === "awaiting_ready_ack" ? "ready_for_human_gate" : "stuck_or_failed" } } : {}) };
-						return { status: "sleeping", signals: [ControlSignal.key("ctl-7"), ...(gate ? [GateDecisionSignal.key("gate-7")] : [])],
+							...(gate ? { gateKey: "gate-7", pendingAttention: { id: "gate-7", flowId, phase, askedAt: 1, summary: "v1", kind: phase === "awaiting_ready_ack" ? "ready_for_human_gate" : "stuck_or_failed" } } : {}) };
+						return { status: "sleeping", signals: [ControlSignal.key("ctl-7"), ...(gate ? [GateDecisionSignal.key("gate-7")] : []), ...(conversationId ? [SubmissionSettled.key("sub-7")] : [])],
 							checkpoint: { phase, seq: 7, prNumber, reviewRound: 0, botFixRound: 0,
+								...(conversationId ? { waitConversationId: conversationId, waitStep: "human_triage", waitSignalKey: "sub-7", waitStartedAt: 1, waitModel: "faux/reviewer:high" } : {}),
 								watermark: { seenReviewIds: [], seenCommentIds: [], seenIssueCommentIds: [] },
 								...(phase === "paused" ? { resumePhase: "human_review_loop" } : {}),
 								...(phase === "awaiting_human_decision" ? { pendingRetryPhase: "human_review_loop", pendingError: "v1" } : {}),
@@ -567,6 +607,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			},
 		});
 		const registry = createRegistry();
+		registry.install(bridge);
 		registry.install(defineExtension({ name: "pr-flow-workflow", tasks: [legacy] }));
 		const old = await Harness.open(await openNodeSqliteStorage(db), { registry, models }, ctx);
 		const root = await old.root(ctx);
@@ -574,7 +615,11 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			await root.commit(tx => tx.createTask(legacy, makeInput(path.join(dir, flowId), { flowId, prNumber: i + 1 }), { ownership: { kind: "conversation" } }), ctx);
 		}
 		old.resume();
-		await waitForCondition(async () => Object.keys((await old.snapshot(FlowLedgerDoc, ctx))?.flows ?? {}).length === phases.length);
+		await waitForCondition(async () => {
+			const flows = (await old.snapshot(FlowLedgerDoc, ctx))?.flows;
+			return !!flows && Object.keys(flows).length === 11 && flows.wait_agent?.pendingAttention?.kind === "ask_coordinator";
+		});
+		const firstConversation = (await old.snapshot(FlowLedgerDoc, ctx))!.flows.wait_agent!.activeConversationId;
 		await old.close(ctx);
 		const gateway: GitHubGateway = {
 			...createGitHubGateway(async () => assert.fail("unexpected GitHub request")),
@@ -583,18 +628,24 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 		};
 		const eng = await PrFlowEngine.open({ storage: await openNodeSqliteStorage(db), projectRoot: dir, models, gateway, startScheduling: true });
 		try {
+			assert.equal(Object.keys((await eng.snapshotLedger()).flows).length, 11);
+			assert.equal(turns, 1);
 			for (const flowId of phases) {
-				if (flowId.startsWith("awaiting")) await eng.replyFlow({ flowId, decision: flowId === "awaiting_ready_ack" ? "approve" : "retry" });
-				else await eng.controlFlow({ flowId, command: flowId === "paused" ? "resume" : "pause" });
+				if (flowId === "wait_agent") await eng.replyFlow({ flowId, message: "Already handled" });
+				else if (flowId.startsWith("awaiting")) await eng.replyFlow({ flowId, decision: flowId.startsWith("awaiting_ready_ack") ? "approve" : "retry" });
+				else await eng.controlFlow({ flowId, command: flowId.startsWith("paused") ? "resume" : "pause" });
 			}
 			await waitForCondition(async () => {
 				const { flows } = await eng.snapshotLedger();
-				return phases.every(p => flows[p].phase === (p.startsWith("awaiting") || p === "paused" ? "done" : "paused"));
+				return phases.every(p => flows[p].phase === (p.startsWith("awaiting") || p.startsWith("paused") || p === "wait_agent" ? "done" : "paused"));
 			});
 			// A merged PR must not launch the old queued writer on resume.
 			await eng.controlFlow({ flowId: "wait_local_slot", command: "resume" });
 			await waitForCondition(async () => (await eng.snapshotLedger()).flows.wait_local_slot?.phase === "done");
-			for (const f of Object.values((await eng.snapshotLedger()).flows)) assert.equal(f.lastConversationId, undefined);
+			for (const f of Object.values((await eng.snapshotLedger()).flows)) {
+				assert.equal(f.lastConversationId, f.flowId === "wait_agent" ? firstConversation : undefined);
+			}
+			assert.equal(turns, 2);
 		} finally {
 			await eng.close();
 			fs.rmSync(dir, { recursive: true, force: true });
