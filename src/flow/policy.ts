@@ -80,6 +80,10 @@ export function validateControl(phase: string, command: string, target?: string)
 	if (command === "jump" && target === "ready_for_human") throw new Error("Jump to awaiting_ready_ack; Ready requires approval");
 }
 
+export function isHumanGate(cp: Checkpoint): boolean {
+	return cp.gateKind === "human_feedback" || (!cp.gateKind && !cp.pendingError && !!cp.pendingFeedback?.length);
+}
+
 export function gateDecision(cp: Checkpoint, value: Partial<GateDecisionValue>): GateDecisionValue {
 	const { decision, message, reviewers } = value;
 	if (!decision) throw new Error("An explicit gate decision is required");
@@ -92,7 +96,7 @@ export function gateDecision(cp: Checkpoint, value: Partial<GateDecisionValue>):
 		if (decision !== "approve" && decision !== "revise") throw new Error("Ready requires approve or revise");
 	} else if (cp.phase === "awaiting_human_decision") {
 		const feedback = cp.pendingFeedback ?? [];
-		const human = cp.gateKind === "human_feedback" || (!cp.gateKind && !cp.pendingError && feedback.length > 0);
+		const human = isHumanGate(cp);
 		if (decision === "reply") {
 			const [target] = feedback;
 			if (!human || !cp.prNumber || feedback.length !== 1 || !cp.pendingDraftReply?.trim() ||

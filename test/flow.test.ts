@@ -633,6 +633,15 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			assert.equal(Object.keys((await eng.snapshotLedger()).flows).length, 11);
 			assert.equal(turns, 1);
 			for (const flowId of phases) {
+				const flow = (await eng.snapshotLedger()).flows[flowId]!;
+				const { menu } = await eng.inspectProgress(flow, true);
+				if (flowId === "paused" || flowId === "wait_local_slot") {
+					const action = flowId === "paused" ? "resume" : "pause";
+					assert.deepEqual(menu?.choices, [action]);
+					assert.equal((await eng.inspectProgress({ ...flow, controlKey: undefined }, true)).menu, undefined);
+					await eng.submitAction(menu!, { action }, () => true);
+					continue;
+				}
 				if (flowId === "wait_agent") await eng.replyFlow({ flowId, message: "Already handled" });
 				else if (flowId.startsWith("awaiting")) await eng.replyFlow({ flowId, decision: flowId.startsWith("awaiting_ready_ack") ? "approve" : "retry" });
 				else await eng.controlFlow({ flowId, command: flowId.startsWith("paused") ? "resume" : "pause" });
@@ -882,7 +891,9 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				startScheduling: true,
 			});
 
-			await eng2.replyFlow({ flowId: "flow-42", message: "Always use LogId." });
+			const question = (await eng2.inspectProgress((await eng2.snapshotLedger()).flows["flow-42"]!, true)).menu;
+			assert.deepEqual(question?.choices, ["answer"]);
+			await eng2.submitAction(question!, { action: "answer", message: "Always use LogId." }, () => true);
 
 			// Wait until Draft PR is opened and bot_review_loop polls CI pending once (requesting Copilot in parallel!), then turn CI green!
 			await waitForCondition(async () => calls.openedDraft === 1 && pollCount >= 1);
@@ -921,12 +932,16 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				startScheduling: true,
 			});
 
-			const readyDetails = await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!);
-			assert.match(readyDetails.join("\n"), /Reviewers:/);
+			const readyDetails = await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!, true);
+			assert.match(readyDetails.progress.join("\n"), /Reviewers:/);
 			assert.equal(calls.markedReady, 0, "inspecting a restored gate must not approve it");
 			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", message: "needs revisions" }), /explicit/);
 			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", decision: "reply" }), /Ready requires/);
-			await eng3.replyFlow({ flowId: "flow-42", decision: "approve", reviewers: ["override-reviewer"] });
+			assert.deepEqual(readyDetails.menu?.choices, ["approve", "revise"]);
+			assert.deepEqual(readyDetails.menu?.reviewers, ["reviewer-a"]);
+			assert.equal((await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!, false)).menu, undefined);
+			await assert.rejects(eng3.submitAction(readyDetails.menu!, { action: "reply" }, () => true), /Re-inspect/);
+			await eng3.submitAction(readyDetails.menu!, { action: "approve", reviewers: ["override-reviewer"] }, () => true);
 
 			await waitForCondition(async () => calls.markedReady === 1);
 			assert.deepEqual(calls.markedReadyReviewers, ["override-reviewer"]);
@@ -961,8 +976,8 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				return l.flows["flow-42"]?.phase === "awaiting_human_decision";
 			});
 
-			const feedbackDetails = await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!);
-			assert.match(feedbackDetails.join("\n"), /review comment #\d+/);
+			const feedbackDetails = await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!, true);
+			assert.match(feedbackDetails.progress.join("\n"), /review comment #\d+/);
 			assert.equal(calls.reviewReplies.length, 0, "MUST NOT auto-post reply to substantial human comment");
 
 			// #73808: private agent instructions can never become a public reply.
@@ -973,8 +988,20 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			await waitForCondition(async () => (await eng3.snapshotLedger()).flows["flow-42"]?.phase === "paused");
 			await eng3.controlFlow({ flowId: "flow-42", command: "resume" });
 			await waitForCondition(async () => (await eng3.snapshotLedger()).flows["flow-42"]?.pendingAttention?.kind === "human_feedback");
-			// Approve posting the drafted reply (verifies backticks around SHA are stripped!)
-			await eng3.replyFlow({ flowId: "flow-42", decision: "reply" });
+			// Pause/resume creates a new gate even if the text happens to be identical.
+			assert.deepEqual(feedbackDetails.menu?.choices, ["reply", "revise", "ignore"]);
+			await assert.rejects(eng3.submitAction(feedbackDetails.menu!, { action: "reply" }, () => true), /Re-inspect/);
+			const current = (await eng3.inspectProgress((await eng3.snapshotLedger()).flows["flow-42"]!, true)).menu!;
+			assert.ok(current.reply);
+			for (const stale of [
+				{ ...current, taskId: current.taskId + 1 },
+				{ ...current, reply: { ...current.reply, body: "different public text" } },
+				{ ...current, reply: { ...current.reply, target: { ...current.reply.target, commentId: 12345 } } },
+			]) await assert.rejects(eng3.submitAction(stale, { action: "reply" }, () => true), /Re-inspect/);
+			await assert.rejects(eng3.submitAction(current, { action: "reply" }, () => false), /no longer owned/);
+			assert.equal(calls.reviewReplies.length, 0);
+			await eng3.submitAction(current, { action: "reply" }, () => true);
+			await assert.rejects(eng3.submitAction(current, { action: "reply" }, () => true), /Re-inspect/);
 
 			await waitForCondition(async () => {
 				const flow = (await eng3.snapshotLedger()).flows["flow-42"]!;
@@ -998,6 +1025,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 
 			assert.deepEqual(calls.issueStatusUpdates, [{ issue: 71710, status: "IS_kgAF" }]);
 			const finalFlow = (await eng3.snapshotLedger()).flows["flow-42"]!;
+			assert.equal((await eng3.inspectProgress(finalFlow, true)).menu, undefined);
 			assert.ok(finalFlow.stepCosts && finalFlow.stepCosts.length >= 8, "should persist per-step cost records in SQLite");
 			const stepsRecorded = finalFlow.stepCosts.map((s) => s.step);
 			assert.ok(stepsRecorded.includes("implement") && stepsRecorded.includes("simplify") && stepsRecorded.includes("review") && stepsRecorded.includes("describe_draft") && stepsRecorded.includes("describe_ready"));
@@ -1074,6 +1102,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			// Abort
 			await eng.controlFlow({ flowId: "ctl-1", command: "abort" });
 			await waitForCondition(async () => (await eng.snapshotLedger()).flows["ctl-1"]?.phase === "aborted");
+			assert.equal((await eng.inspectProgress((await eng.snapshotLedger()).flows["ctl-1"]!, true)).menu, undefined);
 
 			await eng.close();
 		} finally {
@@ -1225,10 +1254,13 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["botcap"]?.phase === "awaiting_human_decision");
 
 			// Approve override moves to Ready gate; test `revise` from Ready gate loops back cleanly!
-			await eng.replyFlow({ flowId: "botcap", decision: "approve" });
+			const cap = (await eng.inspectProgress((await eng.snapshotLedger()).flows.botcap!, true)).menu!;
+			assert.deepEqual(cap.choices, ["retry", "revise", "approve"]);
+			await eng.submitAction(cap, { action: "approve" }, () => true);
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["botcap"]?.phase === "awaiting_ready_ack");
 
-			await eng.replyFlow({ flowId: "botcap", decision: "revise", message: "Rename helper" });
+			const ready = (await eng.inspectProgress((await eng.snapshotLedger()).flows.botcap!, true)).menu!;
+			await eng.submitAction(ready, { action: "revise", message: "Rename helper" }, () => true);
 			// After revise turns snapshot green, returns cleanly to awaiting_ready_ack
 			await waitForCondition(async () => {
 				const f = (await eng!.snapshotLedger()).flows["botcap"];
@@ -3990,7 +4022,7 @@ describe("prompt & config papercut guards", () => {
 			const readyNotif = ledger.pendingNotifications.find((n) => n.flowId === "copilot-cap-2" && n.message.includes("Ready-for-Human-Review"));
 			assert.ok(readyNotif, "Should notify Coordinator for Ready gate");
 			assert.match(readyNotif.message, /Bot review cap \(2\/2\) reached/);
-			assert.ok((await eng.inspectProgress(ledger.flows["copilot-cap-2"]!)).includes("Bot review 2/2"));
+			assert.ok((await eng.inspectProgress(ledger.flows["copilot-cap-2"]!)).progress.includes("Bot review 2/2"));
 		} finally {
 			if (eng) await eng.close();
 			fs.rmSync(tmpDir, { recursive: true, force: true });

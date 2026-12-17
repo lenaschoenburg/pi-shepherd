@@ -37,6 +37,8 @@ import {
 	resolveProjectRoot,
 	resolveStoragePaths,
 } from "./config.ts";
+import { chooseAction } from "./action-ui.ts";
+import type { ActionMenu } from "./actions.ts";
 import { formatGitHubReply } from "./github.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
@@ -350,6 +352,7 @@ function padBoxLine(text: string, innerWidth: number, borderColor: (s: string) =
 }
 
 interface WatchSnapshot {
+	menu?: ActionMenu;
 	flow?: FlowSummaryRecord;
 	live?: LiveFlowActivity;
 	transcript: string[];
@@ -359,7 +362,7 @@ interface WatchSnapshot {
 export class FlowWatchOverlay implements Component {
 	readonly #tui: TUI;
 	readonly #theme: Theme;
-	readonly #done: (id: string) => void;
+	readonly #done: (result: string | ActionMenu) => void;
 	readonly #ids: string[];
 	readonly #loadSnapshot: (id: string) => Promise<WatchSnapshot>;
 	#index: number;
@@ -378,7 +381,7 @@ export class FlowWatchOverlay implements Component {
 		flowId: string,
 		ids: string[],
 		loadSnapshot: (id: string) => Promise<WatchSnapshot>,
-		done: (id: string) => void,
+		done: (result: string | ActionMenu) => void,
 	) {
 		this.#tui = tui;
 		this.#theme = theme;
@@ -426,6 +429,12 @@ export class FlowWatchOverlay implements Component {
 	invalidate(): void {}
 
 	handleInput(data: string): void {
+		if (this.#disposed) return;
+		if (matchesKey(data, "enter") && this.#snapshot?.menu && !this.#error) {
+			this.dispose();
+			this.#done(this.#snapshot.menu);
+			return;
+		}
 		if (matchesKey(data, "escape") || data === "q" || data === "Q" || matchesKey(data, "ctrl+c")) {
 			this.dispose();
 			this.#done(this.#ids[this.#index]!);
@@ -500,7 +509,8 @@ export class FlowWatchOverlay implements Component {
 			for (const line of wrapped.slice(this.#scrollTop, this.#scrollTop + available)) pin(line);
 		}
 
-		const footer = ` Esc back · [ ] switch · ↑↓ scroll · End ${this.#follow ? "following" : "follow"} · r refresh `;
+		const actions = snap?.menu && !this.#error ? "Enter actions · " : "";
+		const footer = ` ${actions}Esc back · [ ] switch · ↑↓ scroll · End ${this.#follow ? "following" : "follow"} · r refresh `;
 		const botRuleLen = Math.max(0, w - 2 - visibleWidth(footer));
 		lines.push(border("╰") + t.fg("dim", truncateToWidth(footer, w - 2)) + border("─".repeat(botRuleLen) + "╯"));
 		return lines.length > height ? [...lines.slice(0, Math.max(0, height - 1)), lines.at(-1)!] : lines;
@@ -660,18 +670,34 @@ export class FlowController {
 		}
 		if (ctx.hasUI) {
 			try {
-				return await ctx.ui.custom<string>(
-					(tui, theme, _kb, done) =>
-						new FlowWatchOverlay(tui, theme, flowId, ids, async (id) => {
-							const flow = (await eng.snapshotLedger()).flows[id];
-							const [live, transcript, progress] = await Promise.all([
-								eng.getLiveFlowActivity(id), eng.inspectRecentConversation(id, 30),
-								flow ? eng.inspectProgress(flow) : [],
-							]);
-							return { flow, live, transcript, progress };
-						}, done),
-					{ overlay: true, overlayOptions: { anchor: "center", width: "88%", maxHeight: "82%" } },
-				);
+				const ownsRunner = () => this.ownsRunner && this.#engine === eng;
+				const load = async (id: string): Promise<WatchSnapshot> => {
+					const flow = (await eng.snapshotLedger()).flows[id];
+					const [live, transcript, details] = await Promise.all([
+						eng.getLiveFlowActivity(id), eng.inspectRecentConversation(id, 30),
+						flow ? eng.inspectProgress(flow, ownsRunner()) : { progress: [] },
+					]);
+					return { flow, live, transcript, ...details };
+				};
+				let current = flowId;
+				while (this.#engine === eng) {
+					const result = await ctx.ui.custom<string | ActionMenu>(
+						(tui, theme, _kb, done) => new FlowWatchOverlay(tui, theme, current, ids, load, done),
+						{ overlay: true, overlayOptions: { anchor: "center", width: "88%", maxHeight: "82%" } },
+					);
+					if (typeof result === "string") return result;
+					current = result.flowId;
+					if (!ownsRunner()) continue;
+					try {
+						const selection = await chooseAction(ctx.ui, result);
+						if (!selection) continue;
+						await eng.submitAction(result, selection, ownsRunner);
+						ctx.ui.notify(`${current}: ${selection.action} request delivered`, "info");
+					} catch (err) {
+						ctx.ui.notify(err instanceof Error ? err.message : String(err), "warning");
+					}
+				}
+				return current;
 			} finally {
 				if (!hadEngine && !this.#armed) await this.#closeEngine();
 			}

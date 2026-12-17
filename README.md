@@ -103,13 +103,17 @@ Optional. Machine-specific limits and environment variables that don't belong in
 | `/shepherd` | Open the decision inbox; expand quiet reviews or manage watches and auto-wake |
 | `/shepherd on` / `off` | Enable or pause idle auto-wake and durable flow runner |
 | `/shepherd status [--poll] [--done]` | Show watched PRs, backlog, active flows, and sentinel status |
-| `/shepherd watch [flowId]` | Inspect a running, parked or finished flow (read-only). `[` / `]` switch flows, `↑` / `↓` scroll, `End` follows live output, `Esc` returns |
+| `/shepherd watch [flowId]` | Inspect a running, parked or finished flow. `Enter` opens available actions, `[` / `]` switch flows, `↑` / `↓` scroll, `End` follows live output, `Esc` returns |
 | `/shepherd epic [--backfill]` | Watch your open PRs in the configured epic (+ `trackedPrs`), or your open PRs in the repo |
 | `/shepherd #123 [--backfill]` | Subscribe to one or more PR numbers |
 | `/shepherd refresh` | Poll watched PRs and refresh the epic tree immediately |
 | `/shepherd nap [duration]` | Request a remote build-VM nap (see [docs/sentinel.md](docs/sentinel.md)) |
 | Sidebar header `[stacks/epic]` `[auto:on/off]` `[↻]` `[×]` | Click to switch view, toggle auto-wake, refresh, or hide |
 | Mouse wheel | Scroll the sidebar independently |
+
+**Inspector actions:** Only the session running the flow can act. Open a flow from the inbox or watch, then press `Enter` to review its current choices. Ready approval previews the effective reviewers. Answers and revision/retry notes are private. Finished flows are read-only.
+
+**Public replies:** Only a single staged reply with one valid target can be confirmed. Review the destination and exact outgoing text, scrolling to the end if needed. The default is **Cancel**. Press `→` then `Enter` to post. If the gate changes, nothing is sent; inspect it again.
 
 **Tool surface (`shepherd`):** `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control`, `nap`.
 

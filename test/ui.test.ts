@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { TaskId, Tx } from "@earendil-works/pi-durable";
+import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { compactWidget, decisionRows, priority } from "../src/decisions.ts";
 import { formatDecisionReport, formatNapState } from "../src/format.ts";
 import { inbox } from "../src/inbox.ts";
 import { buildActiveFlowViews, FlowWatchOverlay } from "../src/flow/controller.ts";
-import type { FlowSummaryRecord } from "../src/flow/types.ts";
+import { actionMenu, deliverAction, type ActionMenu } from "../src/flow/actions.ts";
+import { chooseAction, confirmation, replyPreview } from "../src/flow/action-ui.ts";
+import { formatGitHubReply } from "../src/flow/github.ts";
+import { ControlSignal, GateDecisionSignal, type FlowSummaryRecord, type HumanFeedbackItem, type PRDeliveryCheckpoint } from "../src/flow/types.ts";
 import { SidebarController, WorkSidebarPanel } from "../src/sidebar.ts";
 import { createEmptyStore } from "../src/store.ts";
 import { prKey } from "../src/types.ts";
@@ -55,7 +59,7 @@ test("watch switches flows, scrolls, follows End and renders parked and complete
 		} };
 		if (id === "gate") return { flow: parked, progress: ["Reviewers: @sam", "Bot review 2/2"], transcript: [] };
 		return { flow: { ...record(5), phase: "done", statusLine: "merged", lastSummary: "Delivered" }, progress: [], transcript: [] };
-	}, id => { closed = id; });
+	}, id => { if (typeof id === "string") closed = id; });
 	const render = () => plain(overlay.render(80));
 	try {
 		await Promise.resolve();
@@ -99,6 +103,165 @@ function record(n: number): FlowSummaryRecord {
 }
 const records = Array.from({ length: 10 }, (_, i) => record(i + 1));
 const flows = buildActiveFlowViews({ flows: Object.fromEntries(records.map(f => [f.flowId, f])), pendingNotifications: [] }, new Map());
+
+const target: HumanFeedbackItem = { kind: "review_thread", id: "node", commentId: 72, author: "sam", path: "src/main.ts", line: 90, body: "Why?" };
+const draft = "Fixed in `abc1234`.\n\n  See `example()` for details.  \n";
+function feedbackGate(patch: Partial<PRDeliveryCheckpoint> = {}) {
+	const flow = { ...record(4), phase: "awaiting_human_decision", gateKey: "gate-8" };
+	const checkpoint = { phase: flow.phase, seq: 8, prNumber: flow.prNumber, gateKind: "human_feedback",
+		pendingFeedback: [target], pendingDraftReply: draft, ...patch };
+	const task = { id: flow.taskId, kind: "pr_flow.delivery", input: { flowId: flow.flowId, repo: flow.repo },
+		state: { status: "sleeping", checkpoint, signals: [GateDecisionSignal.key(flow.gateKey)] } };
+	const sent: unknown[] = [];
+	const tx = {
+		doc: async () => ({ flows: { [flow.flowId]: flow } }), task: async () => task,
+		signal: async (...args: unknown[]) => { sent.push(args); return "delivered"; },
+	} as unknown as Tx;
+	return { tx, sent, flow, task, menu: async () => actionMenu(flow, await tx.task(task.id as TaskId), tx.task) };
+}
+
+test("only single eligible drafts get a reply action; stuck overrides follow policy", async () => {
+	for (const pendingFeedback of [[target, target], [{ ...target, commentId: undefined }], [{ ...target, commentId: -1 }], [{ ...target, kind: "review_body" as const }]]) {
+		const gate = feedbackGate({ pendingFeedback });
+		const menu = (await gate.menu())!;
+		assert.deepEqual(menu.choices, ["revise", "ignore"]);
+		await assert.rejects(deliverAction(gate.tx, menu, { action: "reply" }, () => true), /Re-inspect/);
+		assert.deepEqual(gate.sent, []);
+	}
+	assert.equal((await feedbackGate({ pendingDraftReply: "  " }).menu())?.reply, undefined);
+	for (const pendingRetryPhase of ["open_draft", "bot_review_loop", "human_review_loop", "simplify"] as const) {
+		const menu = await feedbackGate({ gateKind: "stuck_or_failed", pendingRetryPhase }).menu();
+		assert.deepEqual(menu?.choices, ["open_draft", "bot_review_loop"].includes(pendingRetryPhase) ? ["retry", "revise", "approve"] : ["retry", "revise"]);
+	}
+	const gate = feedbackGate();
+	gate.task.state.signals = [];
+	assert.equal(await gate.menu(), undefined);
+});
+
+test("running control requires a matching live control sleep, not just a summary key", async () => {
+	const gate = feedbackGate();
+	Object.assign(gate.flow, { phase: "implement", controlKey: "ctl-8", gateKey: undefined });
+	Object.assign(gate.task.state.checkpoint, { phase: "wait_agent", waitStep: "implement" });
+	assert.equal(await gate.menu(), undefined);
+	Object.assign(gate.task.state, { signals: [ControlSignal.key("ctl-8")] });
+	assert.deepEqual((await gate.menu())?.choices, ["pause"]);
+	gate.flow.controlKey = "ctl-9";
+	assert.equal(await gate.menu(), undefined);
+	gate.flow.controlKey = "ctl-8";
+	gate.task.state.status = "running";
+	assert.equal(await gate.menu(), undefined);
+});
+
+test("Ready confirms the effective reviewer list; cancel, retry and dismiss stay distinct", async () => {
+	const menu: ActionMenu = { flowId: "sample", taskId: 1, repo: "org/repo", prNumber: 18, phase: "awaiting_ready_ack",
+		key: "gate-3", reviewers: ["sam"], choices: ["approve", "revise"] };
+	let edit = "", preview = "", approve = false;
+	const ui = {
+		select: async (_: string, options: string[]) => options[1], input: async () => edit,
+		custom: async (make: (host: TUI, th: Theme, kb: undefined, done: (ok: boolean) => void) => ReturnType<typeof confirmation>) => {
+			let answer: boolean | undefined;
+			const screen = make(tui, theme, undefined, ok => { answer = ok; });
+			preview = plain(screen.render(80));
+			if (approve) { screen.handleInput("\x1b[C"); screen.render(80); }
+			screen.handleInput("\r");
+			return answer;
+		},
+	} as unknown as ExtensionUIContext;
+	assert.equal(await chooseAction(ui, menu), undefined);
+	assert.match(preview, /org\/repo#18.*Reviewers: sam/s);
+	approve = true;
+	edit = "@alex, bob";
+	assert.deepEqual(await chooseAction(ui, menu), { action: "approve", reviewers: ["alex", "bob"] });
+	assert.match(preview, /Reviewers: alex, bob/);
+	const failure = (await feedbackGate({ gateKind: "stuck_or_failed" }).menu())!;
+	ui.editor = async () => "";
+	assert.deepEqual(await chooseAction(ui, failure), { action: "retry" });
+	ui.editor = async () => "Check CI again";
+	assert.deepEqual(await chooseAction(ui, failure), { action: "retry", message: "Check CI again" });
+	ui.select = async () => "Dismiss feedback (mark seen)…";
+	ui.confirm = async (_title, detail) => { assert.match(detail, /without posting/); return false; };
+	assert.equal(await chooseAction(ui, (await feedbackGate().menu())!), undefined);
+});
+
+test("public confirmation shows final GitHub text, defaults to cancel and sends only the reply decision", async () => {
+	const gate = feedbackGate();
+	const menu = (await gate.menu())!;
+	const preview = replyPreview(menu);
+	assert.equal(preview, `org/repo · PR #4\nReview comment #72 by @sam at src/main.ts:90\n\nExact public text:\n${formatGitHubReply(draft)}`);
+	assert.doesNotMatch(preview, /`abc1234`/);
+	const issue = (await feedbackGate({ pendingFeedback: [{ ...target, kind: "issue_comment" }] }).menu())!;
+	assert.match(replyPreview(issue), /PR conversation comment/);
+	assert.doesNotMatch(replyPreview(issue), /Review comment #72/);
+	let post = false;
+	const ui = {
+		select: async () => "Review staged reply…",
+		editor: () => assert.fail("There is no public reply editor"),
+		custom: async (make: (host: TUI, th: Theme, kb: undefined, done: (ok: boolean) => void) => ReturnType<typeof confirmation>) => {
+			let answer: boolean | undefined;
+			const screen = make(tui, theme, undefined, ok => { answer = ok; });
+			const initial = plain(screen.render(80));
+			assert.ok(initial.includes(preview));
+			assert.match(initial, /› Cancel/);
+			if (post) { screen.handleInput("\x1b[C"); assert.match(plain(screen.render(80)), /› Post to GitHub/); }
+			screen.handleInput("\r");
+			assert.equal(answer, post);
+			return answer;
+		},
+	} as unknown as ExtensionUIContext;
+	assert.equal(await chooseAction(ui, menu), undefined);
+	post = true;
+	const selection = (await chooseAction(ui, menu))!;
+	assert.deepEqual(selection, { action: "reply" });
+	await deliverAction(gate.tx, menu, selection, () => true);
+	assert.deepEqual(gate.sent, [[4, GateDecisionSignal, "gate-8", { decision: "reply" }]]);
+	gate.task.state.checkpoint.pendingDraftReply = "Unexpected update";
+	await assert.rejects(deliverAction(gate.tx, menu, selection, () => true), /Re-inspect/);
+	assert.equal(gate.sent.length, 1);
+});
+
+test("public confirmation requires scrolling before opt-in; resize cancels selection", () => {
+	for (const width of widths) {
+		let result: boolean | undefined;
+		const screen = confirmation(tui, theme, "PUBLIC", `${title}\n${"another line\n".repeat(45)}last line`, "Post to GitHub", ok => { result = ok; });
+		const first = screen.render(width);
+		assert.ok(first.every(line => visibleWidth(line) <= width));
+		screen.handleInput("\x1b[C");
+		assert.doesNotMatch(plain(screen.render(width)), /Post to GitHub/);
+		for (let n = 0; n < 3; n++) { screen.handleInput("\x1b[6~"); screen.render(width); }
+		assert.match(plain(screen.render(width)), /last line.*› Cancel/s);
+		screen.handleInput("\x1b[C");
+		assert.match(plain(screen.render(width)), /› Post to GitHub/);
+		screen.render(width - 1);
+		screen.handleInput("\r");
+		assert.equal(result, false);
+	}
+	assert.throws(() => confirmation(tui, theme, "PUBLIC", "hello\x1b[2J", "Post", () => {}), /control characters/);
+});
+
+test("Enter opens only an available menu and private guidance never becomes a reply", async () => {
+	const gate = feedbackGate();
+	const menu = (await gate.menu())!;
+	let opened: string | ActionMenu | undefined;
+	const overlay = new FlowWatchOverlay(tui, theme, gate.flow.flowId, [], async () => ({ flow: gate.flow, progress: [], transcript: [], menu }), value => { opened = value; });
+	try {
+		overlay.handleInput("\r");
+		assert.equal(opened, undefined);
+		await Promise.resolve();
+		assert.match(plain(overlay.render(80)), /Enter actions/);
+		overlay.handleInput("\r");
+		assert.equal(opened, menu);
+	} finally { overlay.dispose(); }
+	const ui = { select: async () => "Revise with private guidance…", editor: async (title: string) => {
+		assert.equal(title, "Private guidance to agent — not posted to GitHub");
+		return "Check the null case";
+	} } as unknown as ExtensionUIContext;
+	const selection = (await chooseAction(ui, menu))!;
+	await deliverAction(gate.tx, menu, selection, () => true);
+	assert.deepEqual(gate.sent, [[4, GateDecisionSignal, "gate-8", { decision: "revise", message: "Check the null case" }]]);
+	ui.select = async () => "Answer privately…";
+	ui.editor = async title => { assert.equal(title, "Private answer to sub-agent — not posted to GitHub"); return undefined; };
+	assert.equal(await chooseAction(ui, { ...menu, choices: ["answer"] }), undefined);
+});
 
 test("nap status distinguishes genuine eligibility from blocked and retry deadlines", () => {
 	const idle = { kind: "idle" as const, reason: "post-wake cooldown", at: 480_000 };

@@ -31,6 +31,7 @@ import { loadBotLogins } from "../store.ts";
 import { acquirePidLock, releasePidLock } from "./config.ts";
 import { createGitHubGateway, type GitHubGateway } from "./github.ts";
 import { inspectionTools, stageReply, StepDoc } from "./tools.ts";
+import { actionMenu, deliverAction, type ActionMenu, type Selection } from "./actions.ts";
 import { gateDecision, validateControl } from "./policy.ts";
 import { LOCAL_BUILD_STEPS, sumUsageCost, createPRDeliveryTask, formatErrorMessage, isFlowHoldingLocalSlot, stripUndefined, upsertFlowInLedger } from "./workflow.ts";
 export { formatErrorMessage, formatStepCostBreakdown } from "./workflow.ts";
@@ -1181,13 +1182,16 @@ export class PrFlowEngine {
 		});
 	}
 
-	/** Project only the checkpoint fields needed for read-only inspection. */
-	async inspectProgress(flow: FlowSummaryRecord): Promise<string[]> {
+	async submitAction(menu: ActionMenu, selection: Selection, ownsRunner: () => boolean): Promise<void> {
+		await this.harness.commit(tx => deliverAction(tx, menu, selection, () => !this.#closed && ownsRunner()), BACKGROUND_CONTEXT);
+	}
+
+	async inspectProgress(flow: FlowSummaryRecord, ownsRunner = false): Promise<{ progress: string[]; menu?: ActionMenu }> {
 		const task = await this.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
-		if (!task || task.state.status === "terminal") return [];
+		if (!task || task.state.status === "terminal" || task.state.status === "completing") return { progress: [] };
 		const cp = task.state.checkpoint as PRDeliveryCheckpoint;
 		const input = task.input as unknown as PRDeliveryInput;
-		if (flow.gateKey && flow.gateKey !== `gate-${cp.seq}`) return ["Gate changed · refreshing…"];
+		if (flow.gateKey && flow.gateKey !== `gate-${cp.seq}`) return { progress: ["Gate changed · refreshing…"] };
 		const lines: string[] = [];
 		if (flow.activeConversationId !== undefined) {
 			const staged = await this.harness.snapshot(StepDoc, flow.activeConversationId as ConversationId, BACKGROUND_CONTEXT);
@@ -1208,7 +1212,8 @@ export class PrFlowEngine {
 			}
 			if (cp.pendingFeedback.length > 1) lines.push(`${cp.pendingFeedback.length} targets · manual review required`);
 		}
-		return lines;
+		const menu = ownsRunner ? await actionMenu(flow, task, id => this.harness.getTask(id, BACKGROUND_CONTEXT)) : undefined;
+		return { progress: lines, menu };
 	}
 
 	async inspectRecentConversation(flowId: string, limit = 16): Promise<string[]> {
