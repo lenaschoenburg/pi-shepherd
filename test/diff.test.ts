@@ -758,7 +758,7 @@ describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", 
 		assert.equal(d1.newItems.length, 0);
 		assert.equal(d1.hasPendingCiBuffer, true);
 
-		// t=36_000: Check B also fails, settle window elapsed -> flushes 1 coalesced item with both checks
+		// t=36_000: The debounce elapsed, but a sibling in this workflow is still running.
 		const s2 = baseSnapshot({
 			checks: [
 				{ kind: "check_run", name: "Unit Tests", workflowName: "Gradle", status: "COMPLETED", conclusion: "FAILURE" },
@@ -766,7 +766,13 @@ describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", 
 				{ kind: "check_run", name: "Checkstyle", workflowName: "Gradle", status: "IN_PROGRESS", conclusion: null },
 			],
 		});
-		const d2 = applyPollSnapshots(store, [s2], { now: 36_000, viewerLogin: "alice", ciSettleMs: 25_000 });
+		const blocked = applyPollSnapshots(store, [s2], { now: 36_000, viewerLogin: "alice", ciSettleMs: 25_000 });
+		assert.deepEqual(blocked.newItems, []);
+		assert.ok(blocked.hasPendingCiBuffer);
+
+		// An unrelated workflow does not prevent flushing the settled Gradle failures.
+		s2.checks[2]!.workflowName = "Lint";
+		const d2 = applyPollSnapshots(store, [s2], { now: 37_000, viewerLogin: "alice", ciSettleMs: 25_000 });
 		assert.equal(d2.newItems.length, 1);
 		const failItem = d2.newItems[0]!;
 		assert.equal(failItem.kind, "ci_failed");

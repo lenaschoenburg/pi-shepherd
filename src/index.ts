@@ -33,6 +33,7 @@ import {
 } from "./ci-eta.ts";
 import {
 	applyPollSnapshots,
+	retireOwnedItems,
 	classifyChecks,
 	createInitialWatermark,
 	pickNextDispatchableItem,
@@ -325,6 +326,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			getReservation(ctx).sentAt = Date.now();
 		},
 		onStateChanged: () => {
+			const owned = flowController.getOwnedPrKeys();
+			if (flowController.ownsRunner && store.items.some(i => i.status === "open" && i.kind !== "ci_passed" && owned.has(prKey(i.repo, i.prNumber)))) {
+				store = reloadStoreFromDisk(store);
+				const retired = retireOwnedItems(store, owned, Date.now());
+				for (const id of retired) dispatchedIds.delete(id);
+				if (retired.length) saveStore(store);
+			}
 			renderUI(activeCtx);
 			const workingNow = flowController.getActiveFlowViews().some(isActiveFlowWorking);
 			if (workingNow) {

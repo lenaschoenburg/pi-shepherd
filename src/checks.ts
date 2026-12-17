@@ -16,6 +16,7 @@ export interface PrCheckItem {
 export interface CheckSummary {
 	state: "pending" | "success" | "failure";
 	failedChecks: PrCheckItem[];
+	activeSiblings: number;
 	pendingCount: number;
 	totalChecks: number;
 }
@@ -83,11 +84,7 @@ export function appendPendingSuiteChecks(
 	if (!suites || suites.length === 0) return;
 	const pendingWorkflows = new Set<string>();
 	for (const c of checks) {
-		const isPending =
-			c.kind === "status_context"
-				? c.conclusion === "PENDING" || c.conclusion === "EXPECTED"
-				: PENDING_SUITE_STATUSES.has(c.status.toUpperCase()) || (!c.conclusion && c.status.toUpperCase() !== "COMPLETED");
-		if (isPending && c.workflowName) {
+		if (isCheckPending(c) && c.workflowName) {
 			pendingWorkflows.add(c.workflowName.trim().toLowerCase());
 		}
 	}
@@ -132,6 +129,7 @@ const PASSING_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 export interface ClassifiedChecks {
 	deduped: CheckItemSnapshot[];
 	failures: FailedCheckInfo[];
+	activeSiblings: number;
 	pendingCount: number;
 	passedCount: number;
 	cancelledOnly: boolean;
@@ -314,12 +312,16 @@ export function classifyChecks(
 		pendingCount = 1;
 	}
 
+	// Even ignored siblings can keep a failed Actions run open and prevent rerunning it.
+	const activeSiblings = countSiblings(allDeduped, failures, options);
+	pendingCount = Math.max(pendingCount, activeSiblings);
 	const cancelledOnly = failures.length === 0 && pendingCount === 0 && cancelledCount > 0 && passedCount === 0;
 	const allGreen = failures.length === 0 && pendingCount === 0 && passedCount > 0;
 
 	return {
 		deduped,
 		failures,
+		activeSiblings,
 		pendingCount,
 		passedCount,
 		cancelledOnly,
@@ -374,9 +376,10 @@ export function classifyPrChecks(
 	checks: readonly PrCheckItem[], isStacked: boolean, ignoreChecks: readonly IgnoreCheckRule[],
 	options?: { rollupState?: string; checksTruncated?: boolean },
 ): CheckSummary {
-	const { failures, pendingCount, deduped } = classifyChecks(checks.map(toCheckSnapshot), { ...options, isStacked, ignoreChecks });
+	const { failures, pendingCount, deduped, activeSiblings, allGreen } = classifyChecks(checks.map(toCheckSnapshot), { ...options, isStacked, ignoreChecks });
 	return {
-		state: failures.length ? "failure" : pendingCount || !deduped.length ? "pending" : "success",
+		state: failures.length ? "failure" : allGreen ? "success" : "pending",
+		activeSiblings,
 		failedChecks: failures.map(c => ({ name: c.name, workflow: c.workflowName, status: "COMPLETED", conclusion: c.conclusion, url: c.detailsUrl })),
 		pendingCount, totalChecks: deduped.length,
 	};
@@ -395,39 +398,20 @@ export function countActiveSiblingsInFailedWorkflows(
 	failedChecks: readonly PrCheckItem[],
 	options?: { rollupState?: string; checksTruncated?: boolean },
 ): number {
-	if (failedChecks.length === 0) return 0;
+	return countSiblings(deduplicateChecks(allChecks.map(toCheckSnapshot)), failedChecks.map(toCheckSnapshot), options);
+}
 
-	const failedRunIds = new Set<string>();
-	const failedWorkflows = new Set<string>();
-	for (const fc of failedChecks) {
-		const runId = extractWorkflowRunId(fc.url);
-		if (runId) {
-			failedRunIds.add(runId);
-		} else if (fc.workflow) {
-			failedWorkflows.add(fc.workflow.toLowerCase());
-		}
-	}
-
+function countSiblings(
+	all: CheckItemSnapshot[], failures: Pick<CheckItemSnapshot, "detailsUrl" | "workflowName">[], options?: ClassifyChecksOptions,
+): number {
+	if (!failures.length) return 0;
+	const failed = failures.map(c => ({ run: extractWorkflowRunId(c.detailsUrl), workflow: c.workflowName?.toLowerCase() }));
 	let active = 0;
-	for (const check of deduplicateChecks(allChecks.map(toCheckSnapshot)).map(toPrCheck)) {
-		if (!isCheckPending(toCheckSnapshot(check))) continue;
-		const runId = extractWorkflowRunId(check.url);
-		if (runId && failedRunIds.has(runId)) {
-			active++;
-			continue;
-		}
-		if (!runId && check.workflow && failedWorkflows.has(check.workflow.toLowerCase())) {
-			active++;
-			continue;
-		}
-		// Fallback: if failed check had a runId but sibling check lacked URL, match by workflow name
-		if (
-			!runId &&
-			check.workflow &&
-			failedChecks.some((fc) => fc.workflow?.toLowerCase() === check.workflow?.toLowerCase())
-		) {
-			active++;
-		}
+	for (const check of all) {
+		if (!isCheckPending(check)) continue;
+		const run = extractWorkflowRunId(check.detailsUrl);
+		const workflow = check.workflowName?.toLowerCase();
+		if (failed.some(f => run && f.run ? run === f.run : workflow && workflow === f.workflow)) active++;
 	}
 
 	const rollupUpper = (options?.rollupState ?? "").toUpperCase();

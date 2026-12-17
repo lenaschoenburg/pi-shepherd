@@ -119,7 +119,7 @@ export function collectNewHumanAndSelfFeedback(
 	}
 
 	for (const review of snapshot.reviews) {
-		if (seenReviews.has(review.id)) continue;
+		if (review.state === "PENDING" || seenReviews.has(review.id)) continue;
 		if (!review.body.trim()) continue;
 		const item: HumanFeedbackItem = {
 			id: review.id,

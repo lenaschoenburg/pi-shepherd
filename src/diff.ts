@@ -231,6 +231,18 @@ function activeDispatchedThreadIdsForPr(
 	return ids;
 }
 
+export function retireOwnedItems(store: WatchStore, owned: ReadonlySet<string>, now: number): number[] {
+	const retired: number[] = [];
+	for (const item of store.items) {
+		if (item.status !== "open" || item.kind === "ci_passed" || !owned.has(prKey(item.repo, item.prNumber))) continue;
+		item.status = "done";
+		item.updatedAt = now;
+		item.resolutionNote = "Owned by delivery flow";
+		retired.push(item.id);
+	}
+	return retired;
+}
+
 /**
  * Diff a batch of fetched PR snapshots against the store, updating watermarks,
  * coalescing events into backlog items, auto-closing superseded/merged items,
@@ -252,13 +264,7 @@ export function applyPollSnapshots(
 
 	const { botLogins } = options;
 	const now = options.now;
-	for (const item of store.items) {
-		if (item.status !== "open" || item.kind === "ci_passed" || !options.ownedPrs?.has(prKey(item.repo, item.prNumber))) continue;
-		item.status = "done";
-		item.updatedAt = now;
-		item.resolutionNote = "Owned by delivery flow";
-		result.autoClosedItemIds.push(item.id);
-	}
+	if (options.ownedPrs) result.autoClosedItemIds = retireOwnedItems(store, options.ownedPrs, now);
 	const viewerLogin = options.viewerLogin ?? store.viewerLogin;
 	const ciSettleMs = options.ciSettleMs ?? CI_FAIL_SETTLE_MS;
 	const ignoreChecks = options.ignoreChecks;
@@ -819,7 +825,7 @@ export function applyPollSnapshots(
 			// Flush buffered failures if no checks are pending OR settle window has elapsed
 			if (wm.pendingCiFailure) {
 				const shouldFlush =
-					classified.pendingCount === 0 || now - wm.pendingCiFailure.firstDetectedAt >= ciSettleMs;
+					classified.pendingCount === 0 || (!classified.activeSiblings && now - wm.pendingCiFailure.firstDetectedAt >= ciSettleMs);
 
 				if (shouldFlush) {
 					const flushed = wm.pendingCiFailure.checks;
