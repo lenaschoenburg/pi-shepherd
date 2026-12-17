@@ -375,6 +375,8 @@ export type PRDeliveryCheckpoint = {
 		url?: string;
 	}>;
 	botFixHead?: string;
+	writerHead?: string;
+	readyPush?: QueuedAgentStep["readyPush"];
 	waitModel?: string;
 	waitStartedAt?: number;
 	waitConversationId?: ConversationId;

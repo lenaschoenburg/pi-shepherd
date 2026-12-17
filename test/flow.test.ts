@@ -616,6 +616,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			issueStatusUpdates: [] as Array<{ issue: number; status: string }>,
 		};
 
+		const mutations: string[] = [];
 		let currentHeadSha = "sha-1111111";
 		let currentSnapshot = baseSnapshot({
 			checks: [{ name: "CI", workflow: "CI", status: "IN_PROGRESS", conclusion: "" }],
@@ -623,7 +624,11 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 		let pollCount = 0;
 
 		const gateway: GitHubGateway = {
-			async pushBranch() {},
+			async pushBranch(_dir, _branch, update) {
+				assert.deepEqual(update, { head: "sha-2222222", lease: "sha-1111111" });
+				mutations.push("push");
+				currentSnapshot.headRefOid = currentHeadSha;
+			},
 			async getHeadSha() {
 				return currentHeadSha;
 			},
@@ -693,11 +698,19 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				return { notes: ["Marked PR #42 ready"] };
 			},
 			async replyToReviewComment(_repo, _pr, commentId, body) {
+				if (commentId === 9001) {
+					mutations.push("bot reply");
+					return "bot-reply";
+				}
 				calls.reviewReplies.push({ commentId, body: formatGitHubReply(body) });
 				return "reply-node";
 			},
 			async replyToIssueComment() {},
-			async resolveReviewThread() {},
+			async resolveReviewThread(id) {
+				assert.equal(id, "thread-bot-1");
+				mutations.push("resolve");
+				currentSnapshot.threads[0]!.isResolved = true;
+			},
 			async setIssueStatus(_repo, issue, status) {
 				calls.issueStatusUpdates.push({ issue, status });
 			},
@@ -729,14 +742,11 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			fauxAssistantMessage("Delta looks clean and invariant holds.\nREVIEW_VERDICT: HAPPY"),
 			// 6b. describe_draft (dedicated PR description agent)
 			fauxAssistantMessage("Switches backup tracking to LogId so multi-cluster restores don't collide."),
-			// 7. bot_fix -> fixes Copilot thread, advances HEAD SHA & marks thread resolved in fake snapshot
+			// 7. The writer commits locally and stages a reply. Only the executor touches GitHub.
+			fauxAssistantMessage([fauxToolCall("stage_pr_reply", { commentId: 9001, body: "Fixed in abc1234", resolve: true })], { stopReason: "toolUse" }),
 			async () => {
+				assert.deepEqual(mutations, []);
 				currentHeadSha = "sha-2222222";
-				currentSnapshot = baseSnapshot({
-					headRefOid: "sha-2222222",
-					reviews: currentSnapshot.reviews,
-					threads: [{ ...currentSnapshot.threads[0]!, isResolved: true }],
-				});
 				return fauxAssistantMessage("Fixed Copilot null check in abc1234 and resolved thread.\nBOT_FIX_VERDICT: FIXED");
 			},
 			// 7b. describe_ready (triggered because bot_fix pushed new SHA sha-2222222!)
@@ -839,6 +849,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				"Switches backup tracking to LogId so multi-cluster restores don't collide.",
 			);
 			assert.ok(!calls.openedDraftSummary.includes("SIMPLIFY_VERDICT"), "must never leak verdict markers into PR body");
+			assert.deepEqual(mutations, ["push", "bot reply", "resolve"]);
 			assert.equal(calls.updatedPrBodies.length, 1, "must refresh PR body when bot_fix pushed new commits");
 			assert.ok(calls.updatedPrBodies[0]!.includes("guards against null metadata during replay"));
 			assert.deepEqual(calls.requestedCopilot, ["PR_node_42:ADAPTIVE"]);
@@ -1599,7 +1610,7 @@ describe("prompt & config papercut guards", () => {
 
 		const draftFix = buildHumanFixPrompt({ input, prNumber: 42, reason: "tweak", isDraft: true });
 		assert.match(draftFix, /Draft PR #42/);
-		assert.match(draftFix, /--force-with-lease/);
+		assert.doesNotMatch(draftFix, /git push|--force-with-lease/);
 		assert.doesNotMatch(draftFix, /do NOT force-push/i);
 
 		const humanFix = buildHumanFixPrompt({ input, prNumber: 42, reason: "review", isDraft: false });
@@ -1698,7 +1709,8 @@ describe("prompt & config papercut guards", () => {
 			botFeedback: [],
 			round: 1,
 		});
-		assert.match(botPrompt, /--force-with-lease/);
+		assert.doesNotMatch(botPrompt, /git push|gh run rerun|--force-with-lease/);
+		assert.match(botPrompt, /stage_pr_reply/);
 		assert.match(botPrompt, /BOT_FIX_VERDICT:.*RERAN_FLAKE.*UNRELATED_FLAKE/);
 
 		assert.equal(parseBotFixVerdict("Fixed bug.\nBOT_FIX_VERDICT: FIXED"), "FIXED");
@@ -1728,6 +1740,7 @@ describe("prompt & config papercut guards", () => {
 		const { faux, models } = makeModelsWithFaux();
 		const rerunIds: string[] = [];
 		let pollCount = 0;
+		let localHead = "sha-timeout-1";
 		let snapshot = baseSnapshot({
 			number: 101,
 			headRefOid: "sha-timeout-1",
@@ -1743,9 +1756,9 @@ describe("prompt & config papercut guards", () => {
 		});
 
 		const gateway: GitHubGateway = {
-			async pushBranch() {},
+			async pushBranch() { snapshot = baseSnapshot({ number: 101, headRefOid: localHead }); },
 			async getHeadSha() {
-				return snapshot.headRefOid;
+				return localHead;
 			},
 			async getDiffStat() {
 				return "1 file changed";
@@ -1816,7 +1829,7 @@ describe("prompt & config papercut guards", () => {
 
 			// Verify revise from awaiting_human_decision resets botFixRound back to 0!
 			faux.setResponses([async () => {
-				snapshot = baseSnapshot({ number: 101, headRefOid: "sha-clean-2" });
+				localHead = "sha-clean-2";
 				return fauxAssistantMessage("Applied revision");
 			}]);
 			await eng.replyFlow({ flowId: "flake1", decision: "revise", message: "Rebase onto main" });
@@ -2168,6 +2181,10 @@ describe("prompt & config papercut guards", () => {
 
 		const gateway: GitHubGateway = {
 			async pushBranch() {},
+			async rerunFailedJobs(_repo, runId) {
+				assert.equal(runId, "49427342330");
+				return true;
+			},
 			async getHeadSha() {
 				return "sha-wf";
 			},
@@ -2190,7 +2207,7 @@ describe("prompt & config papercut guards", () => {
 						checks: [failed, siblingPending],
 					});
 				}
-				if (pollCount === 3) {
+				if (pollCount === 3 || pollCount === 4) {
 					// Sibling completed -> workflow finished, NOW bot_fix should fire!
 					return baseSnapshot({
 						number: 404,
@@ -2528,12 +2545,13 @@ describe("prompt & config papercut guards", () => {
 		const dbPath = path.join(tmpDir, "flow.sqlite");
 		const { faux, models } = makeModelsWithFaux();
 		let failSha = "sha-cap-1";
+		let localHead = failSha;
 		let failCount = 0;
 
 		const gateway: GitHubGateway = {
-			async pushBranch() {},
+			async pushBranch() { failSha = localHead; },
 			async getHeadSha() {
-				return failSha;
+				return localHead;
 			},
 			async getDiffStat() {
 				return "1 file";
@@ -2569,12 +2587,12 @@ describe("prompt & config papercut guards", () => {
 		faux.setResponses([
 			async () => {
 				failCount++;
-				failSha = "sha-cap-2";
+				localHead = "sha-cap-2";
 				return fauxAssistantMessage("Fix round 1.\nBOT_FIX_VERDICT: FIXED");
 			},
 			async () => {
 				failCount++;
-				failSha = "sha-cap-3";
+				localHead = "sha-cap-3";
 				return fauxAssistantMessage("Fix after retry.\nBOT_FIX_VERDICT: FIXED");
 			},
 		]);
@@ -3498,7 +3516,7 @@ describe("prompt & config papercut guards", () => {
 			hasConflict: true,
 		});
 		assert.ok(conflictPrompt.includes("git rebase --no-update-refs origin/main"));
-		assert.ok(conflictPrompt.includes("--force-with-lease"));
+		assert.doesNotMatch(conflictPrompt, /--force-with-lease|git push/);
 		assert.ok(conflictPrompt.includes("NEVER run `git merge`"));
 
 		// 3. End-to-end: APPROVED review with celebratory body ("let's go 🚤 💸") goes through human_triage -> NO_ACTION -> skips human_fix -> wakes Coordinator as approved & CI green

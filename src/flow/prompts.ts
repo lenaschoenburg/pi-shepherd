@@ -6,10 +6,9 @@ const BUILD_WARNINGS_RULE =
 
 function toolHygieneRule(baseBranch: string, readOnly: boolean): string {
 	const diffBase = baseBranch.startsWith("origin/") ? baseBranch : `origin/${baseBranch}`;
-	const fileTools = readOnly ? "`read`" : "`read`/`edit`/`write`";
-	const syncBuild = readOnly
-		? ""
-		: " Run build/test commands (e.g. `./gradlew`) synchronously with an explicit `timeout` (e.g. `600`–`900`s) instead of backgrounding with `&` and polling `tail`/`sleep`, and do NOT silence stdout with `> /tmp/log 2>&1` (stream progress directly via e.g. `--console=plain` or `| tee /tmp/log` so hung test JVMs stay distinguishable from active builds).";
+	if (readOnly) return `- Use read, grep, find, git_status, git_log and git_diff (base: ${diffBase}). No shell or write tools.`;
+	const fileTools = "`read`/`edit`/`write`";
+	const syncBuild = " Run build/test commands (e.g. `./gradlew`) synchronously with an explicit `timeout` (e.g. `600`–`900`s) instead of backgrounding with `&` and polling `tail`/`sleep`, and do NOT silence stdout with `> /tmp/log 2>&1` (stream progress directly via e.g. `--console=plain` or `| tee /tmp/log` so hung test JVMs stay distinguishable from active builds).";
 	return `- Tool hygiene: \`bash\` already runs with \`cwd\` set to the worktree (no need to run \`cd\`/\`pwd\` on every call). Prefer ${fileTools} over \`cat\`/\`sed\`/\`python3\` loops in \`bash\`, and diff against \`${diffBase}...HEAD\` (never local \`${baseBranch}\`).${syncBuild}`;
 }
 
@@ -90,7 +89,7 @@ export function buildReviewPrompt(
 	return [
 		`You are the READ-ONLY REVIEWER in round ${round}/${input.maxReviewRounds} of a pre-PR review pass.`,
 		`Worktree: ${input.worktree} | Branch: ${input.branch} | Base: ${input.baseBranch}`,
-		"You do NOT edit files. Inspect the branch diff (`git diff " + `${diffBase}...HEAD` + "` — fall back to `" + `${input.baseBranch}...HEAD` + "` only if remote ref is absent) and the actual source/test files.",
+		`You do NOT edit files. Inspect the branch with git_diff (base: ${diffBase}, fallback: ${input.baseBranch}) and read the actual source and tests.`,
 		"",
 		"## Task Context",
 		input.task,
@@ -133,10 +132,10 @@ export function buildCiTriagePrompt(params: {
 		),
 		"",
 		"## Instructions",
-		`1. Inspect the failed job logs via \`gh run view --job <id> --log-failed --repo ${params.input.repo}\` (or \`gh api repos/${params.input.repo}/actions/jobs/<id>/logs\`) and compare against this PR's changed modules (\`git diff --stat ${diffBase}...HEAD\`).`,
+		`1. Inspect failed logs with fetch_ci_logs({ jobId }) or fetch_ci_logs({ runId }) using the numeric IDs in the links. Compare with git_diff({ base: "${diffBase}", stat: true }).`,
 		"2. Classify cleanly:",
 		"   - **Real PR failure** (compile/Spotless/Checkstyle/ArchUnit/NullAway/test failure caused by or touching this PR's changes): output a crisp diagnosis (exact failing test/check, file, error snippet) so the code-fixer can jump straight to fixing without re-downloading logs, and end with `CI_TRIAGE_VERDICT: CODE_FIX_NEEDED`.",
-		`   - **Unrelated infra/timeout/main-branch flake (first time):** if the failure is clearly unrelated (e.g. 0 test failures in Failsafe fork timeout, runner/network error, unrelated module timeout) and \`Prior flake reruns\` is 0, trigger \`gh run rerun <run-id> --failed --repo ${params.input.repo}\` once and end with \`CI_TRIAGE_VERDICT: RERAN_FLAKE\`. If \`gh run rerun\` says the workflow is still running, exit immediately with \`CI_TRIAGE_VERDICT: WAIT_CI\`.`,
+		"   - **Unrelated infrastructure flake:** if prior reruns are 0 request an executor rerun with `CI_TRIAGE_VERDICT: RERAN_FLAKE`. If still running, return `CI_TRIAGE_VERDICT: WAIT_CI`. Never rerun jobs yourself.",
 		"   - **Persistent upstream/main flake:** if already rerun or clearly a broken `main`-branch test unrelated to this PR, summarize the evidence concisely and end with `CI_TRIAGE_VERDICT: UNRELATED_FLAKE`.",
 		"",
 		"## Verdict Contract (exact marker on its own line)",
@@ -192,23 +191,14 @@ export function buildBotFixPrompt(params: {
 		"- Inspect CI logs (`gh run view --job <id> --log-failed` if needed) and evaluate each bot finding critically (apply `ponytail`: fix real bugs/valid points; politely explain & decline false positives or over-engineering).",
 		`- **Stay within the PR's scope:** Inspect \`git diff --stat origin/${cleanBase}...HEAD\` before editing. Never expand scope to new modules, wire/protocol schemas, index templates, or broad architectural refactors to satisfy a speculative bot suggestion — politely decline out-of-scope bot suggestions, or call \`ask_coordinator\` if you find a genuine correctness bug that requires widening scope.`,
 		"- If a failing check is clearly an unrelated infrastructure/timeout/main-branch flake with no code change needed:",
-		"  - Re-run the failed workflow jobs once (`gh run rerun <run-id> --failed --repo " +
-			params.input.repo +
-			"`) so CI can turn green, and end with `BOT_FIX_VERDICT: RERAN_FLAKE`.",
-		"  - If `gh run rerun` says the workflow is still running, do NOT wait — exit immediately with `BOT_FIX_VERDICT: WAIT_CI` so the workflow poller waits for it cleanly.",
+		"  - Request one executor rerun with `BOT_FIX_VERDICT: RERAN_FLAKE`. If the workflow is still running return `BOT_FIX_VERDICT: WAIT_CI`.",
 		"  - If it is a persistent upstream flake that cannot be resolved from this branch (e.g. already failed on rerun or broken on `main`), do NOT push workaround commits — summarize the evidence and end with `BOT_FIX_VERDICT: UNRELATED_FLAKE` so the workflow escalates cleanly.",
 		"- **NEVER block waiting on CI or GitHub events inside this step** (do NOT run `gh event listen`, `gh run watch`, `gh pr checks --watch`, or `sleep` polling loops — `bot_review_loop` polls CI automatically after you return, and holding this step blocks the local build slot for all other PRs!).",
 		"- Verify your fixes locally with relevant tests/checks.",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
-		"- **Draft PR commit hygiene:** Because this PR is still a **Draft** with no human reviews yet, prefer folding small bot/CI/Spotless/review fixes into the relevant logical feature commit(s) (amend or rebase + `git push --force-with-lease origin " +
-			params.input.branch +
-			"`) rather than piling up trailing `style:`/`fix:`/`refactor:` fixup commits — only add a new commit when the fix is a genuinely distinct logical change.",
-		"- For each inline bot review thread (`commentId`), reply via REST (`gh api -X POST repos/" +
-			params.input.repo +
-			"/pulls/" +
-			params.prNumber +
-			"/comments/<commentId>/replies -f body='...'`) using plain-text commit SHAs WITHOUT backticks (e.g. `Fixed in abc1234`), and resolve the bot thread (`gh api graphql` `resolveReviewThread`).",
+		"- **Draft PR commit hygiene:** prefer folding small fixes into logical local commits (amend or rebase). Do not push, rerun jobs or mutate GitHub; Shepherd publishes after success.",
+		"- Use stage_pr_reply({ commentId, body, resolve: true }) for each assigned inline bot thread with plain-text SHAs. Omit resolve for PR comments. Only stage final public text.",
 		"- If you are genuinely stuck or a failure needs architectural guidance, call `ask_coordinator`.",
 		"- End your final message with an explicit verdict line on its own line: `BOT_FIX_VERDICT: FIXED` | `BOT_FIX_VERDICT: RERAN_FLAKE` | `BOT_FIX_VERDICT: WAIT_CI` | `BOT_FIX_VERDICT: UNRELATED_FLAKE`.",
 	);
@@ -230,6 +220,7 @@ export function buildHumanTriagePrompt(params: {
 	return [
 		`You are triaging human reviewer feedback on PR #${params.prNumber} (${params.input.repo}).`,
 		`Worktree: ${params.input.worktree} (READ-ONLY: do NOT edit files, push, or post to GitHub!).`,
+		toolHygieneRule(params.input.baseBranch, true),
 		"",
 		"## Feedback",
 		...items,
@@ -290,33 +281,25 @@ export function buildHumanFixPrompt(params: {
 	}
 
 	const cleanBase = params.input.baseBranch.replace(/^origin\//, "");
-	const rebaseRule = `- **Merge conflicts — ALWAYS rebase, NEVER merge:** Resolve conflicts against \`origin/${cleanBase}\` with \`git fetch origin ${cleanBase} && git rebase --no-update-refs origin/${cleanBase}\` and push with \`git push --force-with-lease origin ${params.input.branch}\`. **NEVER run \`git merge\` or create merge commits** (linear-history / \`check-merge-commits\` checks reject PRs containing merge commits).`;
+	const rebaseRule = `- **Merge conflicts — ALWAYS rebase, NEVER merge:** Resolve conflicts against \`origin/${cleanBase}\` with \`git fetch origin ${cleanBase} && git rebase --no-update-refs origin/${cleanBase}\` locally. **NEVER run \`git merge\` or create merge commits** (linear-history / \`check-merge-commits\` checks reject PRs containing merge commits).`;
 	const commitRule = params.isDraft
-		? `- Make the fix cleanly, verify with relevant tests/checks, and push. Because this PR is still a **Draft** with no human reviews yet, amending/squashing into clean logical commits and pushing with \`git push --force-with-lease origin ${params.input.branch}\` is authorized whenever helpful or requested. If resolving a conflict against \`origin/${cleanBase}\`, always \`git rebase --no-update-refs origin/${cleanBase}\` (never \`git merge\`).`
+		? "- This is a Draft. Verify locally; amend or squash local commits when appropriate."
 		: params.hasConflict
-			? `${rebaseRule}\n- For any additional review-comment or CI fixes unrelated to the conflict, commit them cleanly on top before pushing.`
-			: `- For review-comment or CI fixes with no merge conflict, commit as a new additive follow-up Conventional Commit and \`git push\` (do NOT force-push/rewrite reviewed commits). If a conflict appears, stop and report it; only explicit GitHub CONFLICTING permits a rebase.`;
+			? `${rebaseRule}\n- For any additional review-comment or CI fixes unrelated to the conflict, commit them cleanly on top.`
+			: `- For review-comment or CI fixes with no merge conflict, commit as a new additive follow-up Conventional Commit (do NOT force-push/rewrite reviewed commits). If a conflict appears, stop and report it; only explicit GitHub CONFLICTING permits a rebase.`;
 
 	sections.push(
 		"",
 		"## Instructions",
 		commitRule,
 		`- **Stay strictly within the PR's scope:** Inspect \`git diff --stat origin/${cleanBase}...HEAD\` before editing. Never invent new schemas/protocol fields, index templates, new modules, or broad refactors on a PR under review — if addressing a failure or comment appears to require expanding scope beyond the PR's existing design, stop and call \`ask_coordinator\` instead of implementing it.`,
-		...(params.failedChecks?.length
-			? [
-					"- If a failing CI check is clearly an unrelated infrastructure/test flake with no code change needed, re-run the failed jobs (`gh run rerun <run-id> --failed --repo " +
-						params.input.repo +
-						"`) so CI can turn green.",
-				]
-			: []),
+		"- Commit locally only. Do not push, rerun jobs or mutate GitHub. Shepherd handles publication. Ask the coordinator about unrelated flakes.",
 		"- **NEVER block waiting on CI or GitHub events inside this step** (do NOT run `gh event listen`, `gh run watch`, `gh pr checks --watch`, or `sleep` polling loops — the workflow poller watches CI after you finish).",
 		BUILD_WARNINGS_RULE,
 		toolHygieneRule(params.input.baseBranch, false),
 		...(!params.isDraft || params.feedback?.length
 			? [
-					"- Reply to any inline review comment via REST (`pulls/" +
-						params.prNumber +
-						"/comments/<commentId>/replies`) with plain-text commit SHAs (no backticks). Leave human review threads UNRESOLVED so the reviewer can resolve them.",
+					"- Use stage_pr_reply({ commentId, body }) for assigned comments. Only stage final public text, never private guidance. Leave human review threads UNRESOLVED.",
 				]
 			: []),
 		"- Call `ask_coordinator` if anything is unclear.",
@@ -355,9 +338,7 @@ export function buildDescribePrPrompt(params: {
 		"- **No test laundry lists:** Omit generic `'Tests cover A, B, C, D...'` comma-soup summaries — the test diff is right below. Mention testing ONLY if there is a notable gap, manual check, or non-obvious harness.",
 		"- Keep length proportional to the change: a small fix is a short paragraph (plus 2-3 tight bullets if helpful), NOT a 5-section template.",
 		"- **Smell Check before finalizing:** As you explain each 'Worth checking' choice in plain English, check whether you are having to justify an awkward asymmetry, double-work, or extra defensive pass with no concrete production failure scenario. If explaining it exposes a real design smell, call `ask_coordinator` to flag it BEFORE returning the PR description.",
-		"- Inspect the actual diff (`git diff origin/" +
-			params.input.baseBranch.replace(/^origin\//, "") +
-			"...HEAD`) if commit messages leave anything unclear.",
+		toolHygieneRule(params.input.baseBranch, true),
 		"- Output ONLY the PR description body markdown (no outer `## Description` header and NO `## Related issues` section — the workflow adds both automatically).",
 		"- NEVER include internal workflow chatter (no `*_VERDICT:` markers, no 'Nothing pushed', no internal agent rounds/squashing notes, no commit SHAs wrapped in backticks).",
 	]
@@ -375,6 +356,7 @@ export function buildRefreshPrDescriptionPrompt(params: {
 	return [
 		`Check whether the description of PR #${params.prNumber} is still accurate after automated CI/bot fixes before moving to human review.`,
 		`Worktree: ${params.input.worktree} (READ-ONLY: do NOT edit files or post to GitHub).`,
+		toolHygieneRule(params.input.baseBranch, true),
 		"",
 		"## Current PR Description",
 		params.existingDescription || "(empty)",

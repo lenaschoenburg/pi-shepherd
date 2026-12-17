@@ -30,6 +30,7 @@ import { prKey, type CiTimingStats } from "../types.ts";
 import { loadBotLogins } from "../store.ts";
 import { acquirePidLock, releasePidLock } from "./config.ts";
 import { createGitHubGateway, type GitHubGateway } from "./github.ts";
+import { inspectionTools, stageReply } from "./tools.ts";
 import { gateDecision, validateControl } from "./policy.ts";
 import { LOCAL_BUILD_STEPS, sumUsageCost, createPRDeliveryTask, formatErrorMessage, isFlowHoldingLocalSlot, stripUndefined, upsertFlowInLedger } from "./workflow.ts";
 export { formatErrorMessage, formatStepCostBreakdown } from "./workflow.ts";
@@ -96,6 +97,10 @@ export function createGuardedBashTool(defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_S
 	const base = createBashTool({
 		prepare(execution) {
 			assertNoBlockingWaitCommand(execution.command);
+			// Catch direct mistakes, not a sandbox: builds still need a general local shell.
+			if (/\bgit\s+push\b|\bgh\s+(?:run\s+rerun|pr\s+(?:comment|review|edit|merge|ready)|api\b[^\n]*(?:graphql|--method|-X|-f\b|-F\b|--input|--field|--raw-field))/i.test(execution.command)) {
+				throw new Error("Remote writes belong to Shepherd. Commit locally and use stage_pr_reply or a flake verdict.");
+			}
 		},
 	});
 	const safeDefault =
@@ -116,7 +121,7 @@ export function createGuardedBashTool(defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_S
 	};
 }
 
-function createFlowToolExtensions(defaultBashTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC): {
+export function createFlowToolExtensions(defaultBashTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC): {
 	writerToolsExt: Extension;
 	readOnlyToolsExt: Extension;
 } {
@@ -124,11 +129,11 @@ function createFlowToolExtensions(defaultBashTimeoutSec = DEFAULT_BASH_TIMEOUT_S
 	return {
 		writerToolsExt: defineExtension({
 			name: "pr-flow-writer-tools",
-			tools: [READ_TOOL, WRITE_TOOL, EDIT_TOOL, bashTool],
+			tools: [READ_TOOL, WRITE_TOOL, EDIT_TOOL, bashTool, stageReply],
 		}),
 		readOnlyToolsExt: defineExtension({
 			name: "pr-flow-readonly-tools",
-			tools: [READ_TOOL, bashTool],
+			tools: [READ_TOOL, ...inspectionTools()],
 		}),
 	};
 }

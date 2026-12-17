@@ -137,7 +137,7 @@ export interface OpenDraftResult {
 }
 
 export interface GitHubGateway {
-	pushBranch(worktree: string, branch: string): Promise<void>;
+	pushBranch(worktree: string, branch: string, update?: { head: string; lease?: string }): Promise<void>;
 	getHeadSha(worktree: string): Promise<string>;
 	getDiffStat(worktree: string, baseBranch: string): Promise<string>;
 	getCommitLog(worktree: string, baseRef: string): Promise<string>;
@@ -568,7 +568,13 @@ export function createGitHubGateway(
 	}
 
 	return {
-		async pushBranch(worktree: string, branch: string): Promise<void> {
+		async pushBranch(worktree, branch, update): Promise<void> {
+			if (update) {
+				const ref = `refs/heads/${branch}`;
+				const lease = update.lease ? [`--force-with-lease=${ref}:${update.lease}`] : [];
+				await runOrThrow(exec, "git", ["push", ...lease, "origin", `${update.head}:${ref}`], { cwd: worktree });
+				return;
+			}
 			await runOrThrow(exec, "git", ["push", "-u", "origin", branch], { cwd: worktree });
 		},
 

@@ -1,3 +1,5 @@
+import { MAX_FLAKE_RERUNS_PER_SHA, publishWriter, rerunFailures } from "./executor.ts";
+import { StepDoc } from "./tools.ts";
 import { markItemsSeen } from "../feedback.ts";
 import { toCheckSnapshot } from "../checks.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -82,7 +84,6 @@ export function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
 }
 
 const INFRA_FLAKE_CONCLUSIONS = new Set<string>(["TIMED_OUT", "STARTUP_FAILURE"]);
-const MAX_FLAKE_RERUNS_PER_SHA = 2;
 const MAX_CONSECUTIVE_POLL_ERRORS = 12;
 const MAX_POLL_BACKOFF_MS = 5 * 60_000;
 export function formatErrorMessage(err: unknown): string {
@@ -324,6 +325,8 @@ export function createPRDeliveryTask(params: {
 		observed?: PrSnapshot,
 	): Promise<void> {
 		const seq = cp.seq + 1;
+		// Persisted readOnly flags are compatibility data, not authority.
+		const readOnly = !LOCAL_BUILD_STEPS.has(opts.step);
 		const admission = admitStep(input, cp, opts.step);
 		if (typeof admission === "string") {
 			return parkForAttention(taskId, input, cp, runtime, context, {
@@ -332,7 +335,7 @@ export function createPRDeliveryTask(params: {
 			});
 		}
 		// A slot wait, diagnostic agent or coordinator gate can outlive the observed permissions.
-		if (cp.prNumber && !opts.readOnly && cp.phase !== "bot_review_loop" && cp.phase !== "human_review_loop") {
+		if (cp.prNumber && !readOnly && cp.phase !== "bot_review_loop" && cp.phase !== "human_review_loop") {
 			const current = observed ?? await gateway.pollPrSnapshot(input.repo, cp.prNumber);
 			const expected = opts.step === "human_fix" ? "human_review_loop" : "bot_review_loop";
 			if (await routeLifecycle(taskId, input, cp, runtime, context, current, expected)) return;
@@ -340,9 +343,10 @@ export function createPRDeliveryTask(params: {
 			if (opts.readyPush === "conflict" && current.mergeable !== "CONFLICTING") {
 				throw new Error("Conflict permission expired; retry with current PR state");
 			}
-			if (opts.step === "human_fix" && !opts.readyPush && cp.phase === "wait_local_slot") {
-				// v1 queued Ready prompts always included the rebase instruction, even for nits.
-				opts = { ...opts, readyPush: "additive", prompt: opts.prompt.replace(/^- \*\*Merge conflicts .*$/m, "- Only additive commits and git push are permitted. Stop on conflicts.") };
+			if (!admission.watermark.lastSha) admission.watermark = { ...admission.watermark, lastSha: current.headRefOid };
+			if (cp.phase === "wait_local_slot") {
+				// v1 queued prompts instructed agents to publish directly.
+				opts = { ...opts, prompt: opts.prompt.replace(/^- \*\*Merge conflicts .*$/m, "- Stop on conflicts.") };
 			}
 		}
 		cp = admission;
@@ -350,7 +354,7 @@ export function createPRDeliveryTask(params: {
 		const controlKey = `ctl-${seq}`;
 		const requestId = `pr-flow-${input.flowId}-step-${seq}`;
 		const parsed = parseModelSpec(opts.modelSpec);
-		const toolsExt = opts.readOnly ? readOnlyToolsExt : writerToolsExt;
+		const toolsExt = readOnly ? readOnlyToolsExt : writerToolsExt;
 		const extensions: Extension[] = [toolsExt, contextExt, coordExt];
 
 		const needsLocalSlot = maxConcurrentLocalSteps > 0 && LOCAL_BUILD_STEPS.has(opts.step);
@@ -406,6 +410,7 @@ export function createPRDeliveryTask(params: {
 				const created = await tx.createConversation({
 					ownership: { kind: "task", taskId },
 				});
+				(await tx.doc(StepDoc, created.id)).repo = input.repo;
 				await configure(tx, created.id, {
 					model: toModelRef(parsed),
 					thinkingLevel: parsed.thinkingLevel,
@@ -446,13 +451,16 @@ export function createPRDeliveryTask(params: {
 			throw new Error(`Owned conversation ${convId} vanished for flow ${input.flowId}`);
 		}
 
-		const botFixHead = opts.step === "bot_fix"
-			? await gateway.getHeadSha(input.worktree).catch(() => undefined)
-			: undefined;
+		const writer = opts.step === "bot_fix" || opts.step === "human_fix" || opts.step === "revise";
+		const writerHead = writer ? await runtime.memo<string>(`head.${seq}`, context)
+			?? await runtime.memo(`head.${seq}`, await gateway.getHeadSha(input.worktree), context) : undefined;
+		const legacyGuard = writer && cp.phase === "wait_local_slot"
+			? "\nOverride legacy instructions: commit locally only. Never push, rerun jobs or write to GitHub. Use stage_pr_reply for assigned feedback."
+			: "";
 		await conv.submit(
 			{
 				type: "input",
-				content: opts.prompt,
+				content: opts.prompt + legacyGuard,
 				requestId,
 				notify: { taskId, key: signalKey },
 			},
@@ -465,7 +473,9 @@ export function createPRDeliveryTask(params: {
 			phase: "wait_agent",
 			seq,
 			waitStep: opts.step,
-			botFixHead,
+			writerHead,
+			readyPush: opts.readyPush,
+			botFixHead: opts.step === "bot_fix" ? writerHead : undefined,
 			waitModel: opts.modelSpec,
 			waitStartedAt: startedAt,
 			waitConversationId: convId as ConversationId,
@@ -770,6 +780,13 @@ export function createPRDeliveryTask(params: {
 		context: Context,
 	) => Promise<void>;
 
+
+	// A crash after a POST may have published it. Prefer inspection to sending it twice.
+	async function reserveMutation(runtime: Parameters<PhaseFn>[1], context: Context, seq: number) {
+		const key = `mutation.${seq}`;
+		if (await runtime.memo(key, context)) throw new Error("Interrupted remote update; inspect GitHub before retrying");
+		await runtime.memo(key, true, context);
+	}
 
 	async function routeLifecycle(
 		taskId: TaskId<PRDeliveryResult>, input: PRDeliveryInput, cp: PRDeliveryCheckpoint,
@@ -1217,6 +1234,11 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
+				const publish = async () => {
+					const staged = await runtime.snapshot(StepDoc, cp.waitConversationId!, context);
+					return publishWriter(gateway, task.input, cp, staged?.replies ?? [], () => reserveMutation(runtime, context, cp.seq));
+				};
+
 				if (step === "ci_triage" || step === "bot_fix") {
 					const target = "bot_review_loop";
 					const verdict = step === "ci_triage" ? parseCiTriageVerdict(answerText).verdict : parseBotFixVerdict(answerText);
@@ -1235,18 +1257,22 @@ export function createPRDeliveryTask(params: {
 						if (verdict === "UNRELATED_FLAKE" || count > MAX_FLAKE_RERUNS_PER_SHA) {
 							return parkFailure(task, next, runtime, context, target, `Unrelated CI flake on #${cp.prNumber}: ${summary}`);
 						}
-						next.watermark = { ...cp.watermark, seenFailedSha: undefined, flakeRerunSha: sha, flakeRerunCount: count };
+						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber!);
+						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, target)) return;
+						await reserveMutation(runtime, context, cp.seq);
+						next.watermark = await rerunFailures(gateway, task.input, cp, current);
 						if (step === "bot_fix") next.botFixRound = Math.max(0, cp.botFixRound - 1);
 						return sleepAfterStep(task, next, runtime, context, task.input.pollActiveMs, `re-ran flaky CI job (${count}/${MAX_FLAKE_RERUNS_PER_SHA})`);
 					}
 					if (verdict === "CODE_FIX_NEEDED") {
 						const round = cp.botFixRound + 1;
-						return startAgentStep(task.id, task.input, { ...next, phase: "wait_agent" }, runtime, context, {
+						return startAgentStep(task.id, task.input, { ...next, pendingCiChecks: cp.pendingCiChecks, phase: "wait_agent" }, runtime, context, {
 							step: "bot_fix", modelSpec: task.input.models.fix, readOnly: false, returnPhase: target,
 							prompt: buildBotFixPrompt({ input: task.input, prNumber: cp.prNumber!, failedChecks: cp.pendingCiChecks ?? [], botFeedback: [], round, triageDiagnosis: summary }),
 							statusLine: `fixing CI on Draft PR #${cp.prNumber} (round ${round})`,
 						});
 					}
+					next.watermark = await publish();
 					const headAfter = await gateway.getHeadSha(task.input.worktree).catch(() => undefined);
 					if (headAfter && headAfter === cp.botFixHead) {
 						return sleepAfterStep(task, acknowledge(next), runtime, context, Math.min(20_000, task.input.pollActiveMs), "waiting for GitHub checks to reflect PR update");
@@ -1256,6 +1282,7 @@ export function createPRDeliveryTask(params: {
 				}
 
 				if (step === "revise" || step === "human_fix") {
+					baseNext.watermark = await publish();
 					const next = stripUndefined<PRDeliveryCheckpoint>({ ...acknowledge(baseNext), phase: fallbackPhase, lastSummary: answerText.slice(0, 16_000) });
 					if (step === "human_fix" && cp.watermark.seenFailedSha === cp.watermark.lastSha && cp.watermark.lastSha) {
 						return sleepAfterStep(task, next, runtime, context, Math.min(20_000, task.input.pollActiveMs), "waiting for Ready PR checks");
@@ -1438,41 +1465,11 @@ export function createPRDeliveryTask(params: {
 					gateway.rerunFailedJobs
 				) {
 					const prevInfraCount = wm.flakeRerunSha === snapshot.headRefOid ? (wm.flakeRerunCount ?? 0) : 0;
-					const runIds = Array.from(
-						new Set(checks.failedChecks.map((c) => extractWorkflowRunId(c.url)).filter((id): id is string => Boolean(id))),
-					);
-					if (prevInfraCount < 1 && runIds.length > 0) {
-						let triggered = 0;
-						for (const runId of runIds.slice(0, 2)) {
-							if (await gateway.rerunFailedJobs(task.input.repo, runId)) triggered++;
-						}
-						if (triggered > 0) {
-							const nextSeq = cp.seq + 1;
-							const nextCtl = `ctl-${nextSeq}`;
-							const nextWm = stripUndefined<BotWatermark>({
-								...wm,
-								flakeRerunSha: snapshot.headRefOid,
-								flakeRerunCount: prevInfraCount + 1,
-							});
-							await runtime.commit(async (tx) => {
-								const ledger = await tx.doc(FlowLedgerDoc);
-								upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-									phase: "bot_review_loop",
-									prNumber: snapshot.number,
-									prUrl: snapshot.url,
-									statusLine: `auto-restarted timed-out CI run (${triggered}) → CI`,
-									controlKey: nextCtl,
-								});
-								return {
-									status: "sleeping",
-									until: runtime.now() + task.input.pollActiveMs,
-									signals: [ControlSignal.key(nextCtl)],
-									checkpoint: { ...activeCp, seq: nextSeq, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: nextWm },
-								};
-							}, context);
-							notify();
-							return;
-						}
+					if (!prevInfraCount && checks.failedChecks.some(c => extractWorkflowRunId(c.url))) {
+						await reserveMutation(runtime, context, cp.seq);
+						const watermark = await rerunFailures(gateway, task.input, { ...activeCp, watermark: wm, pendingCiChecks: checks.failedChecks }, snapshot);
+						return sleepAfterStep(task, { ...activeCp, watermark, prNodeId: snapshot.id, prUrl: snapshot.url }, runtime, context,
+							task.input.pollActiveMs, "auto-restarted timed-out CI run → CI");
 					}
 				}
 
@@ -1520,6 +1517,7 @@ export function createPRDeliveryTask(params: {
 						prNodeId: snapshot.id,
 						prUrl: snapshot.url,
 						pendingFeedback: botFeedback,
+						pendingCiChecks: hasNewCiFailure ? checks.failedChecks : undefined,
 						watermark: wm,
 					};
 
@@ -2008,6 +2006,7 @@ export function createPRDeliveryTask(params: {
 					if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "human_review_loop")) return;
 					const primary = feedback[0]!;
 					const body = cp.pendingDraftReply!;
+					await reserveMutation(runtime, context, cp.seq);
 					const nodeId = primary.kind === "review_thread"
 						? await gateway.replyToReviewComment(task.input.repo, cp.prNumber, primary.commentId!, body)
 						: await gateway.replyToIssueComment(task.input.repo, cp.prNumber, body);
