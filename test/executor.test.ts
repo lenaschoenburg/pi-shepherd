@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import { createFlowToolExtensions } from "../src/flow/engine.ts";
 import { publishWriter, rerunFailures } from "../src/flow/executor.ts";
+import { HostLocalSlots } from "../src/flow/local-slots.ts";
+import { captureProcessIdentity, isProcessIdentityAlive } from "../src/process-id.ts";
 import { createGitHubGateway, type PrSnapshot } from "../src/flow/github.ts";
 import { readyPlan } from "../src/flow/policy.ts";
 import { inspectionTools } from "../src/flow/tools.ts";
@@ -167,4 +173,148 @@ test("readyPlan silently absorbs self-authored top-level PR comments without tri
 	const plan = readyPlan(snap, cp, input, []);
 	assert.equal(plan.kind, "sleep");
 	assert.ok(plan.watermark.seenIssueCommentIds.includes("IC_self_reply"));
+});
+
+test("publishWriter authorizes conflict rebase after stacked PR retargets to main, and still blocks mid-flight drift", async () => {
+	const { gateway, input, cp, snapshot, calls } = setup();
+	input.baseBranch = "feat/parent-stack";
+	cp.baseBranch = "main";
+	cp.readyPush = "conflict";
+	snapshot.baseRefName = "main";
+	snapshot.mergeable = "CONFLICTING";
+
+	await publishWriter(gateway, input, cp, [], async () => {});
+	assert.equal(calls.length, 1);
+	assert.deepEqual(calls[0], ["git", "push", "--force-with-lease=refs/heads/feature:old", "origin", "new:refs/heads/feature"]);
+
+	// Mid-flight base drift while writer was running must still fail closed
+	snapshot.baseRefName = "release/8.9";
+	await assert.rejects(publishWriter(gateway, input, cp, [], async () => {}), /Ready rebase/);
+});
+
+test("HostLocalSlots enforces host-wide build cap across processes, reaps dead PIDs, and releases cleanly", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-slots-"));
+	const alive = new Set<number>([1001, 1002]);
+	const isPidAlive = (pid: number) => alive.has(pid);
+	const procA = new HostLocalSlots({ dir, pid: 1001, isPidAlive });
+	const procB = new HostLocalSlots({ dir, pid: 1002, isPidAlive });
+
+	try {
+		assert.deepEqual(
+			procA.tryAcquire({ flowId: "flow-a", prNumber: 73684, projectRoot: "/p/a", step: "implement", limit: 1 }),
+			{ acquired: true, slot: 0 },
+		);
+		// Idempotent re-acquire for same process + flow
+		assert.deepEqual(
+			procA.tryAcquire({ flowId: "flow-a", prNumber: 73684, projectRoot: "/p/a", step: "implement", limit: 1 }),
+			{ acquired: true, slot: 0 },
+		);
+		// Second process on the same host is blocked while cap = 1
+		const blocked = procB.tryAcquire({ flowId: "flow-b", prNumber: 73941, projectRoot: "/p/b", step: "bot_fix", limit: 1 });
+		assert.equal(blocked.acquired, false);
+		if (!blocked.acquired) {
+			assert.equal(blocked.holders.length, 1);
+			assert.equal(blocked.holders[0]!.prNumber, 73684);
+		}
+		// Release frees slot immediately for process B
+		procA.release("flow-a");
+		assert.deepEqual(
+			procB.tryAcquire({ flowId: "flow-b", prNumber: 73941, projectRoot: "/p/b", step: "bot_fix", limit: 1 }),
+			{ acquired: true, slot: 0 },
+		);
+		// Crash of process B is automatically reaped when process A tries to acquire
+		alive.delete(1002);
+		assert.deepEqual(
+			procA.tryAcquire({ flowId: "flow-a2", prNumber: 73685, projectRoot: "/p/a", step: "simplify", limit: 1 }),
+			{ acquired: true, slot: 0 },
+		);
+		// Stale local flow in the same process is also reaped when ledger marks it inactive
+		assert.deepEqual(
+			procA.tryAcquire({
+				flowId: "flow-a3",
+				prNumber: 73686,
+				projectRoot: "/p/a",
+				step: "implement",
+				limit: 1,
+				isLocalFlowActive: (id) => id !== "flow-a2",
+			}),
+			{ acquired: true, slot: 0 },
+		);
+	} finally {
+		procA.dispose();
+		procB.dispose();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("HostLocalSlots enforces cap under real simultaneous multiprocess contention and rejects recycled PID identities", async () => {
+	// 1. Process identity rejects bootId / startTicks mismatch even for a live PID
+	const self = captureProcessIdentity();
+	assert.equal(isProcessIdentityAlive(self), true);
+	if (self.bootId) {
+		assert.equal(isProcessIdentityAlive({ ...self, bootId: "00000000-0000-0000-0000-000000000000" }), false);
+	}
+	if (self.startTicks) {
+		assert.equal(isProcessIdentityAlive({ ...self, startTicks: "99999999999999" }), false);
+	}
+
+	// 2. Plant a stale dead-PID mutex (aged 10s) and spawn 6 simultaneous OS processes contending for limit=2
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-slots-mp-"));
+	const mutexDir = path.join(dir, ".mutex");
+	fs.mkdirSync(mutexDir, { recursive: true });
+	fs.writeFileSync(path.join(mutexDir, "owner.json"), JSON.stringify({ pid: 999_999, bootId: "dead-boot", acquiredAt: 1 }));
+	const oldDate = new Date(Date.now() - 10_000);
+	fs.utimesSync(mutexDir, oldDate, oldDate);
+	const logPath = path.join(dir, "events.log");
+	const moduleUrl = new URL("../src/flow/local-slots.ts", import.meta.url).href;
+	const workerCode = `
+		import fs from "node:fs";
+		import { HostLocalSlots } from ${JSON.stringify(moduleUrl)};
+		const dir = process.argv[1];
+		const logPath = process.argv[2];
+		const workerId = process.argv[3];
+		const slots = new HostLocalSlots({ dir });
+		for (let i = 0; i < 4; i++) {
+			const flowId = workerId + "-" + i;
+			while (true) {
+				const res = slots.tryAcquire({ flowId, projectRoot: dir, step: "implement", limit: 2 });
+				if (res.acquired) break;
+				await new Promise((r) => setTimeout(r, 8));
+			}
+			fs.appendFileSync(logPath, "+ " + flowId + "\\n");
+			await new Promise((r) => setTimeout(r, 20));
+			fs.appendFileSync(logPath, "- " + flowId + "\\n");
+			slots.release(flowId);
+		}
+		slots.dispose();
+	`;
+	try {
+		await Promise.all(
+			Array.from({ length: 6 }, (_, i) => new Promise<void>((resolve, reject) => {
+				const child = spawn(process.execPath, ["--input-type=module", "-e", workerCode, dir, logPath, `w${i}`], {
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+				let stderr = "";
+				child.stderr.on("data", (d) => { stderr += String(d); });
+				child.on("error", reject);
+				child.on("exit", (code) => {
+					if (code === 0) resolve();
+					else reject(new Error(`worker ${i} exited ${code}: ${stderr}`));
+				});
+			})),
+		);
+		const lines = fs.readFileSync(logPath, "utf8").trim().split("\n");
+		assert.equal(lines.length, 48);
+		let active = 0;
+		let peak = 0;
+		for (const line of lines) {
+			active += line.startsWith("+") ? 1 : -1;
+			if (active > peak) peak = active;
+			assert.ok(active >= 0 && active <= 2, `Observed illegal concurrency ${active}`);
+		}
+		assert.equal(peak, 2);
+		assert.equal(active, 0);
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -342,6 +342,8 @@ export type PRDeliveryCheckpoint = {
 	prNumber?: number;
 	prUrl?: string;
 	prNodeId?: string;
+	/** Live base branch observed from GitHub (updates when a stacked PR is retargeted after its parent merges). */
+	baseBranch?: string;
 	reviewRound: number;
 	botFixRound: number;
 	/** Number of bot-review fix rounds completed in `bot_review_loop` (capped by `maxBotReviewRounds`, default 2). */

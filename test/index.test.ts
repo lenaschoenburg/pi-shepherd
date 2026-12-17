@@ -18,6 +18,7 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 	fs.writeFileSync(path.join(paths.dir, "host.json"), JSON.stringify({ sentinel: { url: "http://sentinel", autoNapIdleMin: 1 } }));
 	const events = new Map<string, (event: object, ctx: object) => unknown>();
 	const entries: string[] = [];
+	const sent: unknown[] = [];
 	const ctx: Record<string, unknown> = {
 		cwd, hasUI: false, isIdle: () => true, hasPendingMessages: () => false,
 		sessionManager: {
@@ -35,6 +36,7 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 		on(name: string, fn: (event: object, ctx: object) => unknown) { events.set(name, fn); },
 		registerTool(value: Tool) { tool = value; },
 		appendEntry(type: string) { entries.push(type); },
+		sendMessage(msg: unknown) { sent.push(msg); },
 		registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
 	};
 	shepherdExtension(pi as unknown as Parameters<typeof shepherdExtension>[0]);
@@ -43,7 +45,7 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 		await emit("session_shutdown");
 		fs.rmSync(cwd, { recursive: true, force: true });
 	});
-	return { cwd, paths, entries, ctx, emit, tool, execute: (params: object) => tool.execute("test", params, undefined, undefined, ctx) };
+	return { cwd, paths, entries, sent, ctx, emit, tool, execute: (params: object) => tool.execute("test", params, undefined, undefined, ctx) };
 }
 
 const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
@@ -135,11 +137,75 @@ for (const blocker of ["agent", "sibling", "none"]) test(`armed auto-nap recheck
 	mono += 120_000;
 	if (blocker === "agent") pi.emit("agent_start");
 	if (blocker === "sibling") {
-		fs.writeFileSync(path.join(pi.paths.dir, "other.flows.lock"), JSON.stringify({ pid: process.pid }));
+		fs.mkdirSync(path.join(pi.paths.dir, "sessions"), { recursive: true });
+		fs.writeFileSync(
+			path.join(pi.paths.dir, "sessions", `${process.ppid}.json`),
+			JSON.stringify({ pid: process.ppid, protocolVersion: 2, startedAt: 1, projectLabel: "flowcontrol", armed: true, busy: false, workingFlows: 1, openBacklog: 0, lastActivityMs: wall }),
+		);
 	}
 	for (const release of probes) release();
 	await flush();
 	assert.equal(post.mock.callCount(), blocker === "none" ? 1 : 0);
+});
+
+test("multi-session auto-nap unions sibling watched PRs instead of deadlocking", async t => {
+	let wall = Date.now(), mono = performance.now();
+	t.mock.method(Date, "now", () => wall);
+	t.mock.method(performance, "now", () => mono);
+	const posted: Array<Record<string, unknown>> = [];
+	t.mock.method(globalThis, "fetch", async (_url: unknown, init?: { body?: string }) => {
+		posted.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+		return Response.json({ ok: true });
+	});
+	let firstProbes = 0;
+	let releaseFirst!: () => void;
+	const firstGate = new Promise<void>(r => { releaseFirst = r; });
+	const pi = session(t, async cmd => {
+		assert.equal(cmd, "ps");
+		firstProbes++;
+		if (firstProbes <= 2) await firstGate;
+		return ok("? pi");
+	}, true);
+
+	// Register a live sibling session (e.g. rocksdb alongside Coordinator)
+	const { PreNapCompactPeer } = await import("../src/sentinel/pre-nap-compact.ts");
+	const peer = new PreNapCompactPeer({
+		baseDir: pi.paths.dir,
+		pid: process.ppid,
+		onCompactRequest: async () => ({ status: "skipped" }),
+		getNapContribution: () => ({
+			repo: "camunda/camunda",
+			viewerLogin: "lena",
+			watchedPrs: {
+				"camunda/camunda#73855": {
+					repo: "camunda/camunda", number: 73855, title: "RocksDB PR", url: "https://github.com/camunda/camunda/pull/73855",
+					headRefName: "rocksdb", baseRefName: "main", isDraft: false, checkState: "green", addedAt: 1,
+				},
+			},
+			flowPrs: [],
+			ignoreChecks: [{ namePrefix: "utils-get-snapshot-docker-tag" }],
+			botLogins: ["camunda-bot"],
+		}),
+		isBusy: () => false,
+	});
+	// Keep sibling unarmed so `process.pid` is guaranteed leader regardless of ppid vs pid ordering
+	peer.start({ projectLabel: "rocksdb", armed: false, busy: false, workingFlows: 0, openBacklog: 0, lastActivityMs: wall });
+	try {
+		pi.emit("session_start");
+		for (let i = 0; i < 100 && firstProbes < 2; i++) await flush();
+		wall += 120_000;
+		mono += 120_000;
+		releaseFirst();
+		for (let i = 0; i < 40 && posted.length === 0; i++) {
+			await new Promise(r => setTimeout(r, 10));
+		}
+		assert.equal(posted.length, 1);
+		const body = posted[0] as { watchedPrs: Record<string, unknown>; botLogins?: string[] };
+		assert.ok(body.watchedPrs["camunda/camunda#73855"]);
+		assert.deepEqual(body.botLogins, ["camunda-bot"]);
+	} finally {
+		peer.stop();
+	}
 });
 
 test("auto-nap compacts session >= 30% before POST /nap without resetting idle sequence", async t => {
@@ -181,4 +247,37 @@ test("auto-nap compacts session >= 30% before POST /nap without resetting idle s
 	}
 	assert.equal(post.mock.callCount(), 1);
 	assert.deepEqual(order, ["compact_start", "compact_done", "post_nap"]);
+});
+
+test("armed watch-only session (0 flows, no .flows.lock) still dispatches passive PR events", async t => {
+	const pi = session(t, async () => ok("? pi"), true);
+	const store = createEmptyStore(pi.cwd, "org/repo");
+	store.items.push({
+		id: 1,
+		repo: "org/repo",
+		prNumber: 73855,
+		prTitle: "RocksDB PR",
+		prUrl: "https://github.com/org/repo/pull/73855",
+		headRefName: "feat/rocksdb",
+		baseRefName: "main",
+		headSha: "abc1234",
+		kind: "pr_comment",
+		actorKind: "human",
+		actorLogin: "alice",
+		summary: "nit: rename variable",
+		details: { issueCommentBody: "Please rename foo -> bar" },
+		status: "open",
+		createdAt: Date.now(),
+		updatedAt: Date.now(),
+	});
+	saveStore(store);
+
+	pi.emit("session_start");
+	// Trigger agent_settled to invoke tryDispatchNext
+	pi.emit("agent_settled");
+	await new Promise((r) => setTimeout(r, 40));
+	// Watch-only project should NOT hold a .flows.lock
+	assert.equal(fs.existsSync(pi.paths.lockPath), false);
+	// Yet passive PR event MUST still dispatch when armed
+	assert.equal(pi.sent.length, 1);
 });

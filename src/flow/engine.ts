@@ -27,9 +27,10 @@ import {
 } from "@earendil-works/pi-durable/tools";
 import { obj, opt, str } from "@earendil-works/pi-schema";
 import { prKey, type CiTimingStats, type PrSummary } from "../types.ts";
-import { loadBotLogins } from "../store.ts";
+import { getStoreDir, loadBotLogins } from "../store.ts";
 import { acquirePidLock, releasePidLock } from "./config.ts";
 import { createGitHubGateway, type GitHubGateway } from "./github.ts";
+import { admitLocalSlot, HostLocalSlots } from "./local-slots.ts";
 import { inspectionTools, stageReply, StepDoc } from "./tools.ts";
 import { actionMenu, deliverAction, type ActionMenu, type Selection } from "./actions.ts";
 import { gateDecision, validateControl } from "./policy.ts";
@@ -65,8 +66,10 @@ export interface PrFlowEngineOptions {
 	shellEnv?: NodeJS.ProcessEnv;
 	/** Env variable names pre-exported from project config (surfaced to sub-agents so they skip wrapper scripts). */
 	configuredEnvKeys?: readonly string[];
-	/** Max concurrent heavy local build steps across flows in this engine (0 = unlimited). */
+	/** Max concurrent heavy local build steps across flows (host-wide when `localSlotsDir` is set; 0 = unlimited). */
 	maxConcurrentLocalSteps?: number;
+	/** Directory for host-wide PID-validated local slot locks (defaulted by `openSqlite`). */
+	localSlotsDir?: string;
 	/** Poll interval while waiting for a local build slot (defaults to 5000ms; overridable in tests). */
 	localSlotPollMs?: number;
 	/** Default bash timeout in seconds injected when a sub-agent omits `timeout` (default 900s; 0 disables). */
@@ -203,6 +206,7 @@ function createAskCoordinatorExtension(
 	notify: () => void,
 	maxConcurrentLocalSteps = 0,
 	localSlotPollMs = 5_000,
+	localSlots?: HostLocalSlots,
 ): Extension {
 	const AskParams = obj({
 		question: str({ description: "Crisp blocking question for the Coordinator." }),
@@ -245,17 +249,20 @@ function createAskCoordinatorExtension(
 						delete myFlow.pendingAttention;
 
 						if (limit > 0 && LOCAL_BUILD_STEPS.has(myFlow.phase)) {
-							const holders = Object.values(ledger.flows).filter(
-								(other) => other.flowId !== myFlow.flowId && isFlowHoldingLocalSlot(other),
-							);
-							if (holders.length >= limit) {
+							const slotRes = admitLocalSlot({
+								localSlots,
+								limit,
+								flowId: myFlow.flowId,
+								prNumber: myFlow.prNumber,
+								projectRoot: myFlow.worktree,
+								step: myFlow.phase,
+								ledgerFlows: ledger.flows,
+								isLedgerHolder: (f) => isFlowHoldingLocalSlot(f as FlowSummaryRecord),
+							});
+							if (!slotRes.acquired) {
 								slotBlocked = true;
-								const holderTags = holders
-									.map((h) => (h.prNumber ? `#${h.prNumber}` : h.flowId))
-									.slice(0, 2)
-									.join(", ");
 								myFlow.waitingForLocalSlot = true;
-								myFlow.statusLine = `reply received — queued for local build slot (busy: ${holderTags}) → ${myFlow.phase}`;
+								myFlow.statusLine = `reply received — queued for local build slot (busy: ${slotRes.holderTags}) → ${myFlow.phase}`;
 								myFlow.updatedAt = api.now();
 								return;
 							}
@@ -324,6 +331,7 @@ function createAskCoordinatorExtension(
 					createdAt: api.now(),
 				});
 			}, context);
+			localSlots?.release(flowId);
 			notify();
 
 			return {
@@ -718,22 +726,35 @@ export class PrFlowEngine {
 	readonly #deliveryTask: ReturnType<typeof createPRDeliveryTask>;
 	readonly #callbacks: EngineCallbacks;
 	readonly #lockPath?: string;
+	readonly #localSlots?: HostLocalSlots;
+	readonly #projectRoot: string;
+	readonly #maxConcurrentLocalSteps: number;
+	readonly #localSlotPollMs: number;
 	readonly #toolTracker = new ToolProgressTracker();
 	readonly #now: () => number;
+	#resumeTimer?: ReturnType<typeof setTimeout>;
 	#closed = false;
 
 	private constructor(
 		harness: Harness,
 		deliveryTask: ReturnType<typeof createPRDeliveryTask>,
 		callbacks: EngineCallbacks,
+		projectRoot: string,
 		lockPath?: string,
 		now?: () => number,
+		localSlots?: HostLocalSlots,
+		maxConcurrentLocalSteps = 0,
+		localSlotPollMs = 5_000,
 	) {
 		this.harness = harness;
 		this.#deliveryTask = deliveryTask;
 		this.#callbacks = callbacks;
+		this.#projectRoot = projectRoot;
 		this.#lockPath = lockPath;
 		this.#now = now ?? (() => Date.now());
+		this.#localSlots = localSlots;
+		this.#maxConcurrentLocalSteps = Math.max(0, maxConcurrentLocalSteps);
+		this.#localSlotPollMs = Math.max(20, localSlotPollMs);
 	}
 
 	static async open(
@@ -754,10 +775,12 @@ export class PrFlowEngine {
 			options.defaultBashTimeoutSec ?? DEFAULT_BASH_TIMEOUT_SEC,
 		);
 		const contextExt = buildContextSections(options.projectRoot, options.configuredEnvKeys);
+		const localSlots = options.localSlotsDir ? new HostLocalSlots({ dir: options.localSlotsDir }) : undefined;
 		const coordExt = createAskCoordinatorExtension(
 			notify,
 			options.maxConcurrentLocalSteps,
 			options.localSlotPollMs,
+			localSlots,
 		);
 		const deliveryTask = createPRDeliveryTask({
 			gateway,
@@ -770,6 +793,7 @@ export class PrFlowEngine {
 			onPrPolled: callbacks.onPrPolled,
 			maxConcurrentLocalSteps: options.maxConcurrentLocalSteps,
 			localSlotPollMs: options.localSlotPollMs,
+			localSlots,
 		});
 		const workflowExt = defineExtension({
 			name: "pr-flow-workflow",
@@ -825,12 +849,22 @@ export class PrFlowEngine {
 		);
 
 		await harness.root(BACKGROUND_CONTEXT);
-		const engine = new PrFlowEngine(harness, deliveryTask, callbacks, options.lockPath, options.now);
+		const engine = new PrFlowEngine(
+			harness,
+			deliveryTask,
+			callbacks,
+			options.projectRoot,
+			options.lockPath,
+			options.now,
+			localSlots,
+			options.maxConcurrentLocalSteps ?? 0,
+			options.localSlotPollMs ?? 5_000,
+		);
 		engineRef = engine;
 		await engine.reconcileFaultedFlows();
 
 		if (options.startScheduling) {
-			harness.resume();
+			await engine.#resumeRespectingHostSlots();
 		}
 		return engine;
 	}
@@ -845,6 +879,7 @@ export class PrFlowEngine {
 		shellEnv?: NodeJS.ProcessEnv;
 		configuredEnvKeys?: readonly string[];
 		maxConcurrentLocalSteps?: number;
+		localSlotsDir?: string;
 		localSlotPollMs?: number;
 		defaultBashTimeoutSec?: number;
 		startScheduling?: boolean;
@@ -865,6 +900,7 @@ export class PrFlowEngine {
 				...(params.maxConcurrentLocalSteps !== undefined
 					? { maxConcurrentLocalSteps: params.maxConcurrentLocalSteps }
 					: {}),
+				localSlotsDir: params.localSlotsDir ?? path.join(getStoreDir(), "local-slots"),
 				...(params.localSlotPollMs !== undefined ? { localSlotPollMs: params.localSlotPollMs } : {}),
 				...(params.defaultBashTimeoutSec !== undefined
 					? { defaultBashTimeoutSec: params.defaultBashTimeoutSec }
@@ -877,8 +913,48 @@ export class PrFlowEngine {
 		}
 	}
 
-	resumeScheduling(): void {
+	/**
+	 * Gate SQLite harness resume on host-wide build slot capacity whenever the reopened ledger
+	 * contains already-running heavy conversations, so reopening cannot exceed `maxConcurrentLocalSteps`.
+	 */
+	async #resumeRespectingHostSlots(): Promise<void> {
+		if (this.#closed) return;
+		if (this.#resumeTimer) {
+			clearTimeout(this.#resumeTimer);
+			this.#resumeTimer = undefined;
+		}
+		if (this.#localSlots && this.#maxConcurrentLocalSteps > 0) {
+			const ledger = await this.snapshotLedger();
+			const heavy = Object.values(ledger.flows).filter(isFlowHoldingLocalSlot);
+			if (heavy.length > 0) {
+				const acquiredIds: string[] = [];
+				for (const flow of heavy) {
+					const res = this.#localSlots.tryAcquire({
+						flowId: flow.flowId,
+						prNumber: flow.prNumber,
+						projectRoot: this.#projectRoot,
+						step: flow.phase,
+						limit: this.#maxConcurrentLocalSteps,
+						isLocalFlowActive: (id) => Boolean(ledger.flows[id] && isFlowHoldingLocalSlot(ledger.flows[id]!)),
+					});
+					if (!res.acquired) {
+						for (const id of acquiredIds) this.#localSlots.release(id);
+						this.#resumeTimer = setTimeout(() => {
+							this.#resumeTimer = undefined;
+							void this.#resumeRespectingHostSlots();
+						}, this.#localSlotPollMs);
+						this.#resumeTimer.unref?.();
+						return;
+					}
+					acquiredIds.push(flow.flowId);
+				}
+			}
+		}
 		if (!this.#closed) this.harness.resume();
+	}
+
+	resumeScheduling(): void {
+		if (!this.#closed) void this.#resumeRespectingHostSlots();
 	}
 
 	/**
@@ -968,6 +1044,9 @@ export class PrFlowEngine {
 			}
 		}, BACKGROUND_CONTEXT);
 
+		for (const item of dead) {
+			this.#localSlots?.release(item.flow.flowId);
+		}
 		this.#callbacks.onLedgerUpdated?.(await this.snapshotLedger());
 		return dead.length;
 	}
@@ -1083,6 +1162,8 @@ export class PrFlowEngine {
 
 		if (params.command === "abort") {
 			const res = await this.harness.abortTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
+			await this.reconcileFaultedFlows("aborted by user");
+			this.#localSlots?.release(flow.flowId);
 			return `Abort requested (${res})`;
 		}
 
@@ -1269,9 +1350,14 @@ export class PrFlowEngine {
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
+		if (this.#resumeTimer) {
+			clearTimeout(this.#resumeTimer);
+			this.#resumeTimer = undefined;
+		}
 		try {
 			await this.harness.close(BACKGROUND_CONTEXT);
 		} finally {
+			this.#localSlots?.dispose();
 			if (this.#lockPath) releasePidLock(this.#lockPath);
 		}
 	}

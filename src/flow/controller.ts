@@ -33,6 +33,7 @@ import {
 	applyFlowOverrides,
 	loadProjectFlowConfig,
 	isSoleFlowRunner,
+	hasExistingFlowStore,
 	hasLiveRunner,
 	migrateLegacyFlowStoreIfNeeded,
 	resolveProjectRoot,
@@ -679,6 +680,16 @@ export class FlowController {
 		return this.#armed && !!this.#engine;
 	}
 
+	/** True when this armed session owns passive PR dispatch and auto-nap leadership eligibility for this project. */
+	get canDispatchWatch(): boolean {
+		return this.#armed && !this.managedElsewhere;
+	}
+
+	/** True when this session is armed and not shadowing another session's runner for the same project. */
+	get canLeadAutoNap(): boolean {
+		return this.#armed && !this.managedElsewhere;
+	}
+
 	get ownsAutoNap(): boolean {
 		return this.ownsRunner && isSoleFlowRunner(this.#projectRoot);
 	}
@@ -690,7 +701,9 @@ export class FlowController {
 	async setRunnerArmed(ctx: ExtensionContext, next: boolean): Promise<void> {
 		this.#ctx = ctx;
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
-		if (next) await this.#ensureOpen(ctx, true);
+		if (next) {
+			await this.#openIfActiveFlows(ctx, true);
+		}
 		this.#persistArmed(next);
 		if (!next) await this.#closeEngine();
 	}
@@ -710,7 +723,7 @@ export class FlowController {
 		const flowId = requestedId ?? ids[0] ?? this.#pickDefaultFlowId(ledger);
 		if (!flowId || !ledger.flows[flowId]) {
 			ctx.ui.notify(requestedId ? `Unknown flow "${requestedId}"` : "No active or recent flows to watch.", "warning");
-			if (!hadEngine && !this.#armed) await this.#closeEngine();
+			if (!hadEngine && (!this.#armed || this.#canCloseIdleEngine())) await this.#closeEngine();
 			return;
 		}
 		if (ctx.hasUI) {
@@ -744,7 +757,7 @@ export class FlowController {
 				}
 				return current;
 			} finally {
-				if (!hadEngine && !this.#armed) await this.#closeEngine();
+				if (!hadEngine && (!this.#armed || this.#canCloseIdleEngine())) await this.#closeEngine();
 			}
 		} else {
 			const [live, transcript] = await Promise.all([
@@ -753,7 +766,7 @@ export class FlowController {
 			]);
 			ctx.ui.notify(formatSingleFlowDetail(ledger.flows[flowId]!, transcript, live), "info");
 		}
-		if (!hadEngine && !this.#armed) await this.#closeEngine();
+		if (!hadEngine && (!this.#armed || this.#canCloseIdleEngine())) await this.#closeEngine();
 	}
 
 	/** Handle human-facing flow subcommands on `/shepherd`. Returns true if handled. */
@@ -782,7 +795,7 @@ export class FlowController {
 
 		if (this.#armed) {
 			try {
-				await this.#ensureOpen(ctx, true);
+				await this.#openIfActiveFlows(ctx, true);
 			} catch (err) {
 				this.#armed = false;
 				if (ctx.hasUI) {
@@ -944,7 +957,10 @@ export class FlowController {
 		}
 
 		const next = await this.#engine.takeNextUndeliveredNotification();
-		if (!next) return;
+		if (!next) {
+			if (this.#canCloseIdleEngine()) await this.#closeEngine();
+			return;
+		}
 
 		this.#hooks.reserveWake(this.#ctx);
 		this.#agentBusy = true;
@@ -997,6 +1013,32 @@ export class FlowController {
 			} else if (f.prNumber === undefined && !this.#knownPrsByFlow.has(f.flowId)) {
 				this.#knownPrsByFlow.set(f.flowId, -1);
 			}
+		}
+	}
+
+	#canCloseIdleEngine(): boolean {
+		const hasActive = Object.values(this.#ledger.flows).some((f) => !TERMINAL_PHASES.has(f.phase));
+		const hasUndelivered = this.#ledger.pendingNotifications.some((n) => n.deliveredAt === undefined);
+		return !hasActive && !hasUndelivered;
+	}
+
+	/**
+	 * Lazily open the SQLite flow engine only when this project has an existing flow DB
+	 * with active (non-terminal) flows or undelivered notifications. Watch-only projects
+	 * release `.flows.lock` immediately while staying armed for passive PR polling and
+	 * on-demand `action: "start"`.
+	 */
+	async #openIfActiveFlows(ctx: ExtensionContext, startScheduling: boolean): Promise<void> {
+		this.#ctx = ctx;
+		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		if (this.#engine) {
+			if (startScheduling) this.#engine.resumeScheduling();
+			return;
+		}
+		if (!hasExistingFlowStore(this.#projectRoot)) return;
+		await this.#ensureOpen(ctx, startScheduling);
+		if (this.#canCloseIdleEngine()) {
+			await this.#closeEngine();
 		}
 	}
 
@@ -1193,7 +1235,7 @@ export class FlowController {
 						details: { armed: this.#armed, count: Object.keys(ledger.flows).length },
 					};
 				} finally {
-					if (!this.#armed) await this.#closeEngine();
+					if (!this.#armed || this.#canCloseIdleEngine()) await this.#closeEngine();
 				}
 			}
 			await this.#engine.reconcileFaultedFlows();

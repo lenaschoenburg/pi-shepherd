@@ -7,7 +7,15 @@ import { setImmediate as flush } from "node:timers/promises";
 import { createInitialWatermark } from "../src/diff.ts";
 import type { ExecFn } from "../src/github.ts";
 import { checkLocalSafetyForNap, computeAutoNapWakeAtMs, evaluateIdleNap, getLatestUserPtyInputAtMs, isActiveFlowWorking, isZellijTransportPty, loadSentinelHostConfig } from "../src/sentinel/client.ts";
-import { compactContextIfNeeded, DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS, PreNapCompactPeer } from "../src/sentinel/pre-nap-compact.ts";
+import {
+	compactContextIfNeeded,
+	DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS,
+	evaluateHostAutoNap,
+	mergeNapContributions,
+	PreNapCompactPeer,
+	SESSION_PROTOCOL_VERSION,
+	type SessionNapContribution,
+} from "../src/sentinel/pre-nap-compact.ts";
 import { MetadataGcpClient, type GcpClient } from "../src/sentinel/gcp.ts";
 import { SentinelDaemon } from "../src/sentinel/server.ts";
 import { parseWakeAtMs, type GcpVmStatus, type NapRequest, type SleepMode } from "../src/sentinel/types.ts";
@@ -830,14 +838,15 @@ test("PreNapCompactPeer coordinates parallel compaction across sibling Pi sessio
 		peerBusy.start();
 
 		const summary = await coordinator.requestPeerCompactions(30, { timeoutMs: 3_000, pollMs: 15 });
-		assert.deepEqual(summary, {
-			peers: 3,
-			compacted: 1,
-			skipped: 1,
-			busy: 1,
-			errors: 0,
-			timedOut: 0,
-		});
+		assert.equal(summary.peers, 3);
+		assert.equal(summary.compacted, 1);
+		assert.equal(summary.skipped, 1);
+		assert.equal(summary.busy, 1);
+		assert.equal(summary.errors, 0);
+		assert.equal(summary.timedOut, 0);
+		assert.equal(summary.incompatible, 0);
+		assert.deepEqual([...summary.ackedPids].sort((a, b) => a - b), [1002, 1003, 1004]);
+		assert.equal(summary.contributions.length, 3);
 		const retry = await coordinator.requestPeerCompactions(30, { timeoutMs: 3_000, pollMs: 15 });
 		assert.equal(retry.busy, 1);
 		assert.equal(retry.compacted, 0);
@@ -850,6 +859,301 @@ test("PreNapCompactPeer coordinates parallel compaction across sibling Pi sessio
 		peerCompact.stop();
 		peerSkip.stop();
 		peerBusy.stop();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("evaluateHostAutoNap elects lowest armed PID, propagates newest activity, and blocks on busy or legacy siblings", () => {
+	const v = SESSION_PROTOCOL_VERSION;
+	const sessions = [
+		{ pid: 100, protocolVersion: v, startedAt: 1, projectLabel: "Coordinator", armed: true, busy: false, workingFlows: 0, openBacklog: 0, lastActivityMs: 1_000 },
+		{ pid: 200, protocolVersion: v, startedAt: 2, projectLabel: "rocksdb", armed: true, busy: false, workingFlows: 0, openBacklog: 0, lastActivityMs: 5_000 },
+		{ pid: 300, protocolVersion: v, startedAt: 3, projectLabel: "scratch", armed: false, busy: false, workingFlows: 0, openBacklog: 0, lastActivityMs: 3_000 },
+	];
+	assert.deepEqual(evaluateHostAutoNap(sessions, 100), { role: "leader", latestActivityMs: 5_000, peerCount: 2 });
+	assert.deepEqual(evaluateHostAutoNap(sessions, 200), {
+		role: "follower",
+		leaderPid: 100,
+		leaderLabel: "Coordinator",
+		latestActivityMs: 5_000,
+		peerCount: 2,
+	});
+	// Sibling running a local flow blocks leader cleanly
+	const withWorking = sessions.map((s) => (s.pid === 200 ? { ...s, workingFlows: 2 } : s));
+	assert.deepEqual(evaluateHostAutoNap(withWorking, 100), {
+		role: "blocked",
+		blocker: "rocksdb (2 active flows)",
+		latestActivityMs: 5_000,
+		peerCount: 2,
+	});
+	// Idle unarmed sibling becoming mid-turn also blocks leader
+	const withBusyScratch = sessions.map((s) => (s.pid === 300 ? { ...s, busy: true } : s));
+	assert.deepEqual(evaluateHostAutoNap(withBusyScratch, 100), {
+		role: "blocked",
+		blocker: "scratch (active session)",
+		latestActivityMs: 5_000,
+		peerCount: 2,
+	});
+	// Pre-upgrade legacy session (missing protocolVersion) must block auto-nap (rolling upgrade safety!)
+	const withLegacy = [
+		sessions[0]!,
+		{ pid: 250, startedAt: 2 },
+	];
+	assert.equal(evaluateHostAutoNap(withLegacy, 100).role, "blocked");
+});
+
+test("PreNapCompactPeer collects sibling napContributions even with threshold=0 and merges multi-repo settings", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-prenap-union-"));
+	const alive = new Set<number>([1001, 1002]);
+	const isPidAlive = (pid: number) => alive.has(pid);
+
+	const selfContribution: SessionNapContribution = {
+		repo: "camunda/camunda",
+		viewerLogin: "lena",
+		watchedPrs: {
+			"camunda/camunda#73684": {
+				repo: "camunda/camunda", number: 73684, title: "PR A", url: "https://github.com/camunda/camunda/pull/73684",
+				headRefName: "a", baseRefName: "main", isDraft: false, checkState: "green", addedAt: 1,
+			},
+		},
+		flowPrs: [{ repo: "camunda/camunda", number: 73684, pendingCi: false, headSha: "sha-a" }],
+		ignoreChecks: [{ namePrefix: "license/snyk" }],
+		botLogins: ["camunda-bot"],
+	};
+	const siblingContribution: SessionNapContribution = {
+		repo: "org/other",
+		viewerLogin: "lena",
+		watchedPrs: {
+			"org/other#42": {
+				repo: "org/other", number: 42, title: "PR B", url: "https://github.com/org/other/pull/42",
+				headRefName: "b", baseRefName: "main", isDraft: false, checkState: "pending", lastRollupPending: true, addedAt: 2,
+			},
+		},
+		flowPrs: [{ repo: "camunda/camunda", number: 73684, pendingCi: true }],
+		ignoreChecks: [{ namePrefix: "other/noisy" }],
+		botLogins: ["other-bot"],
+	};
+
+	const leader = new PreNapCompactPeer({
+		baseDir: dir,
+		pid: 1001,
+		isPidAlive,
+		onCompactRequest: async () => ({ status: "skipped" }),
+		getNapContribution: () => selfContribution,
+	});
+	const peer = new PreNapCompactPeer({
+		baseDir: dir,
+		pid: 1002,
+		isPidAlive,
+		onCompactRequest: async () => { throw new Error("should not compact when threshold=0"); },
+		getNapContribution: () => siblingContribution,
+		isBusy: () => false,
+	});
+
+	try {
+		leader.start();
+		peer.start();
+		const summary = await leader.requestPeerCompactions(0, { timeoutMs: 3_000, pollMs: 15 });
+		assert.equal(summary.peers, 1);
+		assert.equal(summary.skipped, 1);
+		assert.equal(summary.contributions.length, 1);
+
+		// A legacy v1 request (missing protocolVersion) is rejected as "busy" by a v2 peer
+		const legacyId = `legacy-${Date.now()}`;
+		const legacyReq = path.join(dir, "pre-nap", `req-${legacyId}.json`);
+		const legacyAck = path.join(dir, "pre-nap", `ack-${legacyId}-1002.json`);
+		fs.writeFileSync(legacyReq, JSON.stringify({ id: legacyId, thresholdPercent: 30, requestedByPid: 1001, createdAt: Date.now() }));
+		for (let i = 0; i < 40 && !fs.existsSync(legacyAck); i++) {
+			await new Promise((r) => setTimeout(r, 15));
+		}
+		assert.equal(fs.existsSync(legacyAck), true);
+		const ackPayload = JSON.parse(fs.readFileSync(legacyAck, "utf8")) as { status: string };
+		assert.equal(ackPayload.status, "busy");
+
+		const merged = mergeNapContributions([selfContribution, ...summary.contributions]);
+		assert.deepEqual(Object.keys(merged.watchedPrs).sort(), ["camunda/camunda#73684", "org/other#42"]);
+		assert.equal(merged.flowPrs.length, 1);
+		assert.equal(merged.flowPrs[0]!.pendingCi, true);
+		assert.equal(merged.flowPrs[0]!.headSha, "sha-a");
+		assert.deepEqual(merged.repoSettings["camunda/camunda"]?.botLogins, ["camunda-bot"]);
+		assert.deepEqual(merged.repoSettings["org/other"]?.ignoreChecks, [{ namePrefix: "other/noisy" }]);
+	} finally {
+		leader.stop();
+		peer.stop();
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("SentinelDaemon applies per-repo ignoreChecks from repoSettings across multi-repo NapRequests", async () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-sentinel-multirepo-"));
+	const gcp = new FakeGcpClient();
+	gcp.status = "SUSPENDED";
+	let now = 1_000_000;
+	let failOtherRepo = false;
+
+	const exec: ExecFn = async (_cmd, args) => {
+		const query = args.join(" ");
+		const isCamunda = query.includes('owner: "camunda"');
+		const repoPr = isCamunda
+			? {
+					number: 73855,
+					title: "Camunda PR",
+					url: "https://github.com/camunda/camunda/pull/73855",
+					state: "OPEN",
+					mergedAt: null,
+					isDraft: false,
+					headRefName: "feat/a",
+					baseRefName: "main",
+					headRefOid: "sha-a",
+					mergeStateStatus: "CLEAN",
+					reviewDecision: null,
+					mergeable: "MERGEABLE",
+					reviewRequests: { nodes: [] },
+					isInMergeQueue: false,
+					mergeQueueEntry: null,
+					reviews: { nodes: [] },
+					reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+					comments: { nodes: [] },
+					commits: {
+						nodes: [{
+							commit: {
+								oid: "sha-a",
+								checkSuites: { nodes: [] },
+								statusCheckRollup: {
+									state: "FAILURE",
+									contexts: {
+										pageInfo: { hasNextPage: false, endCursor: null },
+										nodes: [
+											{ __typename: "CheckRun", name: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+											{ __typename: "CheckRun", name: "license/snyk", status: "COMPLETED", conclusion: "FAILURE" },
+										],
+									},
+								},
+							},
+						}],
+					},
+				}
+			: {
+					number: 42,
+					title: "Other PR",
+					url: "https://github.com/org/other/pull/42",
+					state: "OPEN",
+					mergedAt: null,
+					isDraft: false,
+					headRefName: "feat/b",
+					baseRefName: "main",
+					headRefOid: "sha-b",
+					mergeStateStatus: "CLEAN",
+					reviewDecision: null,
+					mergeable: "MERGEABLE",
+					reviewRequests: { nodes: [] },
+					isInMergeQueue: false,
+					mergeQueueEntry: null,
+					reviews: { nodes: [] },
+					reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+					comments: { nodes: [] },
+					commits: {
+						nodes: [{
+							commit: {
+								oid: "sha-b",
+								checkSuites: { nodes: [] },
+								statusCheckRollup: {
+									state: failOtherRepo ? "FAILURE" : "SUCCESS",
+									contexts: {
+										pageInfo: { hasNextPage: false, endCursor: null },
+										nodes: [
+											{ __typename: "CheckRun", name: "CI", status: "COMPLETED", conclusion: "SUCCESS" },
+											...(failOtherRepo ? [{ __typename: "CheckRun", name: "license/snyk", status: "COMPLETED", conclusion: "FAILURE" }] : []),
+										],
+									},
+								},
+							},
+						}],
+					},
+				};
+		const alias = isCamunda ? "pr_73855" : "pr_42";
+		return {
+			code: 0,
+			stdout: JSON.stringify({ data: { viewer: { login: "lena" }, repository: { [alias]: repoPr } } }),
+			stderr: "",
+		};
+	};
+
+	const daemon = new SentinelDaemon({
+		gcp,
+		exec,
+		statePath: path.join(dir, "state.json"),
+		pollIntervalMs: 60_000,
+		sleepDelayMs: 0,
+		now: () => now,
+	});
+
+	try {
+		// Build the actual client payload via mergeNapContributions (includes global ignoreChecks union + explicit repoSettings)
+		const merged = mergeNapContributions([
+			{
+				repo: "camunda/camunda",
+				viewerLogin: "lena",
+				watchedPrs: {
+					"camunda/camunda#73855": {
+						repo: "camunda/camunda", number: 73855, title: "Camunda PR", url: "https://github.com/camunda/camunda/pull/73855",
+						headRefName: "feat/a", baseRefName: "main", isDraft: false, checkState: "green", addedAt: 1,
+						watermark: createInitialWatermark({
+							repo: "camunda/camunda", number: 73855, title: "Camunda PR", url: "https://github.com/camunda/camunda/pull/73855",
+							state: "OPEN", isDraft: false, headRefName: "feat/a", baseRefName: "main", headRefOid: "sha-a",
+							mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewDecision: null, requestedReviewers: [], isInMergeQueue: false,
+							reviews: [], reviewThreads: [], issueComments: [], checks: [],
+						}),
+					},
+				},
+				flowPrs: [],
+				ignoreChecks: [{ namePrefix: "license/snyk" }],
+				botLogins: ["camunda-bot"],
+			},
+			{
+				repo: "org/other",
+				viewerLogin: "lena",
+				watchedPrs: {
+					"org/other#42": {
+						repo: "org/other", number: 42, title: "Other PR", url: "https://github.com/org/other/pull/42",
+						headRefName: "feat/b", baseRefName: "main", isDraft: false, checkState: "green", addedAt: 1,
+						watermark: createInitialWatermark({
+							repo: "org/other", number: 42, title: "Other PR", url: "https://github.com/org/other/pull/42",
+							state: "OPEN", isDraft: false, headRefName: "feat/b", baseRefName: "main", headRefOid: "sha-b",
+							mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", reviewDecision: null, requestedReviewers: [], isInMergeQueue: false,
+							reviews: [], reviewThreads: [], issueComments: [], checks: [],
+						}),
+					},
+				},
+				flowPrs: [],
+				ignoreChecks: [],
+				botLogins: [],
+			},
+		]);
+		const req: NapRequest = {
+			...merged,
+			wakeAtMs: now + 3_600_000,
+			wakeOn: "any",
+		};
+		daemon.scheduleNap(req);
+		for (let i = 0; i < 40 && daemon.getState().status !== "sleeping"; i++) {
+			await new Promise((r) => setTimeout(r, 10));
+		}
+		assert.equal(daemon.getState().status, "sleeping");
+		now += 10_000;
+
+		// Poll 1: camunda/camunda#73855 has failing license/snyk (ignored by camunda/camunda repoSettings) → stays asleep!
+		assert.equal(await daemon.pollOnce(), null);
+		assert.equal(gcp.wakeCalls, 0);
+
+		// Poll 2: org/other#42 gets failing license/snyk (NOT ignored for org/other) → wakes VM!
+		failOtherRepo = true;
+		now += 10_000;
+		const reason = await daemon.pollOnce();
+		assert.ok(reason && reason.includes("PR #42"));
+		assert.equal(gcp.wakeCalls, 1);
+	} finally {
+		daemon.dispose();
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });

@@ -14,9 +14,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+	captureProcessIdentity,
+	isProcessIdentityAlive,
+	type ProcessIdentity,
+} from "../process-id.ts";
+import { prKey, type IgnoreCheckRule, type WatchedPr } from "../types.ts";
+import type { FlowPrRef, RepoSentinelSettings } from "./types.ts";
 
 export const DEFAULT_COMPACT_BEFORE_NAP_PERCENT = 30;
 export const DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS = 5 * 60_000;
+export const SESSION_PROTOCOL_VERSION = 2;
 const STALE_FILE_MAX_AGE_MS = 10 * 60_000;
 
 export interface CompactableContext {
@@ -38,6 +46,36 @@ export interface CompactOutcome {
 	error?: string;
 }
 
+export interface SessionNapContribution {
+	repo: string | null;
+	viewerLogin: string | null;
+	watchedPrs: Record<string, WatchedPr>;
+	flowPrs: FlowPrRef[];
+	ignoreChecks: IgnoreCheckRule[];
+	botLogins: string[];
+}
+
+export interface HostSessionStatus {
+	projectRoot?: string;
+	projectLabel?: string;
+	armed: boolean;
+	busy: boolean;
+	workingFlows: number;
+	openBacklog: number;
+	lastActivityMs: number;
+}
+
+export interface HostSessionRecord extends Partial<HostSessionStatus>, ProcessIdentity {
+	protocolVersion?: number;
+	startedAt: number;
+	updatedAt?: number;
+}
+
+export type HostAutoNapEvaluation =
+	| { role: "leader"; latestActivityMs: number; peerCount: number }
+	| { role: "follower"; leaderPid: number; leaderLabel: string; latestActivityMs: number; peerCount: number }
+	| { role: "blocked"; blocker: string; latestActivityMs: number; peerCount: number };
+
 export interface PeerCompactSummary {
 	peers: number;
 	compacted: number;
@@ -45,10 +83,14 @@ export interface PeerCompactSummary {
 	busy: number;
 	errors: number;
 	timedOut: number;
+	incompatible: number;
+	ackedPids: number[];
+	contributions: SessionNapContribution[];
 }
 
 interface PreNapRequestFile {
 	id: string;
+	protocolVersion?: number;
 	thresholdPercent: number;
 	requestedByPid: number;
 	createdAt: number;
@@ -56,9 +98,217 @@ interface PreNapRequestFile {
 
 interface PreNapAckFile {
 	pid: number;
+	protocolVersion?: number;
 	status: CompactOutcomeStatus;
 	percent?: number;
 	error?: string;
+	napContribution?: SessionNapContribution;
+}
+
+const EMPTY_CONTRIBUTION: SessionNapContribution = {
+	repo: null,
+	viewerLogin: null,
+	watchedPrs: {},
+	flowPrs: [],
+	ignoreChecks: [],
+	botLogins: [],
+};
+
+function sessionLabel(s: HostSessionRecord): string {
+	return s.projectLabel?.trim() || (s.projectRoot ? path.basename(s.projectRoot) : `PID ${s.pid}`);
+}
+
+/**
+ * Host-wide multi-session auto-nap evaluator:
+ * - Blocks if ANY sibling session on this host is actively mid-turn, running a local flow step,
+ *   or holding an open backlog item.
+ * - Takes the newest activity timestamp across all live sessions on the host so no session
+ *   sleeps the VM while a sibling was recently active.
+ * - Elects the lowest live PID among armed sessions as the single deterministic nap leader.
+ */
+export function evaluateHostAutoNap(
+	sessions: readonly HostSessionRecord[],
+	myPid: number,
+): HostAutoNapEvaluation {
+	const peerCount = sessions.filter((s) => s.pid !== myPid).length;
+	let latestActivityMs = 0;
+	for (const s of sessions) {
+		const ts = s.lastActivityMs ?? 0;
+		if (Number.isFinite(ts) && ts > latestActivityMs) latestActivityMs = ts;
+	}
+
+	for (const s of sessions) {
+		if (s.pid === myPid) continue;
+		const label = sessionLabel(s);
+		if (s.protocolVersion !== SESSION_PROTOCOL_VERSION) {
+			return {
+				role: "blocked",
+				blocker: `${label} (legacy session — reload to coordinate)`,
+				latestActivityMs,
+				peerCount,
+			};
+		}
+		if ((s.workingFlows ?? 0) > 0) {
+			const n = s.workingFlows!;
+			return { role: "blocked", blocker: `${label} (${n} active flow${n === 1 ? "" : "s"})`, latestActivityMs, peerCount };
+		}
+		if (s.busy) {
+			return { role: "blocked", blocker: `${label} (active session)`, latestActivityMs, peerCount };
+		}
+		if ((s.openBacklog ?? 0) > 0) {
+			const n = s.openBacklog!;
+			return { role: "blocked", blocker: `${label} (${n} open backlog)`, latestActivityMs, peerCount };
+		}
+	}
+
+	const armedSessions = sessions.filter((s) => s.armed === true).sort((a, b) => a.pid - b.pid);
+	const leader = armedSessions[0];
+	if (!leader || leader.pid === myPid) {
+		return { role: "leader", latestActivityMs, peerCount };
+	}
+	return {
+		role: "follower",
+		leaderPid: leader.pid,
+		leaderLabel: sessionLabel(leader),
+		latestActivityMs,
+		peerCount,
+	};
+}
+
+function dedupeIgnoreChecks(rules: readonly IgnoreCheckRule[]): IgnoreCheckRule[] {
+	const seen = new Set<string>();
+	const out: IgnoreCheckRule[] = [];
+	for (const r of rules) {
+		const key = `${r.workflow ?? ""}|${r.name ?? ""}|${r.namePrefix ?? ""}|${r.whenStacked ? "1" : "0"}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		out.push(r);
+	}
+	return out;
+}
+
+function dedupeLogins(logins: readonly string[]): string[] {
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of logins) {
+		const trimmed = raw.trim();
+		const key = trimmed.toLowerCase();
+		if (!trimmed || seen.has(key)) continue;
+		seen.add(key);
+		out.push(trimmed);
+	}
+	return out;
+}
+
+function mergeWatchedPr(existing: WatchedPr, incoming: WatchedPr): WatchedPr {
+	const existingFreshness = (existing.watermark ? 1 : 0) * 1e15 + (existing.lastPolledAt ?? existing.addedAt ?? 0);
+	const incomingFreshness = (incoming.watermark ? 1 : 0) * 1e15 + (incoming.lastPolledAt ?? incoming.addedAt ?? 0);
+	const primary = incomingFreshness > existingFreshness ? incoming : existing;
+	const secondary = primary === incoming ? existing : incoming;
+	return {
+		...primary,
+		...(primary.onGreen || secondary.onGreen ? { onGreen: primary.onGreen ?? secondary.onGreen } : {}),
+		...(primary.lastRollupPending || secondary.lastRollupPending ? { lastRollupPending: true } : {}),
+	};
+}
+
+function mergeFlowPr(existing: FlowPrRef, incoming: FlowPrRef): FlowPrRef {
+	const primary = incoming.headSha && !existing.headSha ? incoming : existing;
+	const secondary = primary === incoming ? existing : incoming;
+	return {
+		...secondary,
+		...primary,
+		pendingCi: Boolean(existing.pendingCi || incoming.pendingCi),
+	};
+}
+
+/**
+ * Union sentinel watch sets, flow PR refs, and per-repo check/bot settings from all
+ * live Pi sessions on this host so any PR event in any session wakes the VM cleanly.
+ */
+export function mergeNapContributions(contributions: readonly SessionNapContribution[]): {
+	repo: string | null;
+	viewerLogin: string | null;
+	watchedPrs: Record<string, WatchedPr>;
+	flowPrs: FlowPrRef[];
+	ignoreChecks: IgnoreCheckRule[];
+	botLogins: string[];
+	repoSettings: Record<string, RepoSentinelSettings>;
+} {
+	let repo: string | null = null;
+	let viewerLogin: string | null = null;
+	const watchedPrs: Record<string, WatchedPr> = {};
+	const flowByKey = new Map<string, FlowPrRef>();
+	const allIgnoreChecks: IgnoreCheckRule[] = [];
+	const allBotLogins: string[] = [];
+	const perRepoIgnore = new Map<string, IgnoreCheckRule[]>();
+	const perRepoBots = new Map<string, string[]>();
+
+	const addRepoRules = (r: string | null | undefined, c: SessionNapContribution) => {
+		if (!r) return;
+		if (c.ignoreChecks.length > 0) {
+			const list = perRepoIgnore.get(r) ?? [];
+			list.push(...c.ignoreChecks);
+			perRepoIgnore.set(r, list);
+		}
+		if (c.botLogins.length > 0) {
+			const list = perRepoBots.get(r) ?? [];
+			list.push(...c.botLogins);
+			perRepoBots.set(r, list);
+		}
+	};
+
+	const allTrackedRepos = new Set<string>();
+	for (const c of contributions) {
+		if (!repo && c.repo) repo = c.repo;
+		if (!viewerLogin && c.viewerLogin) viewerLogin = c.viewerLogin;
+		allIgnoreChecks.push(...c.ignoreChecks);
+		allBotLogins.push(...c.botLogins);
+		const touchedRepos = new Set<string>();
+		if (c.repo) {
+			touchedRepos.add(c.repo);
+			allTrackedRepos.add(c.repo);
+		}
+
+		for (const w of Object.values(c.watchedPrs)) {
+			const k = prKey(w.repo, w.number);
+			touchedRepos.add(w.repo);
+			allTrackedRepos.add(w.repo);
+			watchedPrs[k] = watchedPrs[k] ? mergeWatchedPr(watchedPrs[k]!, w) : w;
+		}
+		for (const f of c.flowPrs) {
+			const fRepo = f.repo || c.repo;
+			if (!fRepo) continue;
+			touchedRepos.add(fRepo);
+			allTrackedRepos.add(fRepo);
+			const normalized: FlowPrRef = { ...f, repo: fRepo };
+			const k = prKey(fRepo, f.number);
+			flowByKey.set(k, flowByKey.has(k) ? mergeFlowPr(flowByKey.get(k)!, normalized) : normalized);
+		}
+		if (c.repo) {
+			addRepoRules(c.repo, c);
+		} else if (touchedRepos.size === 1) {
+			addRepoRules(Array.from(touchedRepos)[0]!, c);
+		}
+	}
+
+	const repoSettings: Record<string, RepoSentinelSettings> = {};
+	for (const r of allTrackedRepos) {
+		repoSettings[r] = {
+			ignoreChecks: dedupeIgnoreChecks(perRepoIgnore.get(r) ?? []),
+			botLogins: dedupeLogins(perRepoBots.get(r) ?? []),
+		};
+	}
+
+	return {
+		repo,
+		viewerLogin,
+		watchedPrs,
+		flowPrs: Array.from(flowByKey.values()),
+		ignoreChecks: dedupeIgnoreChecks(allIgnoreChecks),
+		botLogins: dedupeLogins(allBotLogins),
+		repoSettings,
+	};
 }
 
 function isPidAlive(pid: number): boolean {
@@ -138,13 +388,18 @@ export async function compactContextIfNeeded(
 }
 
 export class PreNapCompactPeer {
+	readonly #baseDir: string;
 	readonly #sessionsDir: string;
 	readonly #preNapDir: string;
-	readonly #pid: number;
+	readonly #identity: ProcessIdentity;
 	readonly #pidFile: string;
 	readonly #onCompactRequest: (thresholdPercent: number) => Promise<CompactOutcome>;
+	readonly #getNapContribution?: () => SessionNapContribution;
+	readonly #isBusy?: () => boolean;
 	readonly #handledRequestIds = new Set<string>();
-	readonly #isPidAlive: (pid: number) => boolean;
+	readonly #isAlive: (id: ProcessIdentity) => boolean;
+	readonly #startedAt = Date.now();
+	#lastStatusJson = "";
 	#watcher: fs.FSWatcher | null = null;
 	#started = false;
 	#exitHook: (() => void) | null = null;
@@ -152,24 +407,34 @@ export class PreNapCompactPeer {
 	constructor(options: {
 		baseDir: string;
 		pid?: number;
+		identity?: ProcessIdentity;
 		onCompactRequest: (thresholdPercent: number) => Promise<CompactOutcome>;
+		getNapContribution?: () => SessionNapContribution;
+		isBusy?: () => boolean;
 		isPidAlive?: (pid: number) => boolean;
+		isIdentityAlive?: (id: ProcessIdentity) => boolean;
 	}) {
+		this.#baseDir = options.baseDir;
 		this.#sessionsDir = path.join(options.baseDir, "sessions");
 		this.#preNapDir = path.join(options.baseDir, "pre-nap");
-		this.#pid = options.pid ?? process.pid;
-		this.#pidFile = path.join(this.#sessionsDir, `${this.#pid}.json`);
+		this.#identity =
+			options.identity ?? (options.pid !== undefined ? { pid: options.pid } : captureProcessIdentity());
+		this.#pidFile = path.join(this.#sessionsDir, `${this.#identity.pid}.json`);
 		this.#onCompactRequest = options.onCompactRequest;
-		this.#isPidAlive = options.isPidAlive ?? isPidAlive;
+		this.#getNapContribution = options.getNapContribution;
+		this.#isBusy = options.isBusy;
+		this.#isAlive =
+			options.isIdentityAlive ??
+			(options.isPidAlive ? (id) => options.isPidAlive!(id.pid) : isProcessIdentityAlive);
 	}
 
-	start(): void {
+	start(initialStatus?: HostSessionStatus): void {
 		if (this.#started) return;
 		this.#started = true;
 		try {
 			fs.mkdirSync(this.#sessionsDir, { recursive: true, mode: 0o700 });
 			fs.mkdirSync(this.#preNapDir, { recursive: true, mode: 0o700 });
-			writeJsonAtomic(this.#pidFile, { pid: this.#pid, startedAt: Date.now() });
+			this.#writeSessionRecord(initialStatus);
 			this.#cleanupStaleFiles();
 			this.#watcher = fs.watch(this.#preNapDir, () => {
 				this.#scanRequests();
@@ -187,6 +452,28 @@ export class PreNapCompactPeer {
 		} catch {
 			// Best-effort: never fail Pi startup over optional pre-nap peer registration
 		}
+	}
+
+	updateStatus(status: HostSessionStatus): void {
+		if (!this.#started) return;
+		try {
+			this.#writeSessionRecord(status);
+		} catch {
+			// best-effort
+		}
+	}
+
+	#writeSessionRecord(status?: HostSessionStatus): void {
+		const record: HostSessionRecord = {
+			...this.#identity,
+			protocolVersion: SESSION_PROTOCOL_VERSION,
+			startedAt: this.#startedAt,
+			...(status ?? {}),
+		};
+		const fingerprint = JSON.stringify(record);
+		if (fingerprint === this.#lastStatusJson) return;
+		this.#lastStatusJson = fingerprint;
+		writeJsonAtomic(this.#pidFile, { ...record, updatedAt: Date.now() });
 	}
 
 	stop(): void {
@@ -245,7 +532,7 @@ export class PreNapCompactPeer {
 			} catch {
 				continue;
 			}
-			if (!req?.id || req.requestedByPid === this.#pid) continue;
+			if (!req?.id || req.requestedByPid === this.#identity.pid) continue;
 			if (now - req.createdAt > STALE_FILE_MAX_AGE_MS) continue;
 			if (this.#handledRequestIds.has(req.id)) continue;
 			this.#handledRequestIds.add(req.id);
@@ -260,17 +547,34 @@ export class PreNapCompactPeer {
 	async #handleRequest(req: PreNapRequestFile): Promise<void> {
 		let outcome: CompactOutcome;
 		try {
-			outcome = await this.#onCompactRequest(req.thresholdPercent);
+			if (req.protocolVersion !== SESSION_PROTOCOL_VERSION) {
+				// Reject legacy v1 coordinators that cannot collect our PR contributions
+				outcome = { status: "busy", error: "legacy nap coordinator — reload to coordinate" };
+			} else if (this.#isBusy?.()) {
+				outcome = { status: "busy" };
+			} else if (req.thresholdPercent > 0) {
+				outcome = await this.#onCompactRequest(req.thresholdPercent);
+			} else {
+				outcome = { status: "skipped" };
+			}
 		} catch (err) {
 			outcome = { status: "error", error: err instanceof Error ? err.message : String(err) };
 		}
+		let napContribution: SessionNapContribution = EMPTY_CONTRIBUTION;
 		try {
-			const ackPath = path.join(this.#preNapDir, `ack-${req.id}-${this.#pid}.json`);
+			if (this.#getNapContribution) napContribution = this.#getNapContribution();
+		} catch {
+			// best-effort
+		}
+		try {
+			const ackPath = path.join(this.#preNapDir, `ack-${req.id}-${this.#identity.pid}.json`);
 			const ack: PreNapAckFile = {
-				pid: this.#pid,
+				pid: this.#identity.pid,
+				protocolVersion: SESSION_PROTOCOL_VERSION,
 				status: outcome.status,
 				...(outcome.percent !== undefined ? { percent: outcome.percent } : {}),
 				...(outcome.error ? { error: outcome.error } : {}),
+				napContribution,
 			};
 			writeJsonAtomic(ackPath, ack);
 		} catch {
@@ -278,34 +582,82 @@ export class PreNapCompactPeer {
 		}
 	}
 
-	listLivePeerPids(): number[] {
-		const peers: number[] = [];
+	listLiveSessions(): HostSessionRecord[] {
+		const sessions: HostSessionRecord[] = [];
 		let names: string[];
 		try {
 			names = fs.readdirSync(this.#sessionsDir);
 		} catch {
-			return peers;
+			return sessions;
 		}
 		for (const name of names) {
 			const m = /^(\d+)\.json$/.exec(name);
 			if (!m) continue;
 			const pid = Number(m[1]);
-			if (pid === this.#pid) continue;
-			if (!this.#isPidAlive(pid)) {
+			const full = path.join(this.#sessionsDir, name);
+			let raw: Partial<HostSessionRecord> | undefined;
+			try {
+				raw = JSON.parse(fs.readFileSync(full, "utf8")) as Partial<HostSessionRecord>;
+			} catch {
+				raw = undefined;
+			}
+			const identity: ProcessIdentity = {
+				pid,
+				...(typeof raw?.bootId === "string" ? { bootId: raw.bootId } : {}),
+				...(typeof raw?.startTicks === "string" ? { startTicks: raw.startTicks } : {}),
+			};
+			if (!this.#isAlive(identity)) {
 				try {
-					fs.unlinkSync(path.join(this.#sessionsDir, name));
+					fs.unlinkSync(full);
 				} catch {
 					// ignore
 				}
 				continue;
 			}
-			peers.push(pid);
+			sessions.push({
+				...(raw ?? {}),
+				...identity,
+				startedAt: typeof raw?.startedAt === "number" ? raw.startedAt : 0,
+			});
 		}
-		return peers;
+		// Conservatively surface any live `.flows.lock` whose PID isn't registered in `sessions/`
+		// (e.g. a pre-upgrade or non-sentinel Pi session) so we never sleep out from under it.
+		const knownPids = new Set(sessions.map((s) => s.pid));
+		try {
+			for (const name of fs.readdirSync(this.#baseDir)) {
+				if (!name.endsWith(".flows.lock")) continue;
+				const full = path.join(this.#baseDir, name);
+				try {
+					const raw = JSON.parse(fs.readFileSync(full, "utf8")) as { pid?: number; startedAt?: number };
+					const pid = raw?.pid;
+					if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) continue;
+					if (knownPids.has(pid) || !this.#isAlive({ pid })) continue;
+					knownPids.add(pid);
+					sessions.push({
+						pid,
+						startedAt: typeof raw.startedAt === "number" ? raw.startedAt : 0,
+						projectLabel: name.replace(/\.flows\.lock$/, ""),
+						workingFlows: 1,
+					});
+				} catch {
+					// ignore unreadable/transient lock file
+				}
+			}
+		} catch {
+			// ignore
+		}
+		return sessions.sort((a, b) => a.pid - b.pid);
+	}
+
+	listLivePeerPids(): number[] {
+		return this.listLiveSessions()
+			.map((s) => s.pid)
+			.filter((pid) => pid !== this.#identity.pid);
 	}
 
 	/**
-	 * Ask all other live Pi sessions on this host to compact if idle and >= `thresholdPercent`.
+	 * Ask all other live Pi sessions on this host to confirm readiness, compact if idle and
+	 * >= `thresholdPercent`, and return their fresh sentinel PR watch/flow contributions.
 	 * Returns immediately with zero disk writes when no sibling sessions are registered.
 	 */
 	async requestPeerCompactions(
@@ -316,9 +668,19 @@ export class PreNapCompactPeer {
 			isCancelled?: () => boolean;
 		}
 	): Promise<PeerCompactSummary> {
-		const peerPids = this.listLivePeerPids();
-		if (peerPids.length === 0) {
-			return { peers: 0, compacted: 0, skipped: 0, busy: 0, errors: 0, timedOut: 0 };
+		const livePeers = this.listLiveSessions().filter((s) => s.pid !== this.#identity.pid);
+		if (livePeers.length === 0) {
+			return {
+				peers: 0,
+				compacted: 0,
+				skipped: 0,
+				busy: 0,
+				errors: 0,
+				timedOut: 0,
+				incompatible: 0,
+				ackedPids: [],
+				contributions: [],
+			};
 		}
 
 		fs.mkdirSync(this.#preNapDir, { recursive: true, mode: 0o700 });
@@ -326,22 +688,27 @@ export class PreNapCompactPeer {
 		const reqPath = path.join(this.#preNapDir, `req-${id}.json`);
 		const req: PreNapRequestFile = {
 			id,
+			protocolVersion: SESSION_PROTOCOL_VERSION,
 			thresholdPercent,
-			requestedByPid: this.#pid,
+			requestedByPid: this.#identity.pid,
 			createdAt: Date.now(),
 		};
 		writeJsonAtomic(reqPath, req);
 
 		const timeoutMs = options?.timeoutMs ?? DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS;
 		const pollMs = options?.pollMs ?? 250;
-		const pending = new Set<number>(peerPids);
+		const peerByPid = new Map<number, HostSessionRecord>(livePeers.map((s) => [s.pid, s]));
+		const pending = new Set<number>(peerByPid.keys());
 		const summary: PeerCompactSummary = {
-			peers: peerPids.length,
+			peers: livePeers.length,
 			compacted: 0,
 			skipped: 0,
 			busy: 0,
 			errors: 0,
 			timedOut: 0,
+			incompatible: 0,
+			ackedPids: [],
+			contributions: [],
 		};
 
 		const collectAcks = () => {
@@ -354,13 +721,20 @@ export class PreNapCompactPeer {
 						else if (ack.status === "busy") summary.busy++;
 						else if (ack.status === "error") summary.errors++;
 						else summary.skipped++;
+						if (ack.protocolVersion === SESSION_PROTOCOL_VERSION && ack.napContribution) {
+							summary.ackedPids.push(pid);
+							summary.contributions.push(ack.napContribution);
+						} else {
+							summary.incompatible++;
+						}
 						pending.delete(pid);
 					} catch {
 						// wait for atomic rename
 					}
 					continue;
 				}
-				if (!this.#isPidAlive(pid)) {
+				const peerIdentity = peerByPid.get(pid) ?? { pid };
+				if (!this.#isAlive(peerIdentity)) {
 					summary.skipped++;
 					pending.delete(pid);
 				}
@@ -405,7 +779,7 @@ export class PreNapCompactPeer {
 			} catch {
 				// ignore
 			}
-			for (const pid of peerPids) {
+			for (const pid of peerByPid.keys()) {
 				try {
 					fs.unlinkSync(path.join(this.#preNapDir, `ack-${id}-${pid}.json`));
 				} catch {

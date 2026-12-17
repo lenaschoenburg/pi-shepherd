@@ -4050,4 +4050,98 @@ describe("prompt & config papercut guards", () => {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
 		}
 	});
+
+	it("tracks stacked PR base retargeting to main and authorizes conflict rebase onto origin/main", async () => {
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-retarget-"));
+		const dbPath = path.join(tmpDir, "flows.sqlite");
+		const promptsSeen: string[] = [];
+		const pushes: Array<{ branch: string; head?: string; lease?: string }> = [];
+		let headSha = "sha-old";
+		let fixed = false;
+
+		const { faux, models } = makeModelsWithFaux();
+		faux.setResponses([
+			(ctx) => {
+				promptsSeen.push(ctx.messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n"));
+				headSha = "sha-rebased";
+				return fauxAssistantMessage([fauxText("Rebased cleanly onto origin/main and resolved conflict.")]);
+			},
+		]);
+
+		const gateway: GitHubGateway = {
+			async pushBranch(_wt, branch, update) {
+				pushes.push({ branch, head: update?.head, lease: update?.lease });
+				fixed = true;
+			},
+			async getHeadSha() { return headSha; },
+			async getDiffStat() { return "1 file changed"; },
+			async getCommitLog() { return "abc1234 feat: stacked child"; },
+			async openDraftPr() { return { number: 74001, url: "https://github.com/org/repo/pull/74001", nodeId: "PR_74001", reused: false, notes: [] }; },
+			async updatePrBody() {},
+			async pollPrSnapshot() {
+				return {
+					id: "PR_74001",
+					number: 74001,
+					url: "https://github.com/org/repo/pull/74001",
+					title: "feat: stacked child",
+					state: "OPEN",
+					isDraft: false,
+					headRefName: "feat/child",
+					baseRefName: "main", // GitHub auto-retargeted after feat/parent merged
+					headRefOid: fixed ? "sha-rebased" : "sha-old",
+					mergeable: fixed ? "MERGEABLE" : "CONFLICTING",
+					reviewDecision: null,
+					inMergeQueue: false,
+					author: "lenaschoenburg",
+					requestedReviewers: [],
+					checks: [{ name: "CI", status: "COMPLETED", conclusion: "SUCCESS" }],
+					reviews: [],
+					threads: [],
+					issueComments: [],
+				};
+			},
+			async requestCopilotReview() {},
+			async markPrReady() { return { notes: [] }; },
+			async replyToReviewComment() {},
+			async replyToIssueComment() {},
+			async resolveReviewThread() {},
+			async setIssueStatus() {},
+			async runHook() {},
+		};
+
+		let eng: PrFlowEngine | undefined;
+		try {
+			const storage = await openNodeSqliteStorage(dbPath);
+			eng = await PrFlowEngine.open({
+				storage,
+				projectRoot: tmpDir,
+				models,
+				gateway,
+				startScheduling: true,
+			});
+			await eng.startFlow(
+				makeInput(tmpDir, {
+					flowId: "stacked-retarget",
+					projectRoot: tmpDir,
+					branch: "feat/child",
+					baseBranch: "feat/parent",
+					startPhase: "human_review_loop",
+					prNumber: 74001,
+					pollActiveMs: 25,
+					pollQuietMs: 25,
+				}),
+			);
+
+			await waitForCondition(async () => pushes.length === 1 && (await eng!.snapshotLedger()).flows["stacked-retarget"]?.phase === "human_review_loop", 5_000);
+			assert.equal(promptsSeen.length, 1);
+			assert.match(promptsSeen[0]!, /origin\/main/);
+			assert.doesNotMatch(promptsSeen[0]!, /origin\/feat\/parent/);
+			assert.deepEqual(pushes[0], { branch: "feat/child", head: "sha-rebased", lease: "sha-old" });
+			const ledger = await eng.snapshotLedger();
+			assert.equal(ledger.flows["stacked-retarget"]?.baseBranch, "main");
+		} finally {
+			if (eng) await eng.close();
+			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
 });

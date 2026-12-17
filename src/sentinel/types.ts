@@ -25,11 +25,19 @@ export interface FlowPrRef extends Partial<Omit<FlowObservation, "headSha">> {
 	pendingCi?: boolean;
 }
 
+export interface RepoSentinelSettings {
+	ignoreChecks?: IgnoreCheckRule[];
+	botLogins?: string[];
+}
+
 export interface NapRequest {
 	repo: string | null;
 	viewerLogin: string | null;
 	watchedPrs: Record<string, WatchedPr>;
 	ignoreChecks?: IgnoreCheckRule[];
+	botLogins?: string[];
+	/** Per-repository check/bot settings when multiple Pi sessions contribute PRs from different repos. */
+	repoSettings?: Record<string, RepoSentinelSettings>;
 	/** Active durable-flow PRs (included in GitHub event polling even if not in watchedPrs). */
 	flowPrs?: FlowPrRef[];
 	/** Epoch ms when the sentinel MUST wake the build VM even if no GitHub event occurred. */

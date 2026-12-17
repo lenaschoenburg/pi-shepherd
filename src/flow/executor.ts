@@ -48,7 +48,8 @@ export async function publishWriter(
 	verify(current, cp, input, draft);
 	if (start !== current.headRefOid) throw new Error("Writer did not start on the reviewed HEAD");
 	const rebase = cp.readyPush === "conflict";
-	if (rebase && (current.mergeable !== "CONFLICTING" || current.baseRefName !== input.baseBranch)) {
+	const expectedBase = cp.baseBranch || input.baseBranch;
+	if (rebase && (current.mergeable !== "CONFLICTING" || current.baseRefName !== expectedBase)) {
 		throw new Error("Ready rebase no longer authorized by GitHub");
 	}
 	const assigned = new Set<string>();

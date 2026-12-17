@@ -455,13 +455,26 @@ export class SentinelDaemon {
 		const tempStore = createEmptyStore("/sentinel", nap.repo);
 		tempStore.viewerLogin = viewerLogin;
 		tempStore.watchedPrs = nap.watchedPrs;
-		const diff = applyPollSnapshots(tempStore, snapshots, {
-			now,
-			viewerLogin,
-			ignoreChecks: nap.ignoreChecks,
-			// On sentinel, wake immediately on settled failures without waiting an extra buffer cycle
-			ciSettleMs: 0,
-		});
+		const snapsByRepo = new Map<string, PrSnapshot[]>();
+		for (const snap of snapshots) {
+			const list = snapsByRepo.get(snap.repo) ?? [];
+			list.push(snap);
+			snapsByRepo.set(snap.repo, list);
+		}
+		const allNewItems = [];
+		const hasPerRepoSettings = nap.repoSettings !== undefined;
+		for (const [repo, repoSnaps] of snapsByRepo) {
+			const settings = nap.repoSettings?.[repo];
+			const diff = applyPollSnapshots(tempStore, repoSnaps, {
+				now,
+				viewerLogin,
+				ignoreChecks: hasPerRepoSettings ? (settings?.ignoreChecks ?? []) : nap.ignoreChecks,
+				botLogins: hasPerRepoSettings ? (settings?.botLogins ?? []) : nap.botLogins,
+				// On sentinel, wake immediately on settled failures without waiting an extra buffer cycle
+				ciSettleMs: 0,
+			});
+			allNewItems.push(...diff.newItems);
+		}
 
 		for (const snap of snapshots) {
 			const key = prKey(snap.repo, snap.number);
@@ -471,9 +484,9 @@ export class SentinelDaemon {
 			}
 		}
 		if (wakeOn === "ci_settled") return null;
-		if (diff.newItems.length > 0) {
-			const first = diff.newItems[0]!;
-			const extra = diff.newItems.length > 1 ? ` (+${diff.newItems.length - 1} more)` : "";
+		if (allNewItems.length > 0) {
+			const first = allNewItems[0]!;
+			const extra = allNewItems.length > 1 ? ` (+${allNewItems.length - 1} more)` : "";
 			return `PR #${first.prNumber}: ${first.kind} — ${first.summary}${extra}`;
 		}
 		return null;

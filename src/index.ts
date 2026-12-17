@@ -16,6 +16,7 @@
  *   Shortcut:  Alt+W (toggle sidebar)
  */
 
+import path from "node:path";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -78,7 +79,10 @@ import {
 	compactContextIfNeeded,
 	DEFAULT_COMPACT_BEFORE_NAP_PERCENT,
 	DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS,
+	evaluateHostAutoNap,
+	mergeNapContributions,
 	PreNapCompactPeer,
+	type SessionNapContribution,
 } from "./sentinel/pre-nap-compact.ts";
 import {
 	formatRelativeDuration,
@@ -449,6 +453,51 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		return refs;
 	}
 
+	function buildNapContribution(): SessionNapContribution {
+		store = reloadStoreFromDisk(store);
+		return {
+			repo: epicConfig?.repo ?? store.defaultRepo ?? null,
+			viewerLogin: store.viewerLogin,
+			watchedPrs: passiveWatches(store),
+			flowPrs: buildFlowPrRefs(),
+			ignoreChecks: loadProjectIgnoreChecks(projectRoot),
+			botLogins: loadBotLogins(projectRoot),
+		};
+	}
+
+	function isSessionBusyForNap(): boolean {
+		return (
+			compacting ||
+			preNapCompacting ||
+			catchingUp ||
+			polling ||
+			(activeCtx ? !activeCtx.isIdle() || isReservedByAnotherWake(activeCtx) : false) ||
+			store.items.some((i) => i.status === "open") ||
+			flowController.getActiveFlowViews().some(isActiveFlowWorking)
+		);
+	}
+
+	function syncSessionPresence(): void {
+		if (!preNapPeer) return;
+		const workingFlows = flowController.getActiveFlowViews().filter(isActiveFlowWorking).length;
+		const openBacklog = store.items.filter((i) => i.status === "open").length;
+		const busy =
+			compacting ||
+			preNapCompacting ||
+			catchingUp ||
+			polling ||
+			(activeCtx ? !activeCtx.isIdle() || isReservedByAnotherWake(activeCtx) : false);
+		preNapPeer.updateStatus({
+			projectRoot,
+			projectLabel: epicConfig?.label ?? path.basename(projectRoot),
+			armed: armed && flowController.canLeadAutoNap,
+			busy,
+			workingFlows,
+			openBacklog,
+			lastActivityMs: lastShepherdActivityMs,
+		});
+	}
+
 	async function compactSelfBeforeNap(thresholdPercent: number) {
 		if (compacting || preNapCompacting) return { status: "busy" as const };
 		return compactContextIfNeeded(activeCtx, thresholdPercent, {
@@ -484,81 +533,133 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 
 		if (napInFlight) throw new Error("Nap request already in progress");
-		if (options.auto && (!canAutoNap(options.auto.sequence) || !flowController.ownsAutoNap)) {
-			throw new Error("Idle check superseded or another flow runner is active");
+		syncSessionPresence();
+		const peerRunner =
+			preNapPeer ??
+			new PreNapCompactPeer({
+				baseDir: getStoreDir(),
+				onCompactRequest: (t) => compactSelfBeforeNap(t),
+				getNapContribution: () => buildNapContribution(),
+				isBusy: () => isSessionBusyForNap(),
+			});
+		const preHostEval = evaluateHostAutoNap(peerRunner.listLiveSessions(), process.pid);
+		if (!options.auto && !options.force && preHostEval.role === "blocked") {
+			throw new Error(`Refusing to nap — sibling session active: ${preHostEval.blocker} (pass --force to override)`);
 		}
+		if (options.auto && (!canAutoNap(options.auto.sequence) || preHostEval.role !== "leader")) {
+			throw new Error(
+				preHostEval.role === "blocked"
+					? `Sibling session active (${preHostEval.blocker}); deferring auto-nap`
+					: "Idle check superseded or another session leads auto-nap",
+			);
+		}
+		const baselineLatestActivityMs = Math.max(lastShepherdActivityMs, preHostEval.latestActivityMs);
 
 		napInFlight = true;
 		try {
 			const compactThreshold = sentinelCfg.compactBeforeNapPercent ?? DEFAULT_COMPACT_BEFORE_NAP_PERCENT;
 			let compactedCount = 0;
-			if (compactThreshold > 0) {
-				const peerRunner =
-					preNapPeer ??
-					new PreNapCompactPeer({
-						baseDir: getStoreDir(),
-						onCompactRequest: (t) => compactSelfBeforeNap(t),
-					});
-				const [selfCompact, peerCompact] = await Promise.all([
-					compactSelfBeforeNap(compactThreshold),
-					peerRunner.requestPeerCompactions(compactThreshold, {
-						timeoutMs: DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS,
-						isCancelled: options.auto ? () => options.auto!.sequence !== idleSequence : undefined,
-					}),
-				]);
-				if (selfCompact.status === "compacted") compactedCount++;
-				compactedCount += peerCompact.compacted;
+			const [selfCompact, peerCompact] = await Promise.all([
+				compactThreshold > 0 ? compactSelfBeforeNap(compactThreshold) : Promise.resolve({ status: "skipped" as const }),
+				peerRunner.requestPeerCompactions(compactThreshold, {
+					timeoutMs: DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS,
+					isCancelled: options.auto ? () => options.auto!.sequence !== idleSequence : undefined,
+				}),
+			]);
+			if (selfCompact.status === "compacted") compactedCount++;
+			compactedCount += peerCompact.compacted;
 
-				if (options.auto) {
-					if (peerCompact.busy > 0) {
-						throw new Error(`${peerCompact.busy} sibling Pi session(s) active; deferring auto-nap`);
+			if (!options.auto && !options.force) {
+				if (peerCompact.busy > 0) {
+					throw new Error(
+						`Refusing to nap — ${peerCompact.busy} sibling Pi session(s) active (pass --force to override)`,
+					);
+				}
+				if (peerCompact.timedOut > 0 || peerCompact.incompatible > 0) {
+					throw new Error(
+						`Refusing to nap — ${peerCompact.timedOut + peerCompact.incompatible} sibling Pi session(s) did not confirm readiness (pass --force to override)`,
+					);
+				}
+			}
+
+			if (options.auto) {
+				if (peerCompact.busy > 0) {
+					throw new Error(`${peerCompact.busy} sibling Pi session(s) active; deferring auto-nap`);
+				}
+				if (peerCompact.timedOut > 0 || peerCompact.incompatible > 0) {
+					throw new Error(`${peerCompact.timedOut + peerCompact.incompatible} sibling Pi session(s) did not confirm readiness; deferring auto-nap`);
+				}
+				const didWaitForCompaction =
+					selfCompact.status === "compacted" || selfCompact.status === "error" || peerCompact.peers > 0;
+				if (didWaitForCompaction) {
+					syncSessionPresence();
+					const postHostEval = evaluateHostAutoNap(peerRunner.listLiveSessions(), process.pid);
+					if (!canAutoNap(options.auto.sequence, { ignoreNapInFlight: true }) || postHostEval.role !== "leader") {
+						throw new Error("Idle check superseded during pre-nap handshake");
 					}
-					const didWaitForCompaction =
-						selfCompact.status === "compacted" || selfCompact.status === "error" || peerCompact.peers > 0;
-					if (didWaitForCompaction) {
-						if (!canAutoNap(options.auto.sequence, { ignoreNapInFlight: true }) || !flowController.ownsAutoNap) {
-							throw new Error("Idle check superseded during pre-nap compaction");
-						}
-						const [safety, lastPtyInputMs] = await Promise.all([
-							checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec }),
-							getLatestUserPtyInputAtMs(exec),
-						]);
-						const postDecision = evaluateIdleNap({
-							nowMs: Date.now(),
-							idleWindowMs: (sentinelCfg.autoNapIdleMin ?? 0) * 60_000,
-							lastShepherdActivityMs,
-							lastPtyInputMs,
-							cooldownUntilMs: napCooldownUntilMs,
-							hasActiveWork: safety.hasActiveFlowWork,
-							hasExternalBuild: safety.hasExternalBuild,
-						});
-						if (postDecision.action !== "nap") {
-							throw new Error("New activity detected during pre-nap compaction; deferring auto-nap");
-						}
+					const [safety, lastPtyInputMs] = await Promise.all([
+						checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec }),
+						getLatestUserPtyInputAtMs(exec),
+					]);
+					const postDecision = evaluateIdleNap({
+						nowMs: Date.now(),
+						idleWindowMs: (sentinelCfg.autoNapIdleMin ?? 0) * 60_000,
+						lastShepherdActivityMs: Math.max(lastShepherdActivityMs, postHostEval.latestActivityMs),
+						lastPtyInputMs,
+						cooldownUntilMs: napCooldownUntilMs,
+						hasActiveWork: safety.hasActiveFlowWork,
+						hasExternalBuild: safety.hasExternalBuild,
+					});
+					if (postDecision.action !== "nap") {
+						throw new Error("New activity detected during pre-nap compaction; deferring auto-nap");
 					}
 				}
 			}
 
-			store = reloadStoreFromDisk(store);
+			const merged = mergeNapContributions([buildNapContribution(), ...peerCompact.contributions]);
 			const wakeAtMs = options.auto
 				? (computeAutoNapWakeAtMs(sentinelCfg, Date.now())?.wakeAtMs ?? options.auto.wakeAtMs)
 				: parseWakeAtMs(options.duration, Date.now(), sentinelCfg.defaultNapDuration ?? "3h");
 			const wakeOn: WakeOnMode = options.wakeOn ?? "any";
-			const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 			const req: NapRequest = {
-				repo: epicConfig?.repo ?? store.defaultRepo ?? null,
-				viewerLogin: store.viewerLogin,
-				watchedPrs: passiveWatches(store),
-				ignoreChecks,
-				flowPrs: buildFlowPrRefs(),
+				repo: merged.repo,
+				viewerLogin: merged.viewerLogin,
+				watchedPrs: merged.watchedPrs,
+				ignoreChecks: merged.ignoreChecks,
+				...(merged.botLogins.length > 0 ? { botLogins: merged.botLogins } : {}),
+				repoSettings: merged.repoSettings,
+				flowPrs: merged.flowPrs,
 				wakeAtMs,
 				wakeOn,
 				reason: options.reason?.trim() || "Coordinator idle",
 				sleepMode: sentinelCfg.sleepMode ?? "suspend",
 			};
 
-			if (options.auto && (!canAutoNap(options.auto.sequence, { ignoreNapInFlight: true }) || !flowController.ownsAutoNap)) {
-				throw new Error("Idle check superseded or another flow runner is active");
+			if (options.auto || !options.force) {
+				syncSessionPresence();
+				const finalSessions = peerRunner.listLiveSessions();
+				const finalHostEval = evaluateHostAutoNap(finalSessions, process.pid);
+				const ackedSet = new Set(peerCompact.ackedPids);
+				const hasUnackedPeer = finalSessions.some((s) => s.pid !== process.pid && !ackedSet.has(s.pid));
+				if (options.auto) {
+					if (
+						!canAutoNap(options.auto.sequence, { ignoreNapInFlight: true }) ||
+						finalHostEval.role !== "leader" ||
+						hasUnackedPeer ||
+						finalHostEval.latestActivityMs > baselineLatestActivityMs
+					) {
+						throw new Error("Host session state changed during pre-nap handshake; deferring auto-nap");
+					}
+				} else {
+					const finalSafety = await checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec });
+					if (!finalSafety.safe) {
+						throw new Error(`Refusing to nap — active work started during pre-nap handshake: ${finalSafety.blockers.join("; ")}`);
+					}
+					if (finalHostEval.role === "blocked" || hasUnackedPeer) {
+						const reason = finalHostEval.role === "blocked" ? finalHostEval.blocker : "new sibling Pi session joined";
+						throw new Error(`Refusing to nap — sibling state changed during pre-nap handshake: ${reason} (pass --force to override)`);
+					}
+				}
 			}
 			const res = await requestSentinelNap(sentinelCfg, req);
 			if (options.auto && options.auto.sequence !== idleSequence) {
@@ -570,14 +671,15 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const wakeIn = formatRelativeDuration(wakeAtMs - Date.now());
 			const wakeClock = new Date(wakeAtMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 			const prCount = new Set([
-				...Object.values(req.watchedPrs).map((w) => w.number),
-				...(req.flowPrs ?? []).map((f) => f.number),
+				...Object.values(req.watchedPrs).map((w) => prKey(w.repo, w.number)),
+				...(req.flowPrs ?? []).map((f) => prKey(f.repo, f.number)),
 			]).size;
 			const compactNote = compactedCount > 0 ? ` (compacted ${compactedCount} session(s))` : "";
+			const peerNote = peerCompact.contributions.length > 0 ? ` across ${peerCompact.contributions.length + 1} sessions` : "";
 			const triggerNote =
 				wakeOn === "timer_only"
 					? `timer only until ${wakeClock} (${wakeIn})`
-					: `waking on ${wakeOn === "ci_settled" ? "CI settle" : "any GitHub event"} across ${prCount} PR(s) or at ${wakeClock} (${wakeIn})`;
+					: `waking on ${wakeOn === "ci_settled" ? "CI settle" : "any GitHub event"} across ${prCount} PR(s)${peerNote} or at ${wakeClock} (${wakeIn})`;
 			return {
 				wakeAtMs,
 				text: `Nap scheduled via ${sentinelCfg.url} (${req.sleepMode})${compactNote}: ${res.message} — ${triggerNote}.`,
@@ -589,7 +691,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 	function napStatus(): string {
 		if (flowController.managedElsewhere) return "another session owns runner";
-		if (!armed || !flowController.ownsRunner) return "auto-wake off";
+		if (!armed) return "auto-wake off";
 		if (napInFlight) return "nap request in progress";
 		const count = flowController.getActiveFlowViews().filter(isActiveFlowWorking).length;
 		const blocker = count ? `${count} active flow${count === 1 ? "" : "s"}` : catchingUp ? "post-wake sync" :
@@ -627,7 +729,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	 */
 	function canAutoNap(sequence: number, opts?: { ignoreNapInFlight?: boolean }): boolean {
 		checkResume();
-		return sequence === idleSequence && armed && flowController.ownsRunner && !catchingUp &&
+		return sequence === idleSequence && armed && flowController.canLeadAutoNap && !catchingUp &&
 			(!napInFlight || Boolean(opts?.ignoreNapInFlight)) &&
 			!!activeCtx?.isIdle() && !compacting && !isReservedByAnotherWake(activeCtx) &&
 			!store.items.some(i => i.status === "open") && !flowController.getActiveFlowViews().some(isActiveFlowWorking);
@@ -636,6 +738,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	async function scheduleIdleNapCheck(myGen: number): Promise<void> {
 		if (myGen !== generation) return;
 		disarmIdleNapTimer();
+		syncSessionPresence();
 		const sequence = idleSequence;
 		function retry(reason: string, delayMs = 60_000, kind: NapTimer["kind"] = "retry") {
 			if (sequence !== idleSequence || myGen !== generation) return;
@@ -647,7 +750,9 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		try {
 			const cfg = loadSentinelHostConfig();
 			if (!cfg?.autoNapIdleMin || !canAutoNap(sequence)) return;
-			if (!flowController.ownsAutoNap) return retry("another runner active");
+			const hostEval = evaluateHostAutoNap(preNapPeer?.listLiveSessions() ?? [], process.pid);
+			if (hostEval.role === "follower") return retry(`coordinated by ${hostEval.leaderLabel}`);
+			if (hostEval.role === "blocked") return retry(`blocked by ${hostEval.blocker}`);
 			const [safety, lastPtyInputMs] = await Promise.all([
 				checkLocalSafetyForNap({ activeFlows: flowController.getActiveFlowViews(), exec }),
 				getLatestUserPtyInputAtMs(exec),
@@ -656,7 +761,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const now = Date.now();
 			const decision = evaluateIdleNap({
 				nowMs: now, idleWindowMs: cfg.autoNapIdleMin * 60_000,
-				lastShepherdActivityMs, lastPtyInputMs, cooldownUntilMs: napCooldownUntilMs,
+				lastShepherdActivityMs: Math.max(lastShepherdActivityMs, hostEval.latestActivityMs),
+				lastPtyInputMs, cooldownUntilMs: napCooldownUntilMs,
 				hasActiveWork: safety.hasActiveFlowWork, hasExternalBuild: safety.hasExternalBuild,
 			});
 			if (decision.action === "disarm") return;
@@ -760,6 +866,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	}
 
 	function renderUI(ctx: ExtensionContext | null = activeCtx) {
+		syncSessionPresence();
 		sidebar.sync();
 		if (!ctx || !ctx.hasUI) return;
 
@@ -910,7 +1017,15 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	}
 
 	function tryDispatchNext(ctx: ExtensionContext | null = activeCtx): boolean {
-		if (!armed || !flowController.ownsRunner || !ctx || compacting) return false;
+		if (!armed || !flowController.canDispatchWatch || !ctx || compacting) return false;
+		if (
+			preNapPeer &&
+			preNapPeer.listLiveSessions().some(
+				(s) => s.pid < process.pid && s.armed === true && s.projectRoot === projectRoot,
+			)
+		) {
+			return false;
+		}
 		if (!ctx.isIdle()) return false;
 		if (isReservedByAnotherWake(ctx)) return false;
 
@@ -1323,15 +1438,14 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		compacting = false;
 		preNapCompacting = false;
 		preNapPeer?.stop();
-		preNapPeer = null;
 		compactEpoch = { attempted: false };
-		if (loadSentinelHostConfig()) {
-			preNapPeer = new PreNapCompactPeer({
-				baseDir: getStoreDir(),
-				onCompactRequest: (threshold) => compactSelfBeforeNap(threshold),
-			});
-			preNapPeer.start();
-		}
+		preNapPeer = new PreNapCompactPeer({
+			baseDir: getStoreDir(),
+			onCompactRequest: (threshold) => compactSelfBeforeNap(threshold),
+			getNapContribution: () => buildNapContribution(),
+			isBusy: () => isSessionBusyForNap(),
+		});
+		preNapPeer.start();
 		polling = false;
 		epicLoading = false;
 		hasPendingCiBuffer = false;
@@ -1350,8 +1464,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (ctx.mode === "tui") {
 			sidebar.mount(ctx);
 		}
-		void flowController.onSessionStart(ctx).then(() => scheduleIdleNapCheck(myGen));
+		void flowController.onSessionStart(ctx).then(() => {
+			syncSessionPresence();
+			void scheduleIdleNapCheck(myGen);
+		});
 		renderUI(ctx);
+		syncSessionPresence();
 
 		if (epicConfig && ctx.hasUI) {
 			const cachedEpic = store.epic && store.epic.epicNumber === epicConfig.epic ? store.epic : null;
@@ -1381,6 +1499,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const res = getReservation(ctx);
 		res.sentAt = undefined;
 		flowController.onAgentStart();
+		syncSessionPresence();
 	});
 
 	pi.on("session_before_compact", () => {

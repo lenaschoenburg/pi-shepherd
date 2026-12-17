@@ -327,6 +327,11 @@ function liveLockPid(lockPath: string): number | null {
 	}
 }
 
+export function hasExistingFlowStore(projectRoot: string): boolean {
+	const { dbPath, legacyDbPath } = resolveStoragePaths(projectRoot);
+	return fs.existsSync(dbPath) || fs.existsSync(legacyDbPath);
+}
+
 export function hasLiveRunner(projectRoot: string, includeLegacy = false): boolean {
 	const { lockPath, dbPath, legacyDbPath, legacyLockPath } = resolveStoragePaths(projectRoot);
 	if (fs.existsSync(lockPath) && liveLockPid(lockPath) !== null) return true;

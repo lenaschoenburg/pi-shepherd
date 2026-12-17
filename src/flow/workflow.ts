@@ -1,4 +1,5 @@
 import { MAX_FLAKE_RERUNS_PER_SHA, publishWriter, rerunFailures } from "./executor.ts";
+import { admitLocalSlot, type HostLocalSlots } from "./local-slots.ts";
 import { StepDoc } from "./tools.ts";
 import { markItemsSeen } from "../feedback.ts";
 import { prFacts, reviewFacts } from "../pr-status.ts";
@@ -218,6 +219,12 @@ export function upsertFlowInLedger(
 }
 
 
+function effectiveInput(input: PRDeliveryInput, cp: PRDeliveryCheckpoint): PRDeliveryInput {
+	return cp.baseBranch && cp.baseBranch !== input.baseBranch
+		? { ...input, baseBranch: cp.baseBranch }
+		: input;
+}
+
 /**
  * Build the `PRDeliveryTask` durable state machine.
  *
@@ -241,8 +248,9 @@ export function createPRDeliveryTask(params: {
 	onPrPolled?: (pr: PrSummary) => void;
 	maxConcurrentLocalSteps?: number;
 	localSlotPollMs?: number;
+	localSlots?: HostLocalSlots;
 }) {
-	const { gateway, writerToolsExt, readOnlyToolsExt, contextExt, coordExt, notify, getCiStats, onPrPolled } = params;
+	const { gateway, writerToolsExt, readOnlyToolsExt, contextExt, coordExt, notify, getCiStats, onPrPolled, localSlots } = params;
 	const maxConcurrentLocalSteps = Math.max(0, params.maxConcurrentLocalSteps ?? 0);
 	const localSlotPollMs = Math.max(20, params.localSlotPollMs ?? 5_000);
 
@@ -336,12 +344,41 @@ export function createPRDeliveryTask(params: {
 			const expected = opts.step === "human_fix" ? "human_review_loop" : "bot_review_loop";
 			if (await routeLifecycle(taskId, input, cp, runtime, context, current, expected)) return;
 			if (cp.watermark.lastSha && cp.watermark.lastSha !== current.headRefOid) throw new Error("PR head changed before writer launch; inspect and retry");
-			if (opts.readyPush === "conflict" && current.mergeable !== "CONFLICTING") {
-				throw new Error("Conflict permission expired; retry with current PR state");
+			if (opts.readyPush === "conflict") {
+				if (current.mergeable !== "CONFLICTING") {
+					throw new Error("Conflict permission expired; retry with current PR state");
+				}
+				const expectedBase = cp.baseBranch || input.baseBranch;
+				if (current.baseRefName && current.baseRefName !== expectedBase) {
+					// Base retargeted while waiting for a build slot — reset the unexecuted conflict watermark
+					// and return cleanly to human_review_loop (using pre-admission `cp`) to replan against the new base.
+					const retargetedCp = stripUndefined<PRDeliveryCheckpoint>({
+						...cp,
+						phase: "human_review_loop",
+						baseBranch: current.baseRefName,
+						watermark: stripUndefined({ ...cp.watermark, conflictNotifiedForSha: undefined }),
+						queuedStep: undefined,
+						waitStep: undefined,
+						waitConversationId: undefined,
+						waitSignalKey: undefined,
+					});
+					await runtime.commit(async (tx) => {
+						upsertFlowInLedger(await tx.doc(FlowLedgerDoc), input, taskId, runtime.now(), {
+							phase: "human_review_loop",
+							baseBranch: current.baseRefName,
+							statusLine: `PR base retargeted to ${current.baseRefName} while queued — replanning`,
+							activeConversationId: undefined,
+							controlKey: undefined,
+						});
+						return { status: "running", checkpoint: retargetedCp };
+					}, context);
+					notify();
+					return;
+				}
 			}
 			if (!admission.watermark.lastSha) admission.watermark = { ...admission.watermark, lastSha: current.headRefOid };
-			if (cp.phase === "wait_local_slot") {
-				// v1 queued prompts instructed agents to publish directly.
+			if (cp.phase === "wait_local_slot" && opts.readyPush !== "conflict") {
+				// v1 queued prompts instructed agents to publish directly (and never carried readyPush: "conflict").
 				opts = { ...opts, prompt: opts.prompt.replace(/^- \*\*Merge conflicts .*$/m, "- Stop on conflicts.") };
 			}
 		}
@@ -360,78 +397,137 @@ export function createPRDeliveryTask(params: {
 		if (convId === undefined) {
 			let createdId: number | undefined;
 			let slotBlocked = false;
-			await runtime.commit(async (tx) => {
-				const ledger = await tx.doc(FlowLedgerDoc);
-				if (needsLocalSlot) {
-					const holders = Object.values(ledger.flows).filter(
-						(f) => f.flowId !== input.flowId && isFlowHoldingLocalSlot(f),
-					);
-					if (holders.length >= maxConcurrentLocalSteps) {
-						slotBlocked = true;
-						const holderTags = holders
-							.map((h) => (h.prNumber ? `#${h.prNumber}` : h.flowId))
-							.slice(0, 2)
-							.join(", ");
-						const waitCp = stripUndefined<PRDeliveryCheckpoint>({
-							...cp,
-							phase: "wait_local_slot",
-							seq,
-							queuedStep: opts,
-							waitStep: undefined,
-							waitReturnPhase: undefined,
-							waitConversationId: undefined,
-							waitSignalKey: undefined,
+			let acquiredHostSlot = false;
+			try {
+				await runtime.commit(async (tx) => {
+					const ledger = await tx.doc(FlowLedgerDoc);
+					if (needsLocalSlot) {
+						const slotRes = admitLocalSlot({
+							localSlots,
+							limit: maxConcurrentLocalSteps,
+							flowId: input.flowId,
+							prNumber: cp.prNumber,
+							projectRoot: input.projectRoot,
+							step: opts.step,
+							ledgerFlows: ledger.flows,
+							isLedgerHolder: (f) => isFlowHoldingLocalSlot(f as FlowSummaryRecord),
 						});
+						if (!slotRes.acquired) {
+							slotBlocked = true;
+							const waitCp = stripUndefined<PRDeliveryCheckpoint>({
+								...cp,
+								phase: "wait_local_slot",
+								seq,
+								queuedStep: opts,
+								waitStep: undefined,
+								waitReturnPhase: undefined,
+								waitConversationId: undefined,
+								waitSignalKey: undefined,
+							});
+							upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+								phase: "wait_local_slot",
+								statusLine: `queued for local build slot (busy: ${slotRes.holderTags}) → ${opts.step}`,
+								reviewRound: waitCp.reviewRound,
+								botFixRound: waitCp.botFixRound,
+								prNumber: waitCp.prNumber,
+								prUrl: waitCp.prUrl,
+								activeConversationId: undefined,
+								controlKey,
+								gateKey: undefined,
+								pendingAttention: undefined,
+							});
+							return {
+								status: "sleeping",
+								until: runtime.now() + localSlotPollMs,
+								signals: [ControlSignal.key(controlKey)],
+								checkpoint: waitCp,
+							};
+						}
+						acquiredHostSlot = Boolean(localSlots);
+					}
+
+					const created = await tx.createConversation({
+						ownership: { kind: "task", taskId },
+					});
+					(await tx.doc(StepDoc, created.id)).repo = input.repo;
+					await configure(tx, created.id, {
+						model: toModelRef(parsed),
+						thinkingLevel: parsed.thinkingLevel,
+						cwd: input.worktree,
+						maxTurns: input.maxTurnsPerStep,
+						extensions,
+						instructions: makeFlowTag(input.flowId, opts.step),
+					});
+					createdId = Number(created.id);
+					// Atomically reserve the local build slot in the same SQLite transaction to eliminate TOCTOU races
+					if (needsLocalSlot) {
 						upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
-							phase: "wait_local_slot",
-							statusLine: `queued for local build slot (busy: ${holderTags}) → ${opts.step}`,
-							reviewRound: waitCp.reviewRound,
-							botFixRound: waitCp.botFixRound,
-							prNumber: waitCp.prNumber,
-							prUrl: waitCp.prUrl,
-							activeConversationId: undefined,
+							phase: opts.step,
+							statusLine: opts.statusLine,
+							reviewRound: cp.reviewRound,
+							botFixRound: cp.botFixRound,
+							prNumber: cp.prNumber,
+							prUrl: cp.prUrl,
+							activeConversationId: createdId,
+							lastConversationId: createdId,
+							stepStartedAt: runtime.now(),
 							controlKey,
 							gateKey: undefined,
 							pendingAttention: undefined,
 						});
-						return {
-							status: "sleeping",
-							until: runtime.now() + localSlotPollMs,
-							signals: [ControlSignal.key(controlKey)],
-							checkpoint: waitCp,
-						};
 					}
-				}
-
-				const created = await tx.createConversation({
-					ownership: { kind: "task", taskId },
+					return undefined;
+				}, context);
+			} catch (err) {
+				if (acquiredHostSlot) localSlots?.release(input.flowId);
+				throw err;
+			}
+			if (slotBlocked) {
+				notify();
+				return;
+			}
+			convId = await runtime.memo(`conv.${seq}`, createdId!, context);
+		} else if (needsLocalSlot && localSlots) {
+			// Durable replay of a memoized launch after restart/close: re-acquire host slot before submitting
+			let slotBlocked = false;
+			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				const slotRes = admitLocalSlot({
+					localSlots,
+					limit: maxConcurrentLocalSteps,
+					flowId: input.flowId,
+					prNumber: cp.prNumber,
+					projectRoot: input.projectRoot,
+					step: opts.step,
+					ledgerFlows: ledger.flows,
+					isLedgerHolder: (f) => isFlowHoldingLocalSlot(f as FlowSummaryRecord),
 				});
-				(await tx.doc(StepDoc, created.id)).repo = input.repo;
-				await configure(tx, created.id, {
-					model: toModelRef(parsed),
-					thinkingLevel: parsed.thinkingLevel,
-					cwd: input.worktree,
-					maxTurns: input.maxTurnsPerStep,
-					extensions,
-					instructions: makeFlowTag(input.flowId, opts.step),
-				});
-				createdId = Number(created.id);
-				// Atomically reserve the local build slot in the same SQLite transaction to eliminate TOCTOU races
-				if (needsLocalSlot) {
+				if (!slotRes.acquired) {
+					slotBlocked = true;
+					const waitCp = stripUndefined<PRDeliveryCheckpoint>({
+						...cp,
+						phase: "wait_local_slot",
+						seq,
+						queuedStep: opts,
+						waitStep: undefined,
+						waitReturnPhase: undefined,
+						waitConversationId: undefined,
+						waitSignalKey: undefined,
+					});
 					upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
-						phase: opts.step,
-						statusLine: opts.statusLine,
-						reviewRound: cp.reviewRound,
-						botFixRound: cp.botFixRound,
-						prNumber: cp.prNumber,
-						prUrl: cp.prUrl,
-						activeConversationId: createdId,
-						lastConversationId: createdId,
-						stepStartedAt: runtime.now(),
+						phase: "wait_local_slot",
+						statusLine: `queued for local build slot (busy: ${slotRes.holderTags}) → ${opts.step}`,
+						activeConversationId: undefined,
 						controlKey,
 						gateKey: undefined,
 						pendingAttention: undefined,
 					});
+					return {
+						status: "sleeping",
+						until: runtime.now() + localSlotPollMs,
+						signals: [ControlSignal.key(controlKey)],
+						checkpoint: waitCp,
+					};
 				}
 				return undefined;
 			}, context);
@@ -439,7 +535,6 @@ export function createPRDeliveryTask(params: {
 				notify();
 				return;
 			}
-			convId = await runtime.memo(`conv.${seq}`, createdId!, context);
 		}
 
 		const conv = await runtime.conversation(convId as ConversationId, context);
@@ -523,6 +618,7 @@ export function createPRDeliveryTask(params: {
 			const conv = await runtime.conversation(activeConvId, context);
 			if (conv) await conv.abort(context);
 		}
+		localSlots?.release(input.flowId);
 
 		const nextSeq = cp.seq + 1;
 		const nextCtlKey = `ctl-${nextSeq}`;
@@ -622,6 +718,7 @@ export function createPRDeliveryTask(params: {
 			error?: string;
 		},
 	): Promise<void> {
+		localSlots?.release(input.flowId);
 		const seq = cp.seq + 1;
 		const gateKey = `gate-${seq}`;
 		const controlKey = `ctl-${seq}`;
@@ -706,6 +803,11 @@ export function createPRDeliveryTask(params: {
 				cp.consecutivePollErrors !== undefined
 					? stripUndefined<PRDeliveryCheckpoint>({ ...cp, consecutivePollErrors: undefined })
 					: cp;
+			const liveBase = snapshot.baseRefName?.trim();
+			const syncedCp =
+				liveBase && liveBase !== (cleanCp.baseBranch || input.baseBranch)
+					? { ...cleanCp, baseBranch: liveBase }
+					: cleanCp;
 			const observed = {
 				headSha: snapshot.headRefOid,
 				reviewIds: snapshot.reviews.filter(r => r.state !== "PENDING").map(r => r.id),
@@ -714,10 +816,13 @@ export function createPRDeliveryTask(params: {
 			};
 			await runtime.commit(async tx => {
 				const flow = (await tx.doc(FlowLedgerDoc)).flows[input.flowId];
-				if (flow && JSON.stringify(flow.observed) !== JSON.stringify(observed)) flow.observed = observed;
+				if (flow) {
+					if (JSON.stringify(flow.observed) !== JSON.stringify(observed)) flow.observed = observed;
+					if (liveBase && flow.baseBranch !== liveBase) flow.baseBranch = liveBase;
+				}
 				return undefined;
 			}, context);
-			return { ok: true, snapshot, cp: cleanCp };
+			return { ok: true, snapshot, cp: syncedCp };
 		} catch (err) {
 			const msg = formatErrorMessage(err);
 			const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 140);
@@ -931,8 +1036,13 @@ export function createPRDeliveryTask(params: {
 				// Avoid polling GitHub every slot tick. Reservation itself remains transactional.
 				if (cp.prNumber && maxConcurrentLocalSteps > 0) {
 					const ledger = await runtime.snapshot(FlowLedgerDoc, context);
-					const holders = Object.values(ledger?.flows ?? {}).filter(f => f.flowId !== task.input.flowId && isFlowHoldingLocalSlot(f));
-					if (holders.length >= maxConcurrentLocalSteps) {
+					const blocked = localSlots
+						? localSlots.listHolders({
+								excludeFlowId: task.input.flowId,
+								isLocalFlowActive: (id) => Boolean(ledger?.flows?.[id] && isFlowHoldingLocalSlot(ledger.flows[id]!)),
+							}).length >= maxConcurrentLocalSteps
+						: Object.values(ledger?.flows ?? {}).filter(f => f.flowId !== task.input.flowId && isFlowHoldingLocalSlot(f)).length >= maxConcurrentLocalSteps;
+					if (blocked) {
 						return sleepAfterStep(task, cp, runtime, context, localSlotPollMs, `queued for local build slot → ${queued.step}`);
 					}
 				}
@@ -1042,6 +1152,7 @@ export function createPRDeliveryTask(params: {
 				}
 
 				const settled = settledSig.value;
+				localSlots?.release(task.input.flowId);
 				if (settled.status !== "done" || settled.type !== "input") {
 					const reason =
 						settled.status === "unanswered"
@@ -1219,10 +1330,11 @@ export function createPRDeliveryTask(params: {
 						updatedDesc = refreshed.description;
 						descNote = " (PR description refreshed)";
 					}
-					const diffStat = cp.lastDiffStat ?? (await gateway.getDiffStat(task.input.worktree, task.input.baseBranch));
+					const effInput = effectiveInput(task.input, cp);
+					const diffStat = cp.lastDiffStat ?? (await gateway.getDiffStat(task.input.worktree, effInput.baseBranch));
 					await parkForAttention(
 						task.id,
-						task.input,
+						effInput,
 						{
 							...baseNext,
 							prDescription: updatedDesc,
@@ -1239,7 +1351,7 @@ export function createPRDeliveryTask(params: {
 							notificationText: [
 								`[shepherd:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} is ready for your Ready-for-Human-Review gate${descNote}!`,
 								`URL: ${cp.prUrl ?? ""}`,
-								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
+								`Branch: ${task.input.branch} -> ${effInput.baseBranch}`,
 								`Diff stat:\n${diffStat}`,
 								"",
 								`Approve to mark Ready & assign reviewers: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
@@ -1289,9 +1401,10 @@ export function createPRDeliveryTask(params: {
 					}
 					if (verdict === "CODE_FIX_NEEDED") {
 						const round = cp.botFixRound + 1;
-						return startAgentStep(task.id, task.input, { ...next, pendingCiChecks: cp.pendingCiChecks, phase: "wait_agent" }, runtime, context, {
+						const effInput = effectiveInput(task.input, cp);
+						return startAgentStep(task.id, effInput, { ...next, pendingCiChecks: cp.pendingCiChecks, phase: "wait_agent" }, runtime, context, {
 							step: "bot_fix", modelSpec: task.input.models.fix, readOnly: false, returnPhase: target,
-							prompt: buildBotFixPrompt({ input: task.input, prNumber: cp.prNumber!, failedChecks: cp.pendingCiChecks ?? [], botFeedback: [], round, triageDiagnosis: summary }),
+							prompt: buildBotFixPrompt({ input: effInput, prNumber: cp.prNumber!, failedChecks: cp.pendingCiChecks ?? [], botFeedback: [], round, triageDiagnosis: summary }),
 							statusLine: `fixing CI on Draft PR #${cp.prNumber} (round ${round})`,
 						});
 					}
@@ -1326,13 +1439,14 @@ export function createPRDeliveryTask(params: {
 						return;
 					}
 					if (triaged.classification === "SIMPLE_NIT" && cp.prNumber !== undefined) {
-						await startAgentStep(task.id, task.input, baseNext, runtime, context, {
+						const effInput = effectiveInput(task.input, cp);
+						await startAgentStep(task.id, effInput, baseNext, runtime, context, {
 							step: "human_fix",
 							readyPush: "additive",
 							modelSpec: task.input.models.fix,
 							readOnly: false,
 							prompt: buildHumanFixPrompt({
-								input: task.input,
+								input: effInput,
 								prNumber: cp.prNumber,
 								reason: "Simple human review nit",
 								feedback,
@@ -1497,6 +1611,7 @@ export function createPRDeliveryTask(params: {
 					}
 				}
 
+				const effInput = effectiveInput(task.input, activeCp);
 				if (hasNewCiFailure || botFeedback.length > 0) {
 					// Cheap read-only CI triage first when ONLY CI failed (0 bot review threads) and ciTriage model is configured:
 					// runs outside LOCAL_BUILD_STEPS so upstream flakes never block another PR's Gradle build or burn botFixRound!
@@ -1517,12 +1632,12 @@ export function createPRDeliveryTask(params: {
 								...(c.url ? { url: c.url } : {}),
 							})),
 						});
-						await startAgentStep(task.id, task.input, triageCp, runtime, context, {
+						await startAgentStep(task.id, effInput, triageCp, runtime, context, {
 							step: "ci_triage",
 							modelSpec: ciTriageModel,
 							readOnly: true,
 							prompt: buildCiTriagePrompt({
-								input: task.input,
+								input: effInput,
 								prNumber: snapshot.number,
 								failedChecks: checks.failedChecks,
 								priorFlakeReruns,
@@ -1545,12 +1660,12 @@ export function createPRDeliveryTask(params: {
 						watermark: wm,
 					};
 
-					await startAgentStep(task.id, task.input, fixCp, runtime, context, {
+					await startAgentStep(task.id, effInput, fixCp, runtime, context, {
 						step: "bot_fix",
 						modelSpec: task.input.models.fix,
 						readOnly: false,
 						prompt: buildBotFixPrompt({
-							input: task.input,
+							input: effInput,
 							prNumber: snapshot.number,
 							failedChecks: hasNewCiFailure ? checks.failedChecks : [],
 							botFeedback,
@@ -1563,7 +1678,7 @@ export function createPRDeliveryTask(params: {
 				}
 
 				if (plan.ready) {
-					const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
+					const diffStat = await gateway.getDiffStat(task.input.worktree, effInput.baseBranch);
 					const localSha = await gateway.getHeadSha(task.input.worktree).catch(() => snapshot.headRefOid);
 					const currentSha = localSha || snapshot.headRefOid;
 					const shaChanged =
@@ -1577,7 +1692,7 @@ export function createPRDeliveryTask(params: {
 						const newCommitLog = await gateway.getCommitLog(task.input.worktree, cp.describedSha);
 						await startAgentStep(
 							task.id,
-							task.input,
+							effInput,
 							{ ...activeCp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
 							runtime,
 							context,
@@ -1586,7 +1701,7 @@ export function createPRDeliveryTask(params: {
 								modelSpec: task.input.models.describe || "github-copilot/gemini-4-neon:high",
 								readOnly: true,
 								prompt: buildRefreshPrDescriptionPrompt({
-									input: task.input,
+									input: effInput,
 									prNumber: snapshot.number,
 									existingDescription: cp.prDescription ?? "",
 									newCommitLog,
@@ -1612,7 +1727,7 @@ export function createPRDeliveryTask(params: {
 
 					await parkForAttention(
 						task.id,
-						task.input,
+						effInput,
 						{ ...activeCp, prNodeId: snapshot.id, prUrl: snapshot.url, lastDiffStat: diffStat, watermark: wm },
 						runtime,
 						context,
@@ -1624,7 +1739,7 @@ export function createPRDeliveryTask(params: {
 							notificationText: [
 								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} is ready for your Ready-for-Human-Review gate!`,
 								`URL: ${snapshot.url}`,
-								`Branch: ${task.input.branch} -> ${task.input.baseBranch}`,
+								`Branch: ${task.input.branch} -> ${effInput.baseBranch}`,
 								botCapNote,
 								`Diff stat:\n${diffStat}`,
 								"",
@@ -1736,10 +1851,11 @@ export function createPRDeliveryTask(params: {
 				}
 
 				if (decision.decision === "revise" && cp.prNumber !== undefined) {
+					const effInput = effectiveInput(task.input, cp);
 					const resetWm = { ...retryWatermark(cp.watermark), copilotCompleted: false };
 					await startAgentStep(
 						task.id,
-						task.input,
+						effInput,
 						{ ...cp, botFixRound: 0, watermark: resetWm },
 						runtime,
 						context,
@@ -1748,7 +1864,7 @@ export function createPRDeliveryTask(params: {
 							modelSpec: task.input.models.fix,
 							readOnly: false,
 							prompt: buildHumanFixPrompt({
-								input: task.input,
+								input: effInput,
 								prNumber: cp.prNumber,
 								reason: "Author requested changes before marking PR ready for human review",
 								extraGuidance: decision.message ?? "Address the requested tweaks.",
@@ -1866,9 +1982,10 @@ export function createPRDeliveryTask(params: {
 						`CI still failing on Ready PR #${snapshot.number} at ${snapshot.headRefOid}`);
 				}
 				if (plan.kind === "fix" || plan.kind === "triage") {
+					const effInput = effectiveInput(task.input, activeCp);
 					const next = { ...activeCp, prUrl: snapshot.url, watermark: wm, pendingFeedback: plan.feedback };
-					const args = { input: task.input, prNumber: snapshot.number, feedback: plan.feedback };
-					return startAgentStep(task.id, task.input, next, runtime, context, plan.kind === "fix" ? {
+					const args = { input: effInput, prNumber: snapshot.number, feedback: plan.feedback };
+					return startAgentStep(task.id, effInput, next, runtime, context, plan.kind === "fix" ? {
 						step: "human_fix", modelSpec: task.input.models.fix, readOnly: false, returnPhase: "human_review_loop",
 						readyPush: plan.hasConflict ? "conflict" : "additive",
 						prompt: buildHumanFixPrompt({ ...args, reason: plan.reason, failedChecks: plan.failedChecks, hasConflict: plan.hasConflict, allowStageReply: false }),
@@ -2029,12 +2146,17 @@ export function createPRDeliveryTask(params: {
 						const expected = retryPhase === "human_review_loop" ? "human_review_loop" : "bot_review_loop";
 						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, expected)) return;
 						const isDraft = current.isDraft;
+						const liveBase = current.baseRefName?.trim();
+						const syncedCp = liveBase && liveBase !== (cp.baseBranch || task.input.baseBranch)
+							? { ...cp, baseBranch: liveBase }
+							: cp;
+						const effInput = effectiveInput(task.input, syncedCp);
 						const nextWm = retryWatermark(cp.watermark);
 						await startAgentStep(
 							task.id,
-							task.input,
+							effInput,
 							{
-								...cp,
+								...syncedCp,
 								...(isDraft ? { botFixRound: 0 } : { humanAutoFixRounds: undefined }),
 								watermark: nextWm,
 								pendingDraftReply: undefined,
@@ -2047,7 +2169,7 @@ export function createPRDeliveryTask(params: {
 								modelSpec: task.input.models.fix,
 								readOnly: false,
 								prompt: buildHumanFixPrompt({
-									input: task.input,
+									input: effInput,
 									prNumber: cp.prNumber,
 									reason: "Addressing escalated feedback per Coordinator/Author decision",
 									feedback,
