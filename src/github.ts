@@ -1,4 +1,4 @@
-import { appendPendingSuiteChecks, parseContextNodes, PENDING_SUITE_STATUSES, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
+import { appendPendingSuiteChecks, isCheckPending, isCheckRealFailure, parseContextNodes, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
 import { threadComments } from "./feedback.ts";
 /**
  * Thin GitHub (`gh`) and local `git worktree` I/O layer.
@@ -33,6 +33,61 @@ export type ExecFn = (
 
 const BATCH_SIZE = 8;
 const MAX_PAGINATION_PAGES = 10;
+
+export const CHECK_CONTEXT_NODES_FRAGMENT = `
+                __typename
+                ... on CheckRun {
+                  name
+                  status
+                  conclusion
+                  detailsUrl
+                  startedAt
+                  completedAt
+                  checkSuite {
+                    createdAt
+                    workflowRun { createdAt workflow { name } }
+                  }
+                }
+                ... on StatusContext {
+                  context
+                  state
+                  targetUrl
+                  createdAt
+                }`;
+
+export const MERGE_QUEUE_ENTRY_DETAIL_FIELDS = `
+        id
+        position
+        state
+        enqueuedAt
+        estimatedTimeToMerge
+        headCommit {
+          oid
+          statusCheckRollup {
+            contexts(first: 100) {
+              nodes {${CHECK_CONTEXT_NODES_FRAGMENT}
+              }
+            }
+          }
+        }
+        mergeQueue {
+          entries(first: 10) {
+            nodes {
+              position
+              state
+              pullRequest { number }
+              headCommit {
+                oid
+                statusCheckRollup {
+                  contexts(first: 100) {
+                    nodes {${CHECK_CONTEXT_NODES_FRAGMENT}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`;
 
 const PR_FIELDS_FRAGMENT = `
 fragment PrFields on PullRequest {
@@ -114,26 +169,7 @@ fragment PrFields on PullRequest {
           state
           contexts(first: 100) {
             pageInfo { hasNextPage endCursor }
-            nodes {
-              __typename
-              ... on CheckRun {
-                name
-                status
-                conclusion
-                detailsUrl
-                startedAt
-                completedAt
-                checkSuite {
-                  createdAt
-                  workflowRun { createdAt workflow { name } }
-                }
-              }
-              ... on StatusContext {
-                context
-                state
-                targetUrl
-                createdAt
-              }
+            nodes {${CHECK_CONTEXT_NODES_FRAGMENT}
             }
           }
         }
@@ -166,7 +202,7 @@ interface RawThreadNode {
 	};
 }
 
-interface RawMergeQueuePeer {
+export interface RawMergeQueuePeer {
 	position?: number;
 	state?: string;
 	pullRequest?: { number?: number } | null;
@@ -180,7 +216,8 @@ interface RawMergeQueuePeer {
 	} | null;
 }
 
-interface RawMergeQueueEntry {
+export interface RawMergeQueueEntry {
+	id?: string;
 	position?: number;
 	state?: string;
 	enqueuedAt?: string;
@@ -198,6 +235,44 @@ interface RawMergeQueueEntry {
 			nodes?: RawMergeQueuePeer[];
 		} | null;
 	} | null;
+}
+
+export function parseMergeQueueEntry(mqRaw: RawMergeQueueEntry | null | undefined): MergeQueueEntrySnapshot | undefined {
+	if (!mqRaw) return undefined;
+	const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw.mergeQueue?.entries?.nodes ?? [])
+		.filter((p): p is RawMergeQueuePeer => Boolean(p && typeof p.position === "number"))
+		.map((p) => ({
+			position: p.position!,
+			prNumber: typeof p.pullRequest?.number === "number" ? p.pullRequest.number : undefined,
+			state: p.state ?? "QUEUED",
+			headCommitOid: p.headCommit?.oid ?? undefined,
+			checks: parseContextNodes(p.headCommit?.statusCheckRollup?.contexts?.nodes),
+		}));
+	return {
+		position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
+		state: mqRaw.state ?? "QUEUED",
+		enqueuedAt: mqRaw.enqueuedAt ?? undefined,
+		estimatedTimeToMergeSec:
+			typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
+		headCommitOid: mqRaw.headCommit?.oid ?? undefined,
+		checks: parseContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
+		...(mqPeers.length > 0 ? { peers: mqPeers } : {}),
+	};
+}
+
+/** True when page 1 already proves an unchanged known-green SHA has zero pending/failing checks. */
+export function isPage1CleanGreen(
+	rollupState: string | undefined,
+	headOid: string,
+	knownGreenSha: string | undefined,
+	checks: readonly CheckItemSnapshot[],
+): boolean {
+	return (
+		rollupState === "SUCCESS" &&
+		Boolean(headOid) &&
+		knownGreenSha === headOid &&
+		checks.every((c) => !isCheckPending(c) && !isCheckRealFailure(c))
+	);
 }
 
 interface RawPrNode {
@@ -364,13 +439,7 @@ async function fetchRemainingChecks(
 								statusCheckRollup {
 									contexts(first: 100, after: ${JSON.stringify(cursor)}) {
 										pageInfo { hasNextPage endCursor }
-										nodes {
-											__typename
-											... on CheckRun {
-												name status conclusion detailsUrl startedAt completedAt
-												checkSuite { createdAt workflowRun { createdAt workflow { name } } }
-											}
-											... on StatusContext { context state targetUrl createdAt }
+										nodes {${CHECK_CONTEXT_NODES_FRAGMENT}
 										}
 									}
 								}
@@ -442,46 +511,7 @@ async function fetchMergeQueueDetails(
 	const query = `query {
 		repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) {
 			pullRequest(number: ${prNumber}) {
-				mergeQueueEntry {
-					position state enqueuedAt estimatedTimeToMerge
-					headCommit {
-						oid
-						statusCheckRollup {
-							contexts(first: 100) {
-								nodes {
-									__typename
-									... on CheckRun {
-										name status conclusion detailsUrl startedAt completedAt
-										checkSuite { createdAt workflowRun { createdAt workflow { name } } }
-									}
-									... on StatusContext { context state targetUrl createdAt }
-								}
-							}
-						}
-					}
-					mergeQueue {
-						entries(first: 10) {
-							nodes {
-								position state
-								pullRequest { number }
-								headCommit {
-									oid
-									statusCheckRollup {
-										contexts(first: 100) {
-											nodes {
-												__typename
-												... on CheckRun {
-													name status conclusion detailsUrl startedAt completedAt
-													checkSuite { createdAt workflowRun { createdAt workflow { name } } }
-												}
-												... on StatusContext { context state targetUrl createdAt }
-											}
-										}
-									}
-								}
-							}
-						}
-					}
+				mergeQueueEntry {${MERGE_QUEUE_ENTRY_DETAIL_FIELDS}
 				}
 			}
 		}
@@ -600,22 +630,7 @@ ${PR_FIELDS_FRAGMENT}`;
 
 			// Skip redundant page 2+ pagination when this PR is already known green on the exact same SHA
 			// and GitHub's aggregate rollup is SUCCESS with zero pending/failing items on page 1!
-			const page1CleanGreen =
-				rollupState === "SUCCESS" &&
-				Boolean(headOid) &&
-				options?.knownGreenShas?.get(prNum) === headOid &&
-				checks.every((c) => {
-					const st = c.status.toUpperCase();
-					const conc = (c.conclusion ?? "").toUpperCase();
-					return (
-						!PENDING_SUITE_STATUSES.has(st) &&
-						conc !== "FAILURE" &&
-						conc !== "TIMED_OUT" &&
-						conc !== "ACTION_REQUIRED" &&
-						conc !== "STARTUP_FAILURE" &&
-						conc !== "ERROR"
-					);
-				});
+			const page1CleanGreen = isPage1CleanGreen(rollupState, headOid, options?.knownGreenShas?.get(prNum), checks);
 
 			let checksTruncated = false;
 			if (!page1CleanGreen && rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor) {
@@ -649,27 +664,7 @@ ${PR_FIELDS_FRAGMENT}`;
 					// Keep lightweight summary from batch query on transient error
 				}
 			}
-			const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw?.mergeQueue?.entries?.nodes ?? [])
-				.filter((p): p is RawMergeQueuePeer => Boolean(p && typeof p.position === "number"))
-				.map((p) => ({
-					position: p.position!,
-					prNumber: typeof p.pullRequest?.number === "number" ? p.pullRequest.number : undefined,
-					state: p.state ?? "QUEUED",
-					headCommitOid: p.headCommit?.oid ?? undefined,
-					checks: parseContextNodes(p.headCommit?.statusCheckRollup?.contexts?.nodes),
-				}));
-			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw
-				? {
-						position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
-						state: mqRaw.state ?? "QUEUED",
-						enqueuedAt: mqRaw.enqueuedAt ?? undefined,
-						estimatedTimeToMergeSec:
-							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
-						headCommitOid: mqRaw.headCommit?.oid ?? undefined,
-						checks: parseContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
-						...(mqPeers.length > 0 ? { peers: mqPeers } : {}),
-					}
-				: undefined;
+			const mergeQueueEntry = parseMergeQueueEntry(mqRaw);
 
 			snapshots.push({
 				repo,

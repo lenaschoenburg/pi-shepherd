@@ -312,6 +312,28 @@ function formatStatusReport(
 		for (const f of finished) lines.push(formatFlowLine(f));
 	}
 
+	const activeWorktrees = new Set(active.map((f) => path.resolve(f.worktree)));
+	const staleWorktrees = Array.from(
+		new Set(
+			flows
+				.filter((f) => f.phase === "done" && f.worktree && !activeWorktrees.has(path.resolve(f.worktree)))
+				.map((f) => f.worktree)
+				.filter((wt) => {
+					try {
+						// Linked git worktrees always have a `.git` file (main clones have a `.git` directory)
+						return fs.statSync(wt).isDirectory() && fs.statSync(path.join(wt, ".git")).isFile();
+					} catch {
+						return false;
+					}
+				}),
+		),
+	);
+	if (staleWorktrees.length > 0) {
+		const sample = staleWorktrees.slice(0, 3).map((wt) => path.basename(wt)).join(", ");
+		const extra = staleWorktrees.length > 3 ? ` (+${staleWorktrees.length - 3} more)` : "";
+		lines.push("", `Stale merged worktrees (${staleWorktrees.length}): ${sample}${extra} — safe to \`git worktree remove\``);
+	}
+
 	return lines.join("\n");
 }
 

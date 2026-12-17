@@ -1,11 +1,12 @@
-import { appendPendingWorkflowSuites, parseCheckContextNodes, parseContextNodes, isCheckPending, isCheckRealFailure, toCheckSnapshot, type PrCheckItem } from "../checks.ts";
+import { appendPendingWorkflowSuites, parseCheckContextNodes, toCheckSnapshot, type PrCheckItem } from "../checks.ts";
 export { appendPendingWorkflowSuites, classifyPrChecks, countActiveSiblingsInFailedWorkflows, extractWorkflowRunId, type PrCheckItem, type CheckSummary } from "../checks.ts";
 import { classifyActorKind, threadComments } from "../feedback.ts";
 export { classifyActorKind, isCopilotLogin } from "../feedback.ts";
+import { CHECK_CONTEXT_NODES_FRAGMENT, isPage1CleanGreen, MERGE_QUEUE_ENTRY_DETAIL_FIELDS, parseMergeQueueEntry } from "../github.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { GraphqlRateLimit, MergeQueueEntrySnapshot, MergeQueuePeerSnapshot } from "../types.ts";
+import type { GraphqlRateLimit, MergeQueueEntrySnapshot } from "../types.ts";
 import type { CopilotEffort, PrMetadataConfig } from "./types.ts";
 
 export interface ExecResult {
@@ -312,25 +313,7 @@ query($owner: String!, $name: String!, $number: Int!) {
               state
               contexts(first: 100) {
                 pageInfo { hasNextPage endCursor }
-                nodes {
-                  ... on CheckRun {
-                    name
-                    status
-                    conclusion
-                    detailsUrl
-                    startedAt
-                    completedAt
-                    checkSuite {
-                      createdAt
-                      workflowRun { createdAt workflow { name } }
-                    }
-                  }
-                  ... on StatusContext {
-                    context
-                    state
-                    targetUrl
-                    createdAt
-                  }
+                nodes {${CHECK_CONTEXT_NODES_FRAGMENT}
                 }
               }
             }
@@ -384,75 +367,7 @@ const POLL_MERGE_QUEUE_QUERY = `
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      mergeQueueEntry {
-        id
-        position
-        state
-        enqueuedAt
-        estimatedTimeToMerge
-        headCommit {
-          oid
-          statusCheckRollup {
-            contexts(first: 100) {
-              nodes {
-                ... on CheckRun {
-                  name
-                  status
-                  conclusion
-                  detailsUrl
-                  startedAt
-                  completedAt
-                  checkSuite {
-                    createdAt
-                    workflowRun { createdAt workflow { name } }
-                  }
-                }
-                ... on StatusContext {
-                  context
-                  state
-                  targetUrl
-                  createdAt
-                }
-              }
-            }
-          }
-        }
-        mergeQueue {
-          entries(first: 10) {
-            nodes {
-              position
-              state
-              pullRequest { number }
-              headCommit {
-                oid
-                statusCheckRollup {
-                  contexts(first: 100) {
-                    nodes {
-                      ... on CheckRun {
-                        name
-                        status
-                        conclusion
-                        detailsUrl
-                        startedAt
-                        completedAt
-                        checkSuite {
-                          createdAt
-                          workflowRun { createdAt workflow { name } }
-                        }
-                      }
-                      ... on StatusContext {
-                        context
-                        state
-                        targetUrl
-                        createdAt
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
+      mergeQueueEntry {${MERGE_QUEUE_ENTRY_DETAIL_FIELDS}
       }
     }
   }
@@ -469,25 +384,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
             statusCheckRollup {
               contexts(first: 100, after: $cursor) {
                 pageInfo { hasNextPage endCursor }
-                nodes {
-                  ... on CheckRun {
-                    name
-                    status
-                    conclusion
-                    detailsUrl
-                    startedAt
-                    completedAt
-                    checkSuite {
-                      createdAt
-                      workflowRun { createdAt workflow { name } }
-                    }
-                  }
-                  ... on StatusContext {
-                    context
-                    state
-                    targetUrl
-                    createdAt
-                  }
+                nodes {${CHECK_CONTEXT_NODES_FRAGMENT}
                 }
               }
             }
@@ -788,11 +685,7 @@ export function createGitHubGateway(
 			const checks: PrCheckItem[] = parseCheckContextNodes(rollup?.contexts?.nodes);
 			appendPendingWorkflowSuites(checks, commitNode?.checkSuites?.nodes);
 
-			const page1CleanGreen =
-				rollupState === "SUCCESS" &&
-				Boolean(headOid) &&
-				pollOpts?.knownGreenSha === headOid &&
-				checks.every((c) => !isCheckPending(toCheckSnapshot(c)) && !isCheckRealFailure(toCheckSnapshot(c)));
+			const page1CleanGreen = isPage1CleanGreen(rollupState, headOid, pollOpts?.knownGreenSha, checks.map(toCheckSnapshot));
 
 			let cursor: string | null =
 				!page1CleanGreen && rollup?.contexts?.pageInfo?.hasNextPage && rollup.contexts.pageInfo.endCursor
@@ -867,27 +760,7 @@ export function createGitHubGateway(
 					// Fall back to lightweight summary from main query
 				}
 			}
-			const mqPeers: MergeQueuePeerSnapshot[] = (mqRaw?.mergeQueue?.entries?.nodes ?? [])
-				.filter((p: any) => Boolean(p && typeof p.position === "number"))
-				.map((p: any) => ({
-					position: Number(p.position),
-					prNumber: typeof p.pullRequest?.number === "number" ? Number(p.pullRequest.number) : undefined,
-					state: String(p.state ?? "QUEUED"),
-					headCommitOid: typeof p.headCommit?.oid === "string" ? p.headCommit.oid : undefined,
-					checks: parseContextNodes(p.headCommit?.statusCheckRollup?.contexts?.nodes),
-				}));
-			const mergeQueueEntry: MergeQueueEntrySnapshot | undefined = mqRaw?.id
-				? {
-						position: typeof mqRaw.position === "number" ? mqRaw.position : 1,
-						state: String(mqRaw.state ?? "QUEUED"),
-						enqueuedAt: typeof mqRaw.enqueuedAt === "string" ? mqRaw.enqueuedAt : undefined,
-						estimatedTimeToMergeSec:
-							typeof mqRaw.estimatedTimeToMerge === "number" ? mqRaw.estimatedTimeToMerge : undefined,
-						headCommitOid: typeof mqRaw.headCommit?.oid === "string" ? mqRaw.headCommit.oid : undefined,
-						checks: parseContextNodes(mqRaw.headCommit?.statusCheckRollup?.contexts?.nodes),
-						...(mqPeers.length > 0 ? { peers: mqPeers } : {}),
-					}
-				: undefined;
+			const mergeQueueEntry = mqRaw?.id ? parseMergeQueueEntry(mqRaw) : undefined;
 
 			return {
 				number: Number(pr.number),

@@ -17,7 +17,7 @@ Polling runs inside Pi via batched `gh api graphql`. `pi-shepherd` adds three th
    - **`epic`**: renders a GitHub epic as `Epic → Feature → Task → Open PRs` with issue statuses and milestone due dates.
    Works in plain git repos without an epic config by showing your watched PRs.
 2. **Idle-waking PR backlog (`shepherd` tool + `/shepherd`)** — Polls watched PRs while Pi is idle and, with `/shepherd on`, wakes the session one event at a time: reviews, comments, CI failures, conflicts, merge-queue ejections, merges, and one-shot `onGreen`.
-3. **In-process PR delivery flows** — Optional single-PR workflows (`implement → simplify/review → draft PR → CI/bot loop → ready gate → human review loop`, ending when the PR is merged) checkpointed in SQLite via `@earendil-works/pi-durable`. Heavy local build steps can be serialized per machine with `maxConcurrentLocalSteps`.
+3. **In-process PR delivery flows** — Optional single-PR workflows (`implement → simplify/review → draft PR → CI/bot loop → ready gate → human review loop`, ending when the PR is merged) checkpointed in SQLite via `@earendil-works/pi-durable`, including automatic stacked-PR base retargeting when a parent PR merges. Heavy local build steps are serialized host-wide across all Pi sessions with `maxConcurrentLocalSteps`.
 
 State is stored per project under `~/.pi/agent/shepherd/` (`<slug>.json` and `<slug>.flows.sqlite`).
 
@@ -92,7 +92,7 @@ Optional. Machine-specific limits and environment variables that don't belong in
 }
 ```
 
-`maxConcurrentLocalSteps` defaults to `0` (unlimited).
+`maxConcurrentLocalSteps` defaults to `0` (unlimited) and is enforced host-wide across all Pi sessions via PID-validated slot leases under `~/.pi/agent/shepherd/local-slots/`.
 
 ## Commands & controls
 
