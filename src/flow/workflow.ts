@@ -2205,6 +2205,8 @@ export function createPRDeliveryTask(params: {
 					const flow = upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
 						phase: "done",
 						statusLine: `PR #${cp.prNumber ?? "?"} merged`,
+						lastSummary: cp.lastSummary,
+						lastDiffStat: cp.lastDiffStat,
 						completedAt: runtime.now(),
 						activeConversationId: undefined,
 						controlKey: undefined,

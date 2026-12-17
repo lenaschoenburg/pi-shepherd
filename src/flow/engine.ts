@@ -30,7 +30,7 @@ import { prKey, type CiTimingStats } from "../types.ts";
 import { loadBotLogins } from "../store.ts";
 import { acquirePidLock, releasePidLock } from "./config.ts";
 import { createGitHubGateway, type GitHubGateway } from "./github.ts";
-import { inspectionTools, stageReply } from "./tools.ts";
+import { inspectionTools, stageReply, StepDoc } from "./tools.ts";
 import { gateDecision, validateControl } from "./policy.ts";
 import { LOCAL_BUILD_STEPS, sumUsageCost, createPRDeliveryTask, formatErrorMessage, isFlowHoldingLocalSlot, stripUndefined, upsertFlowInLedger } from "./workflow.ts";
 export { formatErrorMessage, formatStepCostBreakdown } from "./workflow.ts";
@@ -1179,6 +1179,36 @@ export class PrFlowEngine {
 			toolTimings,
 			hungAlerts,
 		});
+	}
+
+	/** Project only the checkpoint fields needed for read-only inspection. */
+	async inspectProgress(flow: FlowSummaryRecord): Promise<string[]> {
+		const task = await this.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
+		if (!task || task.state.status === "terminal") return [];
+		const cp = task.state.checkpoint as PRDeliveryCheckpoint;
+		const input = task.input as unknown as PRDeliveryInput;
+		if (flow.gateKey && flow.gateKey !== `gate-${cp.seq}`) return ["Gate changed · refreshing…"];
+		const lines: string[] = [];
+		if (flow.activeConversationId !== undefined) {
+			const staged = await this.harness.snapshot(StepDoc, flow.activeConversationId as ConversationId, BACKGROUND_CONTEXT);
+			if (staged?.replies.length) lines.push(`Staged replies: ${staged.replies.length} · pending step completion`);
+		}
+		if (cp.phase === "awaiting_ready_ack") {
+			const reviewers = cp.reviewersOverride ?? input.prConfig.reviewers;
+			lines.push(`Reviewers: ${reviewers.join(", ") || "none configured"}`);
+		}
+		if (cp.botReviewRound) lines.push(`Bot review ${cp.botReviewRound}/${input.maxBotReviewRounds ?? 2}`);
+		if (cp.humanAutoFixRounds) lines.push(`Auto-fix ${cp.humanAutoFixRounds}/${Math.max(1, Math.min(input.maxBotFixRounds, 3))}`);
+		if (cp.watermark.waitCount) lines.push(`CI wait attempt ${cp.watermark.waitCount}/3`);
+		if (cp.pendingFeedback?.length && cp.phase === "awaiting_human_decision") {
+			for (const target of cp.pendingFeedback) {
+				const location = target.kind === "review_thread" ? `review comment #${target.commentId ?? "?"} ${target.path ?? ""}`
+					: target.kind === "issue_comment" ? "PR conversation" : "review body";
+				lines.push(`@${target.author} · ${location}: ${target.body}`);
+			}
+			if (cp.pendingFeedback.length > 1) lines.push(`${cp.pendingFeedback.length} targets · manual review required`);
+		}
+		return lines;
 	}
 
 	async inspectRecentConversation(flowId: string, limit = 16): Promise<string[]> {

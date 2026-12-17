@@ -106,6 +106,7 @@ export interface FlowHostHooks {
 	reserveWake: (ctx: ExtensionContext) => void;
 	onStateChanged: () => void;
 	onPrOpened: (prNumber: number) => void;
+	orderedFlowIds: () => string[];
 	getCiStats?: () => CiTimingStats;
 	onCiStatsUpdated?: () => void;
 }
@@ -340,20 +341,25 @@ function padBoxLine(text: string, innerWidth: number, borderColor: (s: string) =
 	return borderColor("│") + " " + clipped + " ".repeat(pad) + " " + borderColor("│");
 }
 
-class FlowWatchOverlay implements Component {
+interface WatchSnapshot {
+	flow?: FlowSummaryRecord;
+	live?: LiveFlowActivity;
+	transcript: string[];
+	progress: string[];
+}
+
+export class FlowWatchOverlay implements Component {
 	readonly #tui: TUI;
 	readonly #theme: Theme;
-	readonly #done: () => void;
-	readonly #flowId: string;
-	readonly #loadSnapshot: () => Promise<{
-		flow?: FlowSummaryRecord;
-		live?: LiveFlowActivity;
-		transcript: string[];
-	}>;
-	#flow?: FlowSummaryRecord;
-	#live?: LiveFlowActivity;
-	#transcript: string[] = [];
-	#scrollOffset = 0;
+	readonly #done: (id: string) => void;
+	readonly #ids: string[];
+	readonly #loadSnapshot: (id: string) => Promise<WatchSnapshot>;
+	#index: number;
+	#snapshot?: WatchSnapshot;
+	#scrollTop = 0;
+	#maxScroll = 0;
+	#follow = true;
+	#error?: string;
 	#timer?: ReturnType<typeof setInterval>;
 	#disposed = false;
 	#loading = false;
@@ -362,12 +368,14 @@ class FlowWatchOverlay implements Component {
 		tui: TUI,
 		theme: Theme,
 		flowId: string,
-		loadSnapshot: () => Promise<{ flow?: FlowSummaryRecord; live?: LiveFlowActivity; transcript: string[] }>,
-		done: () => void,
+		ids: string[],
+		loadSnapshot: (id: string) => Promise<WatchSnapshot>,
+		done: (id: string) => void,
 	) {
 		this.#tui = tui;
 		this.#theme = theme;
-		this.#flowId = flowId;
+		this.#ids = ids.includes(flowId) ? ids : [flowId, ...ids];
+		this.#index = this.#ids.indexOf(flowId);
 		this.#loadSnapshot = loadSnapshot;
 		this.#done = done;
 		void this.#refresh();
@@ -377,17 +385,24 @@ class FlowWatchOverlay implements Component {
 	async #refresh(): Promise<void> {
 		if (this.#disposed || this.#loading) return;
 		this.#loading = true;
+		const id = this.#ids[this.#index]!;
 		try {
-			const snap = await this.#loadSnapshot();
-			if (this.#disposed) return;
-			this.#flow = snap.flow;
-			this.#live = snap.live;
-			this.#transcript = snap.transcript;
-			this.#tui.requestRender();
+			const snap = await this.#loadSnapshot(id);
+			if (this.#disposed || id !== this.#ids[this.#index]) return;
+			if (snap.flow?.phase !== this.#snapshot?.flow?.phase || snap.flow?.pendingAttention?.id !== this.#snapshot?.flow?.pendingAttention?.id) {
+				this.#scrollTop = 0;
+				this.#follow = Boolean(snap.live && !snap.flow?.pendingAttention);
+			}
+			this.#snapshot = snap;
+			this.#error = snap.flow ? undefined : "Flow no longer available";
 		} catch {
-			// ignore transient errors during close
+			this.#error = "Refresh failed · r retry";
 		} finally {
 			this.#loading = false;
+			if (!this.#disposed) {
+				if (id !== this.#ids[this.#index]) void this.#refresh();
+				else this.#tui.requestRender();
+			}
 		}
 	}
 
@@ -404,34 +419,38 @@ class FlowWatchOverlay implements Component {
 	handleInput(data: string): void {
 		if (matchesKey(data, "escape") || data === "q" || data === "Q" || matchesKey(data, "ctrl+c")) {
 			this.dispose();
-			this.#done();
+			this.#done(this.#ids[this.#index]!);
 			return;
 		}
-		if (matchesKey(data, "up") || data === "k") {
-			this.#scrollOffset = Math.min(this.#scrollOffset + 2, Math.max(0, this.#transcript.length - 4));
-			this.#tui.requestRender();
-			return;
-		}
-		if (matchesKey(data, "down") || data === "j") {
-			this.#scrollOffset = Math.max(0, this.#scrollOffset - 2);
-			this.#tui.requestRender();
-			return;
-		}
-		if (data === "r" || data === "R") {
+		if (data === "[" || data === "]") {
+			this.#index = (this.#index + (data === "[" ? -1 : 1) + this.#ids.length) % this.#ids.length;
+			this.#snapshot = undefined;
+			this.#error = undefined;
 			void this.#refresh();
-		}
+		} else if (matchesKey(data, "up") || data === "k") {
+			this.#follow = false;
+			this.#scrollTop = Math.max(0, this.#scrollTop - 1);
+		} else if (matchesKey(data, "down") || data === "j") {
+			this.#follow = false;
+			this.#scrollTop = Math.min(this.#maxScroll, this.#scrollTop + 1);
+		} else if (matchesKey(data, "end")) this.#follow = true;
+		else if (data === "r" || data === "R") void this.#refresh();
+		else return;
+		this.#tui.requestRender();
 	}
 
 	render(width: number): string[] {
-		const w = Math.max(32, width);
+		if (width < 6) return [];
+		const w = width;
 		const inner = w - 4;
 		const t = this.#theme;
 		const border = (s: string) => t.fg("accent", s);
-		const f = this.#flow;
-		const live = this.#live;
-
+		const snap = this.#snapshot;
+		const f = snap?.flow;
+		const live = snap?.live;
+		const height = Math.floor(this.#tui.terminal.rows * 0.82);
 		const lines: string[] = [];
-		const headerTitle = f ? ` shepherd: ${f.flowId} [${f.phase}] ` : ` shepherd: ${this.#flowId} `;
+		const headerTitle = ` ${this.#index + 1}/${this.#ids.length} ${f?.repo ?? ""}${f?.prNumber ? `#${f.prNumber}` : ""} ${this.#ids[this.#index]} `;
 		const topRuleLen = Math.max(0, w - 2 - visibleWidth(headerTitle));
 		lines.push(
 			border("╭") +
@@ -439,74 +458,43 @@ class FlowWatchOverlay implements Component {
 				border("─".repeat(topRuleLen) + "╮"),
 		);
 
-		if (!f) {
-			lines.push(padBoxLine(t.fg("dim", "Loading flow state…"), inner, border));
-		} else {
-			const costVal = f.totalCostUsd + (live?.liveCostUsd ?? 0);
-			const elapsed = f.stepStartedAt ? formatDuration(Date.now() - f.stepStartedAt) : "–";
-			const prPart = f.prNumber ? ` · PR #${f.prNumber}` : "";
-			const turnPart = live ? ` · t${live.turns}` : "";
-			lines.push(
-				padBoxLine(`${t.bold(f.title)}${prPart}${turnPart} · ${elapsed} · $${costVal.toFixed(2)}`, inner, border),
-			);
-			lines.push(padBoxLine(t.fg("dim", `${f.branch} → ${f.baseBranch}  |  ${f.worktree}`), inner, border));
-			lines.push(border("├" + "─".repeat(w - 2) + "┤"));
-
-			if (live) {
-				const stateTag =
-					live.state === "tools"
-						? t.fg("success", `● ${live.state}`)
-						: live.state === "retrying"
-							? t.fg("warning", `● ${live.state}`)
-							: t.fg("accent", `● ${live.state}`);
-				lines.push(padBoxLine(`${stateTag}  ${live.summary}`, inner, border));
-				if (live.toolOutputTail) {
-					lines.push(padBoxLine(t.fg("dim", `  └─ ${live.toolOutputTail}`), inner, border));
-				}
-				if (live.streamingSnippet && live.state === "generating") {
-					lines.push(padBoxLine(t.fg("dim", `  … ${live.streamingSnippet.slice(-inner + 6)}`), inner, border));
-				}
+		const pin = (text: string) => lines.push(padBoxLine(text, inner, border));
+		if (this.#error) pin(t.fg("warning", this.#error));
+		else if (!f || !snap) pin(t.fg("dim", "Loading flow state…"));
+		else {
+			const attention = f.pendingAttention;
+			const cost = f.totalCostUsd + (live?.liveCostUsd ?? 0);
+			const elapsed = live && f.stepStartedAt ? ` · ${formatDuration(Date.now() - f.stepStartedAt)}` : "";
+			const step = attention?.kind === "ask_coordinator" ? "Agent question" : humanPhaseLabel(f.phase);
+			pin(`${t.fg(attention ? "warning" : "accent", step.toUpperCase())} · $${cost.toFixed(2)}${elapsed} · ${f.title}`);
+			pin(t.fg("dim", `${f.branch} → ${f.baseBranch} · ${f.worktree}`));
+			const costs = formatStepCostBreakdown(f.stepCosts);
+			const body: string[] = [];
+			if (live && !attention) {
+				pin(`Turn ${live.turns} · ${live.state} · ${live.summary}`);
+				if (live.toolOutputTail || live.streamingSnippet) pin(t.fg("dim", live.toolOutputTail || live.streamingSnippet!));
+				if (costs) pin(`Steps: ${costs.replaceAll("_", " ")}`);
+				for (const info of snap.progress) pin(info);
 			} else {
-				lines.push(padBoxLine(t.fg("dim", `Status: ${f.statusLine}`), inner, border));
+				body.push(attention?.question ?? attention?.summary ?? f.statusLine, ...snap.progress);
+				if (attention?.draftReply) body.push(t.bold("Staged reply · not posted"), attention.draftReply);
+				if (costs) body.push(`Steps: ${costs.replaceAll("_", " ")}`);
+				if (f.lastSummary && f.lastSummary !== attention?.summary) body.push(t.bold("Summary"), f.lastSummary);
+				if (f.lastDiffStat) body.push(t.bold("Diff stat"), f.lastDiffStat);
 			}
-
-			if (f.pendingAttention) {
-				lines.push(border("├" + "─".repeat(w - 2) + "┤"));
-				lines.push(
-					padBoxLine(
-						t.fg("warning", `⚠ ${f.pendingAttention.kind}: `) +
-							f.pendingAttention.summary.replace(/\s+/g, " "),
-						inner,
-						border,
-					),
-				);
-			}
-
-			lines.push(border("├" + "─".repeat(w - 2) + "┤"));
-			lines.push(padBoxLine(t.bold("Recent sub-agent activity (newest at bottom):"), inner, border));
-
-			const maxBodyLines = 14;
-			const end = Math.max(0, this.#transcript.length - this.#scrollOffset);
-			const start = Math.max(0, end - maxBodyLines);
-			const slice = this.#transcript.slice(start, end);
-			if (slice.length === 0) {
-				lines.push(padBoxLine(t.fg("dim", "(no committed tool calls or turns yet — first turn in flight)"), inner, border));
-			} else {
-				for (const entryLine of slice) {
-					const styled = entryLine.startsWith("  <-")
-						? t.fg("dim", entryLine)
-						: entryLine.startsWith("[assistant]")
-							? t.fg("text", entryLine)
-							: t.fg("muted", entryLine);
-					lines.push(padBoxLine(styled, inner, border));
-				}
-			}
+			body.push(t.bold("Recent activity"), ...snap.transcript.map(s => s.startsWith("  <-") ? t.fg("dim", s) : s));
+			if (!snap.transcript.length) body.push(t.fg("dim", "No recorded activity."));
+			const wrapped = body.flatMap(s => wrapTextWithAnsi(s, inner));
+			const available = Math.max(1, height - lines.length - 1);
+			this.#maxScroll = Math.max(0, wrapped.length - available);
+			this.#scrollTop = this.#follow ? this.#maxScroll : Math.min(this.#scrollTop, this.#maxScroll);
+			for (const line of wrapped.slice(this.#scrollTop, this.#scrollTop + available)) pin(line);
 		}
 
-		const footer = " Esc/q close · ↑↓ scroll · r refresh · auto-updates 1s ";
+		const footer = ` Esc back · [ ] switch · ↑↓ scroll · End ${this.#follow ? "following" : "follow"} · r refresh `;
 		const botRuleLen = Math.max(0, w - 2 - visibleWidth(footer));
 		lines.push(border("╰") + t.fg("dim", truncateToWidth(footer, w - 2)) + border("─".repeat(botRuleLen) + "╯"));
-		return lines;
+		return lines.length > height ? [...lines.slice(0, Math.max(0, height - 1)), lines.at(-1)!] : lines;
 	}
 }
 
@@ -639,41 +627,41 @@ export class FlowController {
 		if (!next) await this.#closeEngine();
 	}
 
-	async openWatchOverlay(ctx: ExtensionCommandContext, requestedId?: string): Promise<void> {
+	async openWatchOverlay(ctx: ExtensionCommandContext, requestedId?: string): Promise<string | undefined> {
 		this.#ctx = ctx;
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
+		if (!this.canCollect) {
+			ctx.ui.notify("Flows managed in another session", "info");
+			return;
+		}
 		const hadEngine = Boolean(this.#engine);
-		const eng = await this.#ensureOpen(ctx, this.#armed);
+		const eng = await this.#ensureOpen(ctx, false);
 		const ledger = await eng.snapshotLedger();
 		this.#ledger = ledger;
-		const flowId = this.#pickDefaultFlowId(ledger, requestedId);
+		const ids = this.#hooks.orderedFlowIds();
+		const flowId = requestedId ?? ids[0] ?? this.#pickDefaultFlowId(ledger);
 		if (!flowId || !ledger.flows[flowId]) {
 			ctx.ui.notify(requestedId ? `Unknown flow "${requestedId}"` : "No active or recent flows to watch.", "warning");
 			if (!hadEngine && !this.#armed) await this.#closeEngine();
 			return;
 		}
 		if (ctx.hasUI) {
-			await ctx.ui.custom<void>(
-				(tui, theme, _kb, done) =>
-					new FlowWatchOverlay(
-						tui,
-						theme,
-						flowId,
-						async () => {
-							const cur = await eng.snapshotLedger();
-							const [live, transcript] = await Promise.all([
-								eng.getLiveFlowActivity(flowId),
-								eng.inspectRecentConversation(flowId, 30),
+			try {
+				return await ctx.ui.custom<string>(
+					(tui, theme, _kb, done) =>
+						new FlowWatchOverlay(tui, theme, flowId, ids, async (id) => {
+							const flow = (await eng.snapshotLedger()).flows[id];
+							const [live, transcript, progress] = await Promise.all([
+								eng.getLiveFlowActivity(id), eng.inspectRecentConversation(id, 30),
+								flow ? eng.inspectProgress(flow) : [],
 							]);
-							return { flow: cur.flows[flowId], live, transcript };
-						},
-						done,
-					),
-				{
-					overlay: true,
-					overlayOptions: { anchor: "center", width: "88%", maxHeight: "82%" },
-				},
-			);
+							return { flow, live, transcript, progress };
+						}, done),
+					{ overlay: true, overlayOptions: { anchor: "center", width: "88%", maxHeight: "82%" } },
+				);
+			} finally {
+				if (!hadEngine && !this.#armed) await this.#closeEngine();
+			}
 		} else {
 			const [live, transcript] = await Promise.all([
 				eng.getLiveFlowActivity(flowId),

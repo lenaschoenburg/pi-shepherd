@@ -103,6 +103,7 @@ import {
 	type WatchStore,
 	type WorktreeInfo,
 } from "./types.ts";
+import { pickDecision, type InboxSelection } from "./inbox.ts";
 import { compactWidget, decisionRows } from "./decisions.ts";
 import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
@@ -321,7 +322,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	/** Items already auto-dispatched in this session (prevents loops & double-dispatch). */
 	const dispatchedIds = new Set<number>();
 
-	const flowController = new FlowController(pi, {
+	const flowController: FlowController = new FlowController(pi, {
+		orderedFlowIds: () => decisionRows(store, flowController.getActiveFlowViews()).flatMap(row => row.flow ? [row.flow.flowId] : []),
 		isWakeReserved: (ctx) => isReservedByAnotherWake(ctx),
 		reserveWake: (ctx) => {
 			disarmIdleNapTimer();
@@ -2138,46 +2140,42 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 			if (!ctx.hasUI) return;
 
-			// Interactive menu
-			const needsYou = store.items.filter((i) => i.status === "needs_you");
-			const open = store.items.filter((i) => i.status === "open");
+			const selection: InboxSelection = { expanded: false };
+			while (true) {
+				store = reloadStoreFromDisk(store);
+				const local = flowController.canCollect;
+				const rows = decisionRows(store, local ? flowController.getActiveFlowViews() : []);
+				const mode = local ? armed ? "auto-wake ON" : "collect only" : "Flows managed in another session";
+				const id = await pickDecision(ctx, `Shepherd · ${mode}`, rows, selection);
+				if (!id) return;
+				selection.id = id;
+				if (id === "manage") break;
+				if (id === "quiet") {
+					selection.expanded = !selection.expanded;
+					continue;
+				}
+				const row = rows.find(r => r.id === id);
+				if (row?.flow) {
+					const last = await flowController.openWatchOverlay(ctx, row.flow.flowId);
+					if (last) {
+						selection.id = `flow:${last}`;
+						if (rows.some(r => r.id === selection.id && r.tier === 3)) selection.expanded = true;
+					}
+				} else if (row?.item) {
+					const item = row.item;
+					const draft = item.draftReply ? `\n\nProposed reply (not posted):\n${item.draftReply}` : "";
+					ctx.ui.setEditorText(item.status === "needs_you"
+						? `Let's review parked Shepherd item #${item.id} on ${item.repo}#${item.prNumber}: ${row.title}${draft}`
+						: `Handle Shepherd item #${item.id} on ${item.repo}#${item.prNumber} (${item.summary}). Use shepherd(status) if you need full details, then mark it done or park it.`);
+					return;
+				} else if (row?.pr) {
+					const pr = row.pr;
+					await ctx.ui.select(`${pr.repo}#${pr.number} · ${row.label} · ${pr.headRefName} → ${pr.baseRefName}\n${pr.title}\n${pr.url}`, ["Back"]);
+				}
+			}
+
 			const watched = Object.values(store.watchedPrs).sort((a, b) => a.number - b.number);
-			const activeFlows = flowController.getActiveFlowViews();
-
 			const choices: Array<{ label: string; run: () => Promise<void> | void }> = [];
-
-			for (const flow of activeFlows) {
-				const icon = flow.state === "attention" ? "⚠" : flow.state === "paused" ? "⏸" : "✦";
-				const prPart = flow.prNumber ? `PR #${flow.prNumber}` : flow.branch;
-				choices.push({
-					label: `${icon} Watch agent: ${flow.flowId} (${prPart}) — ${flow.badgeText}`,
-					run: () => flowController.openWatchOverlay(ctx, flow.flowId),
-				});
-			}
-
-			for (const item of needsYou) {
-				const detail = item.parkedSummary ?? item.summary;
-				choices.push({
-					label: `⚠ [#${item.id}] PR #${item.prNumber} (needs ack) — ${detail.slice(0, 70)}`,
-					run: () => {
-						const draftPart = item.draftReply ? `\n\nProposed reply:\n${item.draftReply}` : "";
-						ctx.ui.setEditorText(
-							`Let's review parked Shepherd item #${item.id} on PR #${item.prNumber}: ${detail}${draftPart}`
-						);
-					},
-				});
-			}
-
-			for (const item of open) {
-				choices.push({
-					label: `• [#${item.id}] PR #${item.prNumber} — ${item.summary.slice(0, 75)}`,
-					run: () => {
-						ctx.ui.setEditorText(
-							`Handle Shepherd item #${item.id} on ${item.repo}#${item.prNumber} (${item.summary}). Use shepherd(status) if you need full details, then mark it done or park it.`
-						);
-					},
-				});
-			}
 
 			choices.push({
 				label: armed ? "Pause auto-wake (switch to collect only)" : "Turn auto-wake ON (drain backlog & sleep)",

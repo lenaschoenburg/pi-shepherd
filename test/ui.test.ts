@@ -3,7 +3,8 @@ import { test } from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { compactWidget, decisionRows, priority } from "../src/decisions.ts";
-import { buildActiveFlowViews } from "../src/flow/controller.ts";
+import { inbox } from "../src/inbox.ts";
+import { buildActiveFlowViews, FlowWatchOverlay } from "../src/flow/controller.ts";
 import type { FlowSummaryRecord } from "../src/flow/types.ts";
 import { WorkSidebarPanel } from "../src/sidebar.ts";
 import { createEmptyStore } from "../src/store.ts";
@@ -18,6 +19,72 @@ const tui = { terminal: { columns: 105, rows: 36 }, requestRender() {} } as TUI;
 const title = "🔎 長い見出し e\u0301 ".repeat(30);
 const plain = (lines: readonly string[]) => lines.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
 const widths = [80, 105, 160];
+
+test("inbox collapses quiet rows and restores by identity rather than position", () => {
+	const rows = decisionRows(createEmptyStore("/tmp"), flows);
+	let selected: string | undefined;
+	const pick = (id?: string, expanded = false) => inbox(tui, theme, "Shepherd", rows, { id, expanded }, value => { selected = value; });
+	const menu = pick();
+	const text = plain(menu.render(80));
+	assert.match(text, /NEEDS YOU \(2\).*MERGE CANDIDATES \(1\).*WORKING \/ WAITING \(2\).*Waiting for human review \(5\)/s);
+	assert.doesNotMatch(text, /#6/);
+	menu.handleInput("j");
+	menu.handleInput("\r");
+	assert.equal(selected, "flow:flow-2");
+	rows.shift();
+	pick(selected).handleInput("\r");
+	assert.equal(selected, "flow:flow-2");
+	const expanded = pick("quiet", true);
+	expanded.handleInput("j");
+	expanded.handleInput("\r");
+	assert.equal(selected, "flow:flow-6");
+	for (const width of widths) assert.ok(expanded.render(width).every(line => visibleWidth(line) <= width));
+});
+
+test("watch switches flows, scrolls, follows End and renders parked and completed details", async () => {
+	const activity = Array.from({ length: 60 }, (_, i) => `tool ${i}`);
+	let closed: string | undefined;
+	const running = { ...record(4), phase: "implement", stepStartedAt: Date.now(), activeConversationId: 1 };
+	const parked = { ...record(1), lastDiffStat: "1 file changed", lastSummary: "Changes verified" };
+	parked.pendingAttention!.draftReply = "Thanks for the review";
+	const overlay = new FlowWatchOverlay(tui, theme, "live", ["gate", "live", "finished"], async id => {
+		if (id === "live") return { flow: running, progress: [], transcript: [...activity], live: {
+			flowId: id, conversationId: 1, state: "tools", summary: "bash(test)", toolOutputTail: "passing", turns: 3,
+			liveCostUsd: 0.8, activeTools: [],
+		} };
+		if (id === "gate") return { flow: parked, progress: ["Reviewers: @sam", "Bot review 2/2"], transcript: [] };
+		return { flow: { ...record(5), phase: "done", statusLine: "merged", lastSummary: "Delivered" }, progress: [], transcript: [] };
+	}, id => { closed = id; });
+	const render = () => plain(overlay.render(80));
+	try {
+		await Promise.resolve();
+		for (const width of widths) {
+			const lines = overlay.render(width);
+			assert.equal(lines.length, Math.floor(tui.terminal.rows * 0.82));
+			assert.ok(lines.every(l => visibleWidth(l) <= width));
+		}
+		assert.match(render(), /bash\(test\).*passing.*tool 59/s);
+		overlay.handleInput("k");
+		assert.doesNotMatch(render(), /tool 59/);
+		activity.push("tool 60");
+		overlay.handleInput("r");
+		await Promise.resolve();
+		assert.doesNotMatch(render(), /tool 60/);
+		overlay.handleInput("\x1b[F");
+		assert.match(render(), /tool 60/);
+		overlay.handleInput("[");
+		await Promise.resolve();
+		assert.match(render(), /Ready for review.*Reviewers: @sam.*Bot review 2\/2.*not posted.*Thanks.*Changes verified.*1 file changed/s);
+		overlay.handleInput("[");
+		await Promise.resolve();
+		assert.match(render(), /merged.*Delivered.*No recorded activity/s);
+		assert.doesNotMatch(render(), /first turn/);
+		overlay.handleInput("]");
+		await Promise.resolve();
+		overlay.handleInput("q");
+		assert.equal(closed, "gate");
+	} finally { overlay.dispose(); }
+});
 function record(n: number): FlowSummaryRecord {
 	const ready = n <= 2;
 	return {
