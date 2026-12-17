@@ -81,8 +81,8 @@ export function parseBotFixVerdict(text: string) {
 }
 
 export function parseTriageVerdict(text: string): TriageVerdict {
-	const clsMatch = text.match(/TRIAGE_CLASSIFICATION:\s*(NO_ACTION|SIMPLE_NIT|SUBSTANTIAL)/i);
-	const raw = clsMatch?.[1]?.toUpperCase();
+	const markers = text.split(/\r?\n/).filter(line => /TRIAGE_CLASSIFICATION:/i.test(line));
+	const raw = markers.length === 1 ? markers[0]!.trim().match(/^TRIAGE_CLASSIFICATION:\s*(NO_ACTION|SIMPLE_NIT|SUBSTANTIAL)$/i)?.[1]?.toUpperCase() : undefined;
 	const classification: TriageVerdict["classification"] =
 		raw === "NO_ACTION" ? "NO_ACTION" : raw === "SIMPLE_NIT" ? "SIMPLE_NIT" : "SUBSTANTIAL";
 

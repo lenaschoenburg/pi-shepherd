@@ -35,12 +35,8 @@ export type JumpablePhase = (typeof JUMPABLE_PHASES)[number];
 
 export type CopilotEffort = "ADAPTIVE" | "STANDARD" | false;
 
-export interface IgnoreCheckRule {
-	workflow?: string;
-	name?: string;
-	namePrefix?: string;
-	whenStacked?: boolean;
-}
+import type { IgnoreCheckRule } from "../types.ts";
+export type { IgnoreCheckRule } from "../types.ts";
 
 export interface ModelSpec {
 	provider: string;

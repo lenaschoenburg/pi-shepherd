@@ -113,6 +113,10 @@ Optional. Machine-specific limits and environment variables that don't belong in
 
 **Tool surface (`shepherd`):** `status`, `watch`, `done`, `park`, `start`, `inspect`, `reply`, `control`, `nap`.
 
+`action: "reply"` uses `message` only for private answers or revision/retry guidance. Every gate needs an explicit decision except `ask_coordinator`. At a Ready gate use `approve` or `revise`. For substantial reviewer feedback, `decision: "reply"` without a message confirms the single displayed draft for its original target. For multiple or custom replies, use `gh` then `ignore`, or delegate with `revise`.
+
+An active delivery flow owns passive automation for its repository and PR number, including while paused. Watching still updates status and ETAs, and explicit `onGreen` requests still fire.
+
 ## Sidebar legend
 
 - **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `◕` in review (blue) · `✓` done (purple)

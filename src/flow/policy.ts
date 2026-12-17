@@ -1,4 +1,4 @@
-import { classifyPrChecks, countActiveSiblingsInFailedWorkflows } from "../checks.ts";
+import { classifyPrChecks } from "../checks.ts";
 import { collectNewBotFeedback, collectNewHumanAndSelfFeedback, markAllSnapshotNoiseSeen, markItemsSeen } from "../feedback.ts";
 import type { PrSnapshot } from "./github.ts";
 import type { BotWatermark, GateDecisionValue, IgnoreCheckRule, JumpablePhase, PRDeliveryCheckpoint as Checkpoint, PRDeliveryInput, QueuedAgentStep } from "./types.ts";
@@ -12,8 +12,7 @@ export function lifecycle(snapshot: PrSnapshot) {
 
 export function checkFacts(snapshot: PrSnapshot, input: PRDeliveryInput, rules: IgnoreCheckRule[]) {
 	const checks = classifyPrChecks(snapshot.checks, snapshot.baseRefName !== input.defaultBranch, rules, snapshot);
-	const siblings = countActiveSiblingsInFailedWorkflows(snapshot.checks, checks.failedChecks, snapshot);
-	return { checks, siblings, settledRed: checks.state === "failure" && !checks.pendingCount && !siblings };
+	return { checks, siblings: checks.activeSiblings, settledRed: checks.state === "failure" && !checks.pendingCount };
 }
 
 export function draftPlan(snapshot: PrSnapshot, cp: Checkpoint, input: PRDeliveryInput, rules: IgnoreCheckRule[]) {
@@ -113,7 +112,7 @@ export function acknowledge(cp: Checkpoint): Checkpoint {
 }
 
 /** Queued steps already paid for their slot in the previous checkpoint. */
-export function admitStep(input: PRDeliveryInput, cp: Checkpoint, step: QueuedAgentStep["step"]): Checkpoint | string {
+export function admitStep(input: PRDeliveryInput, cp: Checkpoint, step: QueuedAgentStep["step"] | "no_action"): Checkpoint | string {
 	if (cp.phase === "wait_local_slot") return cp;
 	if (step === "bot_fix") {
 		const botFixRound = cp.botFixRound + 1;
@@ -122,7 +121,7 @@ export function admitStep(input: PRDeliveryInput, cp: Checkpoint, step: QueuedAg
 		if (botReviewRound > (input.maxBotReviewRounds ?? 2)) return "Bot review cap reached";
 		return { ...cp, botFixRound, botReviewRound };
 	}
-	if (step === "human_fix" && cp.phase !== "awaiting_human_decision") {
+	if ((step === "human_fix" || step === "no_action") && cp.phase !== "awaiting_human_decision") {
 		const cap = Math.max(1, Math.min(input.maxBotFixRounds, 3));
 		const humanAutoFixRounds = (cp.humanAutoFixRounds ?? 0) + 1;
 		if (humanAutoFixRounds > cap) return `Ready auto-fix cap (${cap}) reached on PR #${cp.prNumber}`;

@@ -321,6 +321,7 @@ export function createPRDeliveryTask(params: {
 		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
 		context: Context,
 		opts: QueuedAgentStep,
+		observed?: PrSnapshot,
 	): Promise<void> {
 		const seq = cp.seq + 1;
 		const admission = admitStep(input, cp, opts.step);
@@ -332,7 +333,7 @@ export function createPRDeliveryTask(params: {
 		}
 		// A slot wait, diagnostic agent or coordinator gate can outlive the observed permissions.
 		if (cp.prNumber && !opts.readOnly && cp.phase !== "bot_review_loop" && cp.phase !== "human_review_loop") {
-			const current = await gateway.pollPrSnapshot(input.repo, cp.prNumber);
+			const current = observed ?? await gateway.pollPrSnapshot(input.repo, cp.prNumber);
 			const expected = opts.step === "human_fix" ? "human_review_loop" : "bot_review_loop";
 			if (await routeLifecycle(taskId, input, cp, runtime, context, current, expected)) return;
 			if (cp.watermark.lastSha && cp.watermark.lastSha !== current.headRefOid) throw new Error("PR head changed before writer launch; inspect and retry");
@@ -798,9 +799,17 @@ export function createPRDeliveryTask(params: {
 		} else {
 			// Never promote privileges when a reviewer converts the PR back to Draft.
 			if (phase === "bot_review_loop") throw new Error("Ready PR returned to Draft; inspect before restarting automation");
-			await runtime.commit(() => ({ status: "running", checkpoint: stripUndefined({
-				...cp, phase, seq: cp.seq + 1, prUrl: snapshot.url, queuedStep: undefined, pendingFeedback: undefined,
-			}) }), context);
+			await runtime.commit(async tx => {
+				upsertFlowInLedger(await tx.doc(FlowLedgerDoc), input, taskId, runtime.now(), {
+					phase, statusLine: `PR #${snapshot.number} → ${phase}`, prUrl: snapshot.url,
+					activeConversationId: undefined, pendingAttention: undefined, gateKey: undefined, controlKey: undefined,
+				});
+				return { status: "running", checkpoint: stripUndefined({
+					...cp, phase, seq: cp.seq + 1, prUrl: snapshot.url, queuedStep: undefined, pendingFeedback: undefined,
+					pendingDraftReply: undefined, pendingRetryPhase: undefined, gateKind: undefined,
+				}) };
+			}, context);
+			notify();
 		}
 		return true;
 	}
@@ -885,6 +894,14 @@ export function createPRDeliveryTask(params: {
 						context,
 					);
 					return;
+				}
+				// Avoid polling GitHub every slot tick. Reservation itself remains transactional.
+				if (cp.prNumber && maxConcurrentLocalSteps > 0) {
+					const ledger = await runtime.snapshot(FlowLedgerDoc, context);
+					const holders = Object.values(ledger?.flows ?? {}).filter(f => f.flowId !== task.input.flowId && isFlowHoldingLocalSlot(f));
+					if (holders.length >= maxConcurrentLocalSteps) {
+						return sleepAfterStep(task, cp, runtime, context, localSlotPollMs, `queued for local build slot → ${queued.step}`);
+					}
 				}
 				const cleanCp = stripUndefined<PRDeliveryCheckpoint>({ ...cp, queuedStep: undefined });
 				await startAgentStep(task.id, task.input, cleanCp, runtime, context, queued);
@@ -1251,20 +1268,12 @@ export function createPRDeliveryTask(params: {
 					const triaged = parseTriageVerdict(answerText);
 					const feedback = cp.pendingFeedback ?? [];
 					if (triaged.classification === "NO_ACTION") {
-						const markedWatermark = markItemsSeen(cp.watermark, feedback);
-						await runtime.commit(
-							() => ({
-								status: "running",
-								checkpoint: {
-									...baseNext,
-									phase: "human_review_loop",
-									watermark: markedWatermark,
-									pendingFeedback: undefined,
-									lastSummary: triaged.summary,
-								},
-							}),
-							context,
-						);
+						const admitted = admitStep(task.input, baseNext, "no_action");
+						if (typeof admitted === "string") return parkFailure(task, baseNext, runtime, context, "human_review_loop", admitted);
+						await runtime.commit(() => ({
+							status: "running",
+							checkpoint: stripUndefined({ ...acknowledge(admitted), phase: "human_review_loop", lastSummary: triaged.summary }),
+						}), context);
 						notify();
 						return;
 					}
@@ -2012,7 +2021,10 @@ export function createPRDeliveryTask(params: {
 
 				if (decision.decision === "revise") {
 					if (cp.prNumber !== undefined) {
-						const isDraft = retryPhase !== "human_review_loop";
+						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+						const expected = retryPhase === "human_review_loop" ? "human_review_loop" : "bot_review_loop";
+						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, expected)) return;
+						const isDraft = current.isDraft;
 						const nextWm = retryWatermark(cp.watermark);
 						await startAgentStep(
 							task.id,
@@ -2041,6 +2053,7 @@ export function createPRDeliveryTask(params: {
 								statusLine: `applying decision on ${isDraft ? "Draft " : ""}PR #${cp.prNumber}`,
 								returnPhase: isDraft ? "bot_review_loop" : "human_review_loop",
 							},
+							current,
 						);
 						return;
 					}

@@ -46,7 +46,8 @@ export const defaultExec: ExecFn = (cmd, args, options) =>
 		}
 	});
 
-export type ActorKind = "bot" | "self" | "human";
+import type { ActorKind } from "../types.ts";
+export type { ActorKind } from "../types.ts";
 
 export interface PrReviewItem {
 	id: string;
@@ -922,10 +923,8 @@ export function createGitHubGateway(
 			const notes: string[] = [];
 			const snap = await this.pollPrSnapshot(params.repo, params.prNumber);
 			if (snap.state !== "OPEN" || !snap.isDraft) return { notes };
-			if (snap.isDraft) {
-				await runOrThrow(exec, "gh", ["pr", "ready", String(params.prNumber), "--repo", params.repo]);
-				notes.push(`Marked PR #${params.prNumber} ready for review`);
-			}
+			await runOrThrow(exec, "gh", ["pr", "ready", String(params.prNumber), "--repo", params.repo]);
+			notes.push(`Marked PR #${params.prNumber} ready for review`);
 
 			const { owner, name } = splitRepo(params.repo);
 			const desired = params.prConfig.reviewers.map((r) => r.replace(/^@/, "").trim()).filter(Boolean);

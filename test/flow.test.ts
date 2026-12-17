@@ -201,7 +201,7 @@ describe("delivery safety policy", () => {
 		}
 	});
 
-	for (const scenario of ["#73658 WAIT_CI", "malformed triage", "failed bot fix", "Copilot rejection", "closed draft", "red Ready", "SIMPLE_NIT cap"]) {
+	for (const scenario of ["#73658 WAIT_CI", "mixed WAIT_CI", "malformed triage", "failed bot fix", "Copilot rejection", "closed draft", "red Ready", "SIMPLE_NIT cap"]) {
 		it(`parks or finishes without runaway work: ${scenario}`, async () => {
 			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-safety-"));
 			const { faux, models } = makeModelsWithFaux();
@@ -225,6 +225,8 @@ describe("delivery safety policy", () => {
 			};
 			faux.setResponses(Array.from({ length: 5 }, () => async () => {
 				calls++;
+				if (scenario === "mixed WAIT_CI" && calls === 2) return fauxAssistantMessage("CI_TRIAGE_VERDICT: CODE_FIX_NEEDED");
+				if (scenario === "mixed WAIT_CI" && calls === 3) return fauxAssistantMessage("BOT_FIX_VERDICT: WAIT_CI");
 				if (scenario.includes("WAIT_CI")) return fauxAssistantMessage("CI_TRIAGE_VERDICT: WAIT_CI");
 				if (scenario === "SIMPLE_NIT cap" && calls % 2) return fauxAssistantMessage("TRIAGE_CLASSIFICATION: SIMPLE_NIT");
 				return fauxAssistantMessage("No verdict");
@@ -240,7 +242,10 @@ describe("delivery safety policy", () => {
 				const ledger = await eng.snapshotLedger();
 				const parked = ledger.flows[flow.flowId]!;
 				assert.equal(requests, copilot ? 3 : 0);
-				assert.equal(calls, copilot || expected === "aborted" ? 0 : scenario.includes("WAIT_CI") || scenario === "SIMPLE_NIT cap" ? 3 : 1);
+				const expectedCalls = copilot || expected === "aborted" ? 0
+					: scenario === "mixed WAIT_CI" ? 4
+					: scenario.includes("WAIT_CI") || scenario === "SIMPLE_NIT cap" ? 3 : 1;
+				assert.equal(calls, expectedCalls);
 				if (parked.lastConversationId) {
 					const agent = await eng.harness.snapshot(AgentDoc, parked.lastConversationId as ConversationId, BACKGROUND_CONTEXT);
 					assert.equal(agent?.maxTurns, 20);
@@ -249,7 +254,11 @@ describe("delivery safety policy", () => {
 				const task = await eng.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
 				assert.equal(task?.state.status, "sleeping");
 				const checkpoint = task.state.checkpoint as PRDeliveryCheckpoint;
-				if (scenario.includes("WAIT_CI")) assert.equal(checkpoint.watermark.seenFailedSha, "sha-1111111");
+				if (scenario.includes("WAIT_CI")) {
+					assert.equal(checkpoint.watermark.seenFailedSha, "sha-1111111");
+					assert.equal(checkpoint.watermark.waitCount, 3);
+					assert.equal(checkpoint.botFixRound, scenario === "mixed WAIT_CI" ? 1 : 0);
+				}
 				if (scenario === "red Ready") assert.match(parked.statusLine, /CI still failing/);
 				if (scenario === "SIMPLE_NIT cap") assert.match(parked.statusLine, /auto-fix cap/);
 				if (scenario === "failed bot fix") {
@@ -567,6 +576,9 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				const { flows } = await eng.snapshotLedger();
 				return phases.every(p => flows[p].phase === (p.startsWith("awaiting") || p === "paused" ? "done" : "paused"));
 			});
+			// A merged PR must not launch the old queued writer on resume.
+			await eng.controlFlow({ flowId: "wait_local_slot", command: "resume" });
+			await waitForCondition(async () => (await eng.snapshotLedger()).flows.wait_local_slot?.phase === "done");
 			for (const f of Object.values((await eng.snapshotLedger()).flows)) assert.equal(f.lastConversationId, undefined);
 		} finally {
 			await eng.close();
@@ -3461,6 +3473,7 @@ describe("prompt & config papercut guards", () => {
 		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: NO_ACTION\nTRIAGE_SUMMARY:\nPure approval.\nDRAFT_REPLY:\n").classification, "NO_ACTION");
 		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo.\nDRAFT_REPLY:\nFixed.").classification, "SIMPLE_NIT");
 		assert.equal(parseTriageVerdict("No marker here").classification, "SUBSTANTIAL");
+		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_CLASSIFICATION: SUBSTANTIAL").classification, "SUBSTANTIAL");
 
 		// 2. buildHumanFixPrompt mandates rebase --no-update-refs and forbids git merge on conflicts
 		const conflictPrompt = buildHumanFixPrompt({
