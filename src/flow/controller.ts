@@ -86,6 +86,7 @@ export interface ActiveFlowView {
 	flowId: string;
 	repo: string;
 	pendingCi: boolean;
+	observed?: FlowSummaryRecord["observed"];
 	title: string;
 	branch: string;
 	baseBranch: string;
@@ -223,6 +224,7 @@ export function buildActiveFlowViews(
 		views.push({
 			flowId: f.flowId,
 			repo: f.repo,
+			observed: f.observed,
 			pendingCi: (f.phase === "bot_review_loop" || f.phase === "human_review_loop") && f.pendingCi === true,
 			title: f.title,
 			branch: f.branch,

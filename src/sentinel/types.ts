@@ -2,7 +2,7 @@
  * Shared types and duration/wake-time parser for `pi-shepherd`'s remote build VM sentinel.
  */
 
-import type { IgnoreCheckRule, WatchedPr } from "../types.ts";
+import type { FlowObservation, IgnoreCheckRule, WatchedPr } from "../types.ts";
 
 export type WakeOnMode = "any" | "ci_settled" | "timer_only";
 export type SleepMode = "suspend" | "stop";
@@ -17,7 +17,7 @@ export type GcpVmStatus =
 	| "PROVISIONING"
 	| "UNKNOWN";
 
-export interface FlowPrRef {
+export interface FlowPrRef extends Partial<Omit<FlowObservation, "headSha">> {
 	repo: string;
 	number: number;
 	headSha?: string | null;
@@ -71,6 +71,8 @@ export interface SentinelState {
 	lastWakeAtMs: number | null;
 	lastWakeReason: string | null;
 	pendingWakeReason: string | null;
+	wakeRetryCount: number;
+	nextWakeAtMs: number | null;
 }
 
 /**

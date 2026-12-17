@@ -35,7 +35,7 @@ export type JumpablePhase = (typeof JUMPABLE_PHASES)[number];
 
 export type CopilotEffort = "ADAPTIVE" | "STANDARD" | false;
 
-import type { IgnoreCheckRule } from "../types.ts";
+import type { FlowObservation, IgnoreCheckRule } from "../types.ts";
 export type { IgnoreCheckRule } from "../types.ts";
 
 export interface ModelSpec {
@@ -182,6 +182,7 @@ export type FlowSummaryRecord = {
 	phase: string;
 	statusLine: string;
 	pendingCi?: boolean;
+	observed?: FlowObservation;
 	reviewRound: number;
 	botFixRound: number;
 	activeConversationId?: number;

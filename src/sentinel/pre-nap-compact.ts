@@ -89,6 +89,8 @@ export async function compactContextIfNeeded(
 	options?: {
 		timeoutMs?: number;
 		customInstructions?: string;
+		/** Shared by local and peer requests until the session receives new work. */
+		epoch?: { attempted: boolean };
 		onStart?: () => void;
 		onFinally?: () => void;
 	}
@@ -96,6 +98,8 @@ export async function compactContextIfNeeded(
 	if (!ctx || thresholdPercent <= 0 || typeof ctx.compact !== "function") return { status: "skipped" };
 	if (ctx.isIdle?.() === false || ctx.hasPendingMessages?.() === true) return { status: "busy" };
 
+	// Busy always takes precedence, including after this session already compacted.
+	if (options?.epoch?.attempted) return { status: "skipped" };
 	const usage = ctx.getContextUsage?.();
 	const percent = usage?.percent;
 	if (percent == null || !Number.isFinite(percent) || percent < thresholdPercent) {
@@ -103,6 +107,7 @@ export async function compactContextIfNeeded(
 	}
 
 	const timeoutMs = options?.timeoutMs ?? DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS;
+	if (options?.epoch) options.epoch.attempted = true;
 	options?.onStart?.();
 	try {
 		return await new Promise<CompactOutcome>((resolve) => {

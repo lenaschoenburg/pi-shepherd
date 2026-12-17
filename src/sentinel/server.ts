@@ -46,6 +46,8 @@ function createEmptyState(): SentinelState {
 		lastWakeAtMs: null,
 		lastWakeReason: null,
 		pendingWakeReason: null,
+		wakeRetryCount: 0,
+		nextWakeAtMs: null,
 	};
 }
 
@@ -93,7 +95,10 @@ export class SentinelDaemon {
 			this.#log(`initial GCP status check failed: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		if (this.#state.status === "waking" || this.#state.pendingWakeReason) {
-			await this.wakeNow(this.#state.pendingWakeReason ?? "recover interrupted wake").catch(this.#log);
+			const reason = this.#state.pendingWakeReason ?? "recover interrupted wake";
+			if (this.#state.vmStatus === "RUNNING") this.#finishWake(reason);
+			else if ((this.#state.nextWakeAtMs ?? 0) > this.#now()) this.#scheduleWakeRetry(reason);
+			else await this.wakeNow(reason).catch(this.#log);
 		} else if (this.#state.nap) {
 			if (this.#state.vmStatus === "RUNNING") {
 				this.#finishWake("running on startup");
@@ -175,6 +180,7 @@ export class SentinelDaemon {
 	async #executeSleep(generation: number): Promise<void> {
 		if (this.#disposed || generation !== this.#generation || !this.#state.nap) return;
 		const nap = structuredClone(this.#state.nap);
+		let sleepRequested = false;
 		try {
 			if (nap.wakeOn !== "timer_only" && nap.flowPrs?.length) {
 				const reason = await this.#checkGitHubEvents(nap, nap.wakeOn ?? "any", this.#now(), true);
@@ -185,6 +191,7 @@ export class SentinelDaemon {
 			this.#state.nap = nap;
 			this.#saveState(true);
 			this.#scheduleDeadline();
+			sleepRequested = true;
 			const res = await this.#gcp.sleep(nap.sleepMode ?? "suspend");
 			if (generation !== this.#generation) return;
 			this.#state.usedSleepMode = res.usedMode;
@@ -198,6 +205,14 @@ export class SentinelDaemon {
 			const msg = err instanceof Error ? err.message : String(err);
 			if (generation !== this.#generation || this.#disposed) return;
 			this.#log(`VM sleep failed: ${msg}`);
+			if (!sleepRequested) {
+				this.#clearTimers();
+				this.#state.status = "idle";
+				this.#state.nap = null;
+				this.#state.lastPollError = `Nap cancelled before suspend: ${msg}`;
+				this.#saveState();
+				return;
+			}
 			// A transport error/timeout doesn't mean GCP rejected the suspend; keep the nap
 			// active so pollOnce watches both GitHub events and external RUNNING recovery.
 			this.#state.status = "sleeping";
@@ -214,6 +229,8 @@ export class SentinelDaemon {
 		this.#state.vmStatus = "RUNNING";
 		this.#state.nap = null;
 		this.#state.pendingWakeReason = null;
+		this.#state.wakeRetryCount = 0;
+		this.#state.nextWakeAtMs = null;
 		this.#state.lastWakeAtMs = this.#now();
 		this.#state.lastWakeReason = reason;
 		this.#state.lastPollError = null;
@@ -246,12 +263,18 @@ export class SentinelDaemon {
 			return { action: res.action, state: this.getState() };
 		} catch (err) {
 			this.#state.lastPollError = `wake failed: ${err}`;
+			const delay = Math.min(300_000, 30_000 * 2 ** this.#state.wakeRetryCount++);
+			this.#state.nextWakeAtMs = this.#now() + delay;
 			this.#saveState();
-			if (!this.#disposed) {
-				this.#pollTimer = setTimeout(() => void this.wakeNow(reason).catch(this.#log), 30_000);
-			}
+			this.#scheduleWakeRetry(reason);
 			throw err;
 		}
+	}
+
+	#scheduleWakeRetry(reason: string): void {
+		if (this.#disposed) return;
+		const delay = Math.max(0, (this.#state.nextWakeAtMs ?? 0) - this.#now());
+		this.#pollTimer = setTimeout(() => void this.wakeNow(reason).catch(this.#log), delay);
 	}
 
 	// A slow GitHub request must not postpone the deadline.
@@ -282,6 +305,7 @@ export class SentinelDaemon {
 	async pollOnce(): Promise<string | null> {
 		if (this.#disposed) return null;
 		if (this.#state.pendingWakeReason) {
+			if ((this.#state.nextWakeAtMs ?? 0) > this.#now()) return null;
 			const reason = this.#state.pendingWakeReason;
 			return this.wakeNow(reason).then(() => reason, () => null);
 		}
@@ -364,7 +388,7 @@ export class SentinelDaemon {
 		if (!baseline) for (const w of Object.values(nap.watchedPrs)) addPr(w.repo, w.number);
 		for (const f of nap.flowPrs ?? []) {
 			const repo = f.repo || nap.repo;
-			if (repo && !nap.watchedPrs[prKey(repo, f.number)]?.watermark) addPr(repo, f.number);
+			if (repo && ((baseline && f.headSha) || !nap.watchedPrs[prKey(repo, f.number)]?.watermark)) addPr(repo, f.number);
 		}
 		if (byRepo.size === 0) return null;
 
@@ -391,6 +415,17 @@ export class SentinelDaemon {
 			const repo = f.repo || nap.repo;
 			if (!repo) continue;
 			const k = prKey(repo, f.number);
+			if (baseline && wakeOn === "any" && f.headSha) {
+				const snap = snapshots.find(s => s.repo === repo && s.number === f.number)!;
+				if (snap.headRefOid !== f.headSha) return `${k}: head changed during nap handoff`;
+				if (f.reviewIds && snap.reviews.some(r => r.state !== "PENDING" && !f.reviewIds!.includes(r.id))) return `${k}: new review`;
+				if (f.issueCommentIds && snap.issueComments.some(c => !f.issueCommentIds!.includes(c.id))) return `${k}: new PR comment`;
+				// Flow polling reads the last 50 threads, not every historical thread.
+				if (f.threadCommentIds && snap.reviewThreads.slice(-50).some(t => {
+					const latest = t.comments.at(-1);
+					return latest && !f.threadCommentIds!.includes(latest.id);
+				})) return `${k}: new thread comment`;
+			}
 			if (f.pendingCi) pendingKeys.add(k);
 		}
 

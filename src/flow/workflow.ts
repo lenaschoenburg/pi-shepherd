@@ -710,6 +710,17 @@ export function createPRDeliveryTask(params: {
 				cp.consecutivePollErrors !== undefined
 					? stripUndefined<PRDeliveryCheckpoint>({ ...cp, consecutivePollErrors: undefined })
 					: cp;
+			const observed = {
+				headSha: snapshot.headRefOid,
+				reviewIds: snapshot.reviews.filter(r => r.state !== "PENDING").map(r => r.id),
+				threadCommentIds: snapshot.threads.flatMap(t => t.comments.map(c => c.id)),
+				issueCommentIds: snapshot.issueComments.map(c => c.id),
+			};
+			await runtime.commit(async tx => {
+				const flow = (await tx.doc(FlowLedgerDoc)).flows[input.flowId];
+				if (flow && JSON.stringify(flow.observed) !== JSON.stringify(observed)) flow.observed = observed;
+				return undefined;
+			}, context);
 			return { ok: true, snapshot, cp: cleanCp };
 		} catch (err) {
 			const msg = formatErrorMessage(err);

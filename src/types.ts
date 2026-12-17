@@ -10,6 +10,14 @@
 
 export type ActorKind = "bot" | "human" | "self";
 
+/** Observation, not acknowledgement: the IDs visible at the last successful flow poll. */
+export type FlowObservation = {
+	headSha: string;
+	reviewIds: string[];
+	threadCommentIds: string[];
+	issueCommentIds: string[];
+};
+
 export type CheckState = "green" | "failing" | "pending" | "unknown";
 
 export type EventKind =

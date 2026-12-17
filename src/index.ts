@@ -291,6 +291,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let sidebarViewMode: SidebarViewMode = "stacks";
 	let compacting = false;
 	let preNapCompacting = false;
+	let compactEpoch = { attempted: false };
 	let preNapPeer: PreNapCompactPeer | null = null;
 	let polling = false;
 	let hasPendingCiBuffer = false;
@@ -431,7 +432,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const refs: FlowPrRef[] = [];
 		for (const f of flowController.getActiveFlowViews()) {
 			if (!f.prNumber) continue;
-			refs.push({ repo: f.repo, number: f.prNumber, pendingCi: f.pendingCi });
+			refs.push({ repo: f.repo, number: f.prNumber, pendingCi: f.pendingCi, ...f.observed });
 		}
 		return refs;
 	}
@@ -439,6 +440,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	async function compactSelfBeforeNap(thresholdPercent: number) {
 		if (compacting || preNapCompacting) return { status: "busy" as const };
 		return compactContextIfNeeded(activeCtx, thresholdPercent, {
+			epoch: compactEpoch,
 			timeoutMs: DEFAULT_PRE_NAP_COMPACT_TIMEOUT_MS,
 			onStart: () => {
 				preNapCompacting = true;
@@ -1303,6 +1305,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		preNapCompacting = false;
 		preNapPeer?.stop();
 		preNapPeer = null;
+		compactEpoch = { attempted: false };
 		if (loadSentinelHostConfig()) {
 			preNapPeer = new PreNapCompactPeer({
 				baseDir: getStoreDir(),
@@ -1353,6 +1356,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", (_event, ctx) => {
+		compactEpoch = { attempted: false };
 		lastShepherdActivityMs = Date.now();
 		disarmIdleNapTimer();
 		const res = getReservation(ctx);

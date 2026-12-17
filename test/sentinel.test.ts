@@ -484,13 +484,59 @@ for (const restart of [false, true]) test(`first flow-only review survives faile
 	if (restart) {
 		daemon.dispose();
 		await open().start();
-	} else {
-		t.mock.timers.tick(30_000);
-		await flush();
 	}
+	assert.equal(gcp.wakeCalls, 1);
+	t.mock.timers.tick(30_000);
+	await flush();
 	assert.equal(gcp.status, "RUNNING");
 	assert.equal(gcp.wakeCalls, 2);
 	assert.equal(polls, 2);
+});
+
+test("wake retries survive restart and back off 30/60/120/240/300 seconds without losing intent", async t => {
+	const { open, options, req, gcp } = setupNap(t);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	let now = Date.now();
+	options.now = () => now;
+	let daemon = open();
+	daemon.scheduleNap(req);
+	t.mock.timers.tick(1);
+	await flush();
+	gcp.failWake = true;
+	await assert.rejects(daemon.wakeNow("deadline"));
+	for (const [index, seconds] of [30, 60, 120, 240, 300, 300].entries()) {
+		const state = daemon.getState();
+		assert.equal(state.pendingWakeReason, "deadline");
+		assert.equal(state.wakeRetryCount, index + 1);
+		assert.equal(state.nextWakeAtMs, now + seconds * 1000);
+		daemon.dispose();
+		now += 5000;
+		daemon = open();
+		await daemon.start();
+		await daemon.pollOnce();
+		assert.equal(gcp.wakeCalls, index + 1);
+		if (index === 5) gcp.failWake = false;
+		now = state.nextWakeAtMs!;
+		t.mock.timers.tick(seconds * 1000 - 5000);
+		await flush();
+	}
+	assert.equal(gcp.status, "RUNNING");
+	assert.equal(daemon.getState().wakeRetryCount, 0);
+	assert.equal(daemon.getState().nextWakeAtMs, null);
+	assert.equal(daemon.getState().pendingWakeReason, null);
+});
+
+for (const watched of [false, true]) test(`flow handoff catches pre-suspend reviews (watched=${watched})`, async t => {
+	const { open, options, req, gcp } = setupNap(t);
+	const repo = "camunda/camunda";
+	options.exec = makeExecReturning(makeRawGraphqlPr({ number: 1, reviews: [{ id: "gap", state: "APPROVED", body: "LGTM", login: "reviewer" }] }));
+	const daemon = open();
+	daemon.scheduleNap({ ...req, wakeOn: "any", watchedPrs: watched ? { [`${repo}#1`]: makeWatchedPr(1) } : {},
+		flowPrs: [{ repo, number: 1, headSha: "sha1", reviewIds: [], threadCommentIds: [], issueCommentIds: [] }] });
+	await waitForSleep();
+	assert.deepEqual(gcp.sleepCalls, []);
+	assert.equal(daemon.getState().status, "idle");
+	assert.match(daemon.getState().lastPollError ?? "", /new review/);
 });
 
 test("evaluateIdleNap disarms on active work, arms for exact remainder across shepherd & PTY clocks, and naps once both exceed window", () => {
@@ -725,6 +771,11 @@ test("compactContextIfNeeded respects threshold, already-compacted null, busy st
 	const timeoutRes = await compactContextIfNeeded(makeCtx({ percent: 45, behavior: "hang" }), 30, { timeoutMs: 25 });
 	assert.equal(timeoutRes.status, "error");
 	assert.match(timeoutRes.error ?? "", /timed out/i);
+	const epoch = { attempted: false };
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: 30, behavior: "error" }), 30, { epoch })).status, "error");
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: 40 }), 30, { epoch })).status, "skipped");
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: 40, idle: false }), 30, { epoch })).status, "busy");
+	assert.equal((await compactContextIfNeeded(makeCtx({ percent: 40 }), 30, { epoch: { attempted: false } })).status, "compacted");
 });
 
 test("PreNapCompactPeer coordinates parallel compaction across sibling Pi sessions, reports busy peers, prunes dead PIDs, and cleans up files", async () => {
@@ -742,14 +793,18 @@ test("PreNapCompactPeer coordinates parallel compaction across sibling Pi sessio
 		isPidAlive: isAlive,
 		onCompactRequest: async () => ({ status: "skipped" }),
 	});
+	const epoch = { attempted: false };
+	let attempts = 0;
 	const peerCompact = new PreNapCompactPeer({
 		baseDir: dir,
 		pid: 1002,
 		isPidAlive: isAlive,
 		onCompactRequest: async (pct) => {
 			assert.equal(pct, 30);
-			await new Promise((r) => setTimeout(r, 20));
-			return { status: "compacted", percent: 42 };
+			return compactContextIfNeeded({
+				getContextUsage: () => ({ percent: 42, tokens: 42, contextWindow: 100 }),
+				compact: options => { attempts++; options?.onComplete?.({}); },
+			}, pct, { epoch });
 		},
 	});
 	const peerSkip = new PreNapCompactPeer({
@@ -780,6 +835,10 @@ test("PreNapCompactPeer coordinates parallel compaction across sibling Pi sessio
 			errors: 0,
 			timedOut: 0,
 		});
+		const retry = await coordinator.requestPeerCompactions(30, { timeoutMs: 3_000, pollMs: 15 });
+		assert.equal(retry.busy, 1);
+		assert.equal(retry.compacted, 0);
+		assert.equal(attempts, 1);
 		// Dead PID file pruned & pre-nap request/ack files cleaned up
 		assert.equal(fs.existsSync(path.join(dir, "sessions", "9999.json")), false);
 		assert.deepEqual(fs.readdirSync(path.join(dir, "pre-nap")), []);
