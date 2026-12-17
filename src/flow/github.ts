@@ -131,6 +131,7 @@ export interface OpenDraftResult {
 	url: string;
 	nodeId: string;
 	reused: boolean;
+	alreadyReady?: boolean;
 	notes: string[];
 }
 
@@ -155,8 +156,8 @@ export interface GitHubGateway {
 		currentRequested: readonly string[],
 		desiredReviewers: readonly string[],
 	): Promise<string[]>;
-	replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<void>;
-	replyToIssueComment(repo: string, prNumber: number, body: string): Promise<void>;
+	replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<string | void>;
+	replyToIssueComment(repo: string, prNumber: number, body: string): Promise<string | void>;
 	resolveReviewThread(threadId: string): Promise<void>;
 	setIssueStatus(repo: string, issueNumber: number, statusId: string): Promise<void>;
 	runHook(command: string, cwd: string, env: Record<string, string>): Promise<void>;
@@ -616,9 +617,7 @@ export function createGitHubGateway(
 
 		async openDraftPr(params: OpenDraftParams): Promise<OpenDraftResult> {
 			const notes: string[] = [];
-			await this.pushBranch(params.worktree, params.branch);
-
-			// Idempotent: check if an open PR already exists for this branch
+			// Never publish local commits or rewrite the body of an already reviewed PR.
 			const listOut = await runOrThrow(exec, "gh", [
 				"pr",
 				"list",
@@ -629,9 +628,15 @@ export function createGitHubGateway(
 				"--state",
 				"open",
 				"--json",
-				"number,url,id",
+				"number,url,id,isDraft",
 			]);
-			const existing = JSON.parse(listOut) as Array<{ number: number; url: string; id: string }>;
+			const existing = JSON.parse(listOut) as Array<{ number: number; url: string; id: string; isDraft: boolean }>;
+			if (existing.length > 1) throw new Error("Ambiguous open PR for branch");
+			const current = existing[0];
+			if (current && current.isDraft !== true) {
+				return { number: current.number, url: current.url, nodeId: current.id, reused: true, alreadyReady: true, notes };
+			}
+			await this.pushBranch(params.worktree, params.branch);
 			let number: number;
 			let url: string;
 			let nodeId: string;
@@ -882,7 +887,7 @@ export function createGitHubGateway(
 				url: String(pr.url),
 				title: String(pr.title ?? ""),
 				state: pr.state,
-				isDraft: Boolean(pr.isDraft),
+				isDraft: pr.isDraft,
 				headRefName: String(pr.headRefName ?? ""),
 				baseRefName: String(pr.baseRefName ?? ""),
 				headRefOid: headOid,
@@ -916,6 +921,7 @@ export function createGitHubGateway(
 		async markPrReady(params): Promise<{ notes: string[] }> {
 			const notes: string[] = [];
 			const snap = await this.pollPrSnapshot(params.repo, params.prNumber);
+			if (snap.state !== "OPEN" || !snap.isDraft) return { notes };
 			if (snap.isDraft) {
 				await runOrThrow(exec, "gh", ["pr", "ready", String(params.prNumber), "--repo", params.repo]);
 				notes.push(`Marked PR #${params.prNumber} ready for review`);
@@ -992,26 +998,28 @@ export function createGitHubGateway(
 			return toRemove;
 		},
 
-		async replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<void> {
+		async replyToReviewComment(repo: string, prNumber: number, commentId: number, body: string): Promise<string | void> {
 			const { owner, name } = splitRepo(repo);
 			const payload = JSON.stringify({ body: formatGitHubReply(body) });
-			await runOrThrow(
+			const response = await runOrThrow(
 				exec,
 				"gh",
 				["api", "-X", "POST", `repos/${owner}/${name}/pulls/${prNumber}/comments/${commentId}/replies`, "--input", "-"],
 				{ stdin: payload },
 			);
+			return JSON.parse(response || "{}").node_id;
 		},
 
-		async replyToIssueComment(repo: string, prNumber: number, body: string): Promise<void> {
+		async replyToIssueComment(repo: string, prNumber: number, body: string): Promise<string | void> {
 			const { owner, name } = splitRepo(repo);
 			const payload = JSON.stringify({ body: formatGitHubReply(body) });
-			await runOrThrow(
+			const response = await runOrThrow(
 				exec,
 				"gh",
 				["api", "-X", "POST", `repos/${owner}/${name}/issues/${prNumber}/comments`, "--input", "-"],
 				{ stdin: payload },
 			);
+			return JSON.parse(response || "{}").node_id;
 		},
 
 		async resolveReviewThread(threadId: string): Promise<void> {

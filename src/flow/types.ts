@@ -282,6 +282,11 @@ export type BotWatermark = {
 	seenCommentIds: string[];
 	seenIssueCommentIds: string[];
 	seenFailedSha?: string;
+	waitSha?: string;
+	waitCount?: number;
+	copilotRequestedAt?: number;
+	copilotRetryAt?: number;
+	copilotAttempts?: number;
 	flakeRerunSha?: string;
 	flakeRerunCount?: number;
 	copilotRequestedForSha?: string;
@@ -310,6 +315,7 @@ export type QueuedAgentStep = {
 	step: NonNullable<PRDeliveryCheckpoint["waitStep"]>;
 	modelSpec: string;
 	readOnly: boolean;
+	readyPush?: "additive" | "conflict";
 	prompt: string;
 	statusLine: string;
 	returnPhase?: "bot_review_loop" | "human_review_loop";
@@ -385,7 +391,8 @@ export type PRDeliveryCheckpoint = {
 	pendingError?: string;
 	pendingRetryPhase?: JumpablePhase;
 	/** Phase to resume to when paused */
-	resumePhase?: JumpablePhase;
+	resumePhase?: JumpablePhase | "awaiting_human_decision" | "wait_local_slot";
+	gateKind?: PendingAttentionKind;
 	/** Optional one-shot instruction note carried across a jump/revise */
 	revisionNote?: string;
 	/** Optional reviewers override supplied when approving `awaiting_ready_ack` */

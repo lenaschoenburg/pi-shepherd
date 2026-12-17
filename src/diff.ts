@@ -23,7 +23,6 @@ import {
 	prKey,
 	type ActorKind,
 	type BacklogItem,
-	type CheckItemSnapshot,
 	type FailedCheckInfo,
 	type IgnoreCheckRule,
 	type PrSnapshot,

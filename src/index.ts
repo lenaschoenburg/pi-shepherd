@@ -244,10 +244,10 @@ const shepherdToolSchema = Type.Object({
 		})
 	),
 	labels: Type.Optional(Type.Array(Type.String(), { description: "Override GitHub labels for this PR (for action='start')" })),
-	message: Type.Optional(Type.String({ description: "Reply text, revision instructions, or custom GitHub reply (for action='reply')" })),
+	message: Type.Optional(Type.String({ description: "Private answer to ask_coordinator or private revise/retry guidance. Never public. Omit for decision='reply'." })),
 	decision: Type.Optional(
 		StringEnum(["approve", "revise", "reply", "ignore", "retry"] as const, {
-			description: "Gate decision for action='reply'",
+			description: "Required except for ask_coordinator. reply confirms exactly one displayed draftReply without message. For custom or multiple replies use gh then ignore, or delegate with revise.",
 		})
 	),
 	command: Type.Optional(

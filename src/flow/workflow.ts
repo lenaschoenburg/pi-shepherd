@@ -1,39 +1,9 @@
-import { collectNewBotFeedback, collectNewHumanAndSelfFeedback, markAllSnapshotNoiseSeen, markItemsSeen } from "../feedback.ts";
+import { markItemsSeen } from "../feedback.ts";
 import { toCheckSnapshot } from "../checks.ts";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { AssistantMessage, Models } from "@earendil-works/pi-ai";
-import {
-	AssistantEntry,
-	Harness,
-	LiveDoc,
-	SubmissionSettled,
-	UsageDoc,
-	configure,
-	createRegistry,
-	defineExtension,
-	defineTask,
-	defineTool,
-	section,
-	type ConversationId,
-	type Extension,
-	type LiveState,
-	type Storage,
-	type TaskId,
-	type TaskRuntime,
-	type Tx,
-} from "@earendil-works/pi-durable";
-import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import {
-	createBashTool,
-	createEditTool,
-	createReadTool,
-	createWriteTool,
-} from "@earendil-works/pi-durable/tools";
-import { obj, opt, str } from "@earendil-works/pi-schema";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { Context } from "@earendil-works/chord/context";
+import { AssistantEntry, SubmissionSettled, UsageDoc, configure, defineTask, type ConversationId, type Extension, type TaskId, type TaskRuntime } from "@earendil-works/pi-durable";
+import { acknowledge, admitStep, draftPlan, readyPlan, ciWait, copilotAction, gateDecision, lifecycle, recoveryPhase, retryWatermark, validateControl } from "./policy.ts";
 import {
 	estimateCiEta,
 	estimateMergeQueueEta,
@@ -41,19 +11,14 @@ import {
 	recordCheckObservations,
 } from "../ci-eta.ts";
 import { scalePollDelayForRateLimit } from "../github.ts";
-import type { CheckItemSnapshot, CiTimingStats } from "../types.ts";
-import { hasShepherdConfig, loadBotLogins } from "../store.ts";
-import { acquirePidLock, loadProjectFlowConfig, releasePidLock } from "./config.ts";
+import type { CiTimingStats } from "../types.ts";
+import { hasShepherdConfig } from "../store.ts";
+import { loadProjectFlowConfig } from "./config.ts";
 import {
-	classifyPrChecks,
 	composePrBody,
-	countActiveSiblingsInFailedWorkflows,
-	createGitHubGateway,
 	detectNoIssueOptOutLine,
 	extractWorkflowRunId,
-	isCopilotLogin,
 	type GitHubGateway,
-	type PrCheckItem,
 	type PrSnapshot,
 } from "./github.ts";
 import {
@@ -66,6 +31,8 @@ import {
 	buildRefreshPrDescriptionPrompt,
 	buildReviewPrompt,
 	buildSimplifyPrompt,
+} from "./prompts.ts";
+import {
 	parseBotFixVerdict,
 	parseCiTriageVerdict,
 	parseRefreshDescriptionVerdict,
@@ -73,12 +40,11 @@ import {
 	parseSimplifyVerdict,
 	parseTriageVerdict,
 	sanitizePrDescription,
-} from "./prompts.ts";
+} from "./verdicts.ts";
 import {
 	ControlSignal,
 	FlowLedgerDoc,
 	GateDecisionSignal,
-	HelpAnswerSignal,
 	createEmptyWatermark,
 	isValidJumpPhase,
 	parseModelSpec,
@@ -88,7 +54,7 @@ import {
 	type FlowLedgerState,
 	type FlowStepCost,
 	type FlowSummaryRecord,
-	type GateDecisionValue,
+	type QueuedAgentStep,
 	type HumanFeedbackItem,
 	type JumpablePhase,
 	type PRDeliveryCheckpoint,
@@ -97,34 +63,8 @@ import {
 	type PendingAttention,
 } from "./types.ts";
 
-export interface EngineCallbacks {
-	onLedgerUpdated?: (ledger: FlowLedgerState) => void;
-	onReportError?: (message: string) => void;
-	getCiStats?: () => CiTimingStats;
-	onCiStatsUpdated?: () => void;
-}
-
-export interface PrFlowEngineOptions {
-	storage: Storage;
-	models: Models | (() => Models);
-	gateway?: GitHubGateway;
-	callbacks?: EngineCallbacks;
-	/** Optional shell environment merged for sub-agent bash tools (e.g. JAVA_HOME from .pr-flow.json). */
-	shellEnv?: NodeJS.ProcessEnv;
-	/** Env variable names pre-exported from project config (surfaced to sub-agents so they skip wrapper scripts). */
-	configuredEnvKeys?: readonly string[];
-	/** Max concurrent heavy local build steps across flows in this engine (0 = unlimited). */
-	maxConcurrentLocalSteps?: number;
-	/** Poll interval while waiting for a local build slot (defaults to 5000ms; overridable in tests). */
-	localSlotPollMs?: number;
-	/** Default bash timeout in seconds injected when a sub-agent omits `timeout` (default 900s; 0 disables). */
-	defaultBashTimeoutSec?: number;
-	/** Optional clock override for deterministic tests. */
-	now?: () => number;
-}
-
 /** Heavy write/build steps serialized by `maxConcurrentLocalSteps`. Read-only steps (`review`, `describe_*`, `ci_triage`, `human_triage`) run freely in parallel. */
-const LOCAL_BUILD_STEPS = new Set<string>([
+export const LOCAL_BUILD_STEPS = new Set<string>([
 	"implement",
 	"simplify",
 	"bot_fix",
@@ -132,7 +72,7 @@ const LOCAL_BUILD_STEPS = new Set<string>([
 	"human_fix",
 ]);
 
-function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
+export function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
 	return (
 		f.activeConversationId !== undefined &&
 		LOCAL_BUILD_STEPS.has(f.phase) &&
@@ -145,8 +85,6 @@ const INFRA_FLAKE_CONCLUSIONS = new Set<string>(["TIMED_OUT", "STARTUP_FAILURE"]
 const MAX_FLAKE_RERUNS_PER_SHA = 2;
 const MAX_CONSECUTIVE_POLL_ERRORS = 12;
 const MAX_POLL_BACKOFF_MS = 5 * 60_000;
-const TERMINAL_FLOW_PHASES = new Set<string>(["done", "aborted", "faulted"]);
-
 export function formatErrorMessage(err: unknown): string {
 	if (err instanceof Error) return err.message;
 	if (typeof err === "string") return err;
@@ -163,267 +101,8 @@ export function formatErrorMessage(err: unknown): string {
 	return String(err);
 }
 
-const BLOCKING_WAIT_CMD_RE =
-	/\bgh\s+(?:event\s+listen|run\s+watch|pr\s+checks\b[^\n;|&]*--watch)\b/i;
-
-export function assertNoBlockingWaitCommand(command: string): void {
-	if (BLOCKING_WAIT_CMD_RE.test(command)) {
-		throw new Error(
-			"Blocking CI/GitHub wait commands (gh event listen / gh run watch / gh pr checks --watch) are disallowed in shepherd sub-agents. Finish the step (use BOT_FIX_VERDICT: WAIT_CI if a workflow is still running) so bot_review_loop polls CI without holding the local build slot.",
-		);
-	}
-}
-
-export const DEFAULT_BASH_TIMEOUT_SEC = 900;
-
-const READ_TOOL = createReadTool();
-const WRITE_TOOL = createWriteTool();
-const EDIT_TOOL = createEditTool();
-
-export function createGuardedBashTool(defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC) {
-	const base = createBashTool({
-		prepare(execution) {
-			assertNoBlockingWaitCommand(execution.command);
-		},
-	});
-	const safeDefault =
-		typeof defaultTimeoutSec === "number" && Number.isFinite(defaultTimeoutSec) && defaultTimeoutSec > 0
-			? Math.floor(defaultTimeoutSec)
-			: 0;
-	if (safeDefault <= 0) return base;
-	return {
-		...base,
-		execute(
-			args: { command: string; timeout?: number },
-			api: Parameters<typeof base.execute>[1],
-			context: Parameters<typeof base.execute>[2],
-		) {
-			const effective = args.timeout === undefined ? { ...args, timeout: safeDefault } : args;
-			return base.execute(effective, api, context);
-		},
-	};
-}
-
-function createFlowToolExtensions(defaultBashTimeoutSec = DEFAULT_BASH_TIMEOUT_SEC): {
-	writerToolsExt: Extension;
-	readOnlyToolsExt: Extension;
-} {
-	const bashTool = createGuardedBashTool(defaultBashTimeoutSec);
-	return {
-		writerToolsExt: defineExtension({
-			name: "pr-flow-writer-tools",
-			tools: [READ_TOOL, WRITE_TOOL, EDIT_TOOL, bashTool],
-		}),
-		readOnlyToolsExt: defineExtension({
-			name: "pr-flow-readonly-tools",
-			tools: [READ_TOOL, bashTool],
-		}),
-	};
-}
-
-/** Conversation metadata remembered in-doc via instructions tag so `ask_coordinator` knows its flowId. */
-const FLOW_MARKER_RE = /\[pr-flow:([^\]:]+):([^\]]+)\]/;
-
 function makeFlowTag(flowId: string, phase: string): string {
 	return `[pr-flow:${flowId}:${phase}]`;
-}
-
-function readOptionalFile(filePath: string, maxChars = 14_000): string | undefined {
-	try {
-		if (!fs.existsSync(filePath)) return undefined;
-		const content = fs.readFileSync(filePath, "utf8").trim();
-		if (!content) return undefined;
-		return content.length > maxChars ? `${content.slice(0, maxChars)}\n... [truncated]` : content;
-	} catch {
-		return undefined;
-	}
-}
-
-function buildContextSections(projectRoot: string, configuredEnvKeys?: readonly string[]): Extension {
-	const contextSection = section("project_instructions", (input) => {
-		const parts: string[] = [];
-		const globalAgents = readOptionalFile(path.join(os.homedir(), ".pi", "agent", "AGENTS.md"), 8_000);
-		if (globalAgents) parts.push(`## Global AGENTS.md\n${globalAgents}`);
-
-		const projectAgents = readOptionalFile(path.join(projectRoot, "AGENTS.md"), 12_000);
-		if (projectAgents) parts.push(`## Project AGENTS.md (${projectRoot})\n${projectAgents}`);
-
-		if (configuredEnvKeys && configuredEnvKeys.length > 0) {
-			parts.push(
-				`## Pre-configured Shell Environment\nAlready exported in \`bash\` for this project: ${configuredEnvKeys.map((k) => `\`${k}\``).join(", ")} (no need to re-export or write \`/tmp\` wrapper scripts).`,
-			);
-		}
-
-		const cwd = input.agent.cwd;
-		if (cwd && path.resolve(cwd) !== path.resolve(projectRoot)) {
-			const wtAgents = readOptionalFile(path.join(cwd, "AGENTS.md"), 6_000);
-			if (wtAgents) {
-				parts.push(
-					`## Worktree AGENTS.md (${cwd})\n> Note: Project AGENTS.md above overrides this Worktree AGENTS.md on any conflict; do not fetch external/remote AGENTS.md URLs via curl.\n\n${wtAgents}`,
-				);
-			}
-		}
-
-		const ponytail = readOptionalFile(
-			path.join(os.homedir(), ".pi", "agent", "skills", "ponytail", "SKILL.md"),
-			6_000,
-		);
-		if (ponytail) parts.push(`## Review & Simplicity Standard (ponytail)\n${ponytail}`);
-
-		return parts.length > 0 ? parts.join("\n\n") : undefined;
-	});
-
-	return defineExtension({
-		name: "pr-flow-context",
-		sections: [contextSection],
-	});
-}
-
-type AskCoordinatorCheckpoint = {
-	flowId: string;
-	phase: string;
-	answer?: string;
-};
-
-function createAskCoordinatorExtension(
-	notify: () => void,
-	maxConcurrentLocalSteps = 0,
-	localSlotPollMs = 5_000,
-): Extension {
-	const AskParams = obj({
-		question: str({ description: "Crisp blocking question for the Coordinator." }),
-		context: opt(str({ description: "Short summary of what you tried and the options." })),
-	});
-	const limit = Math.max(0, maxConcurrentLocalSteps);
-	const pollMs = Math.max(20, localSlotPollMs);
-
-	const askCoordinator = defineTool<
-		typeof AskParams,
-		Record<string, never>,
-		AskCoordinatorCheckpoint
-	>({
-		name: "ask_coordinator",
-		description:
-			"Park this step durably and ask the Coordinator for guidance on a blocking design decision, ambiguity, or unresolvable issue. Execution resumes seamlessly when the Coordinator replies.",
-		parameters: AskParams,
-		replay: "safe",
-		async execute(args, api, context) {
-			const sig = await api.readSignal(HelpAnswerSignal, "answer", context);
-			const savedCp = api.checkpoint;
-			const answer = sig?.kind === "value" ? sig.value.answer : savedCp?.answer;
-
-			if (answer !== undefined) {
-				let flowId = savedCp?.flowId ?? "unknown";
-				let phase = savedCp?.phase ?? "agent";
-				let slotBlocked = false;
-
-				// Atomically clear pendingAttention and re-acquire a local build slot before returning
-				await api.commit(async (tx) => {
-					const ledger = await tx.doc(FlowLedgerDoc);
-					const myFlow =
-						Object.values(ledger.flows).find(
-							(f) => f.pendingAttention?.targetTaskId === Number(api.taskId),
-						) ?? ledger.flows[flowId];
-
-					if (myFlow) {
-						flowId = myFlow.flowId;
-						phase = myFlow.phase;
-						delete myFlow.pendingAttention;
-
-						if (limit > 0 && LOCAL_BUILD_STEPS.has(myFlow.phase)) {
-							const holders = Object.values(ledger.flows).filter(
-								(other) => other.flowId !== myFlow.flowId && isFlowHoldingLocalSlot(other),
-							);
-							if (holders.length >= limit) {
-								slotBlocked = true;
-								const holderTags = holders
-									.map((h) => (h.prNumber ? `#${h.prNumber}` : h.flowId))
-									.slice(0, 2)
-									.join(", ");
-								myFlow.waitingForLocalSlot = true;
-								myFlow.statusLine = `reply received — queued for local build slot (busy: ${holderTags}) → ${myFlow.phase}`;
-								myFlow.updatedAt = api.now();
-								return;
-							}
-						}
-
-						delete myFlow.waitingForLocalSlot;
-						myFlow.statusLine = `${myFlow.phase}: resumed after coordinator reply`;
-						myFlow.updatedAt = api.now();
-					}
-				}, context);
-				notify();
-
-				if (slotBlocked) {
-					return {
-						kind: "sleep",
-						until: api.now() + pollMs,
-						checkpoint: { flowId, phase, answer },
-					};
-				}
-
-				return {
-					output: [{ type: "text", text: `Coordinator reply:\n${answer}` }],
-				};
-			}
-
-			// Determine flowId & phase from the conversation's instructions tag
-			const agent = await api.agent(context);
-			const marker = agent.instructions?.match(FLOW_MARKER_RE);
-			const flowId = marker?.[1] ?? "unknown";
-			const phase = marker?.[2] ?? "agent";
-
-			await api.commit(async (tx) => {
-				const ledger = await tx.doc(FlowLedgerDoc);
-				const flow = ledger.flows[flowId];
-				const attentionId = `help-${api.taskId}-${api.now()}`;
-				const attention: PendingAttention = {
-					id: attentionId,
-					kind: "ask_coordinator",
-					flowId,
-					phase,
-					summary: args.question,
-					question: args.context ? `${args.question}\n\nContext:\n${args.context}` : args.question,
-					targetTaskId: Number(api.taskId),
-					askedAt: api.now(),
-				};
-				if (flow) {
-					flow.pendingAttention = attention;
-					delete flow.waitingForLocalSlot;
-					flow.statusLine = `parked (${phase}): awaiting coordinator reply`;
-					flow.updatedAt = api.now();
-				}
-				ledger.pendingNotifications.push({
-					id: attentionId,
-					flowId,
-					kind: "attention",
-					message: [
-						`[shepherd:${flowId}] Sub-agent in phase \`${phase}\` needs Coordinator help:`,
-						"",
-						`Question: ${args.question}`,
-						args.context ? `Context: ${args.context}` : "",
-						"",
-						`Reply with: shepherd({ action: "reply", flowId: "${flowId}", message: "..." })`,
-					]
-						.filter(Boolean)
-						.join("\n"),
-					createdAt: api.now(),
-				});
-			}, context);
-			notify();
-
-			return {
-				kind: "sleep",
-				signals: [HelpAnswerSignal.key("answer")],
-				checkpoint: { flowId, phase },
-			};
-		},
-	});
-
-	return defineExtension({
-		name: "pr-flow-coordinator-bridge",
-		tools: [askCoordinator],
-	});
 }
 
 function extractAssistantText(entry: { readonly model?: readonly unknown[] } | undefined): string {
@@ -480,7 +159,7 @@ function summarizeUsage(
 	return totals;
 }
 
-function sumUsageCost(usage: { models?: Record<string, { cost?: { total?: number } }> } | undefined): number {
+export function sumUsageCost(usage: { models?: Record<string, { cost?: { total?: number } }> } | undefined): number {
 	return summarizeUsage(usage).costUsd;
 }
 
@@ -495,45 +174,11 @@ export function formatStepCostBreakdown(stepCosts: readonly FlowStepCost[] | und
 		.join(" · ");
 }
 
-function widgetFlowTier(f: FlowSummaryRecord): number | null {
-	if (TERMINAL_FLOW_PHASES.has(f.phase)) return null;
-	// Tier 0: actively running a sub-agent step right now
-	if (f.activeConversationId !== undefined && !f.waitingForLocalSlot) return 0;
-	// Tier 1: parked waiting for Coordinator/human decision or Ready gate
-	if (f.pendingAttention || f.phase === "awaiting_ready_ack" || f.phase === "awaiting_human_decision") return 1;
-	// Hide quiet PRs sitting passively in human review (already visible in the right-hand sidebar)
-	if (f.phase === "human_review_loop") return null;
-	// Tier 2: queued for local build slot or actively transitioning PR state
-	if (f.phase === "wait_local_slot" || f.waitingForLocalSlot || f.phase === "open_draft" || f.phase === "ready_for_human") {
-		return 2;
-	}
-	// Tier 3: Draft CI/bot polling or paused
-	return 3;
-}
-
-/**
- * Select up to `maxVisible` flows for the above-editor status widget, prioritizing
- * actively working and needs-attention agents while omitting quiet `human_review_loop` PRs.
- */
-export function selectWidgetFlows(
-	flows: readonly FlowSummaryRecord[],
-	maxVisible = 4,
-): { visible: FlowSummaryRecord[]; overflowCount: number } {
-	const ranked: Array<{ flow: FlowSummaryRecord; tier: number }> = [];
-	for (const f of flows) {
-		const tier = widgetFlowTier(f);
-		if (tier !== null) ranked.push({ flow: f, tier });
-	}
-	ranked.sort((a, b) => a.tier - b.tier || b.flow.updatedAt - a.flow.updatedAt);
-	const visible = ranked.slice(0, maxVisible).map((r) => r.flow);
-	return { visible, overflowCount: Math.max(0, ranked.length - visible.length) };
-}
-
-function stripUndefined<T>(value: T): T {
+export function stripUndefined<T>(value: T): T {
 	return JSON.parse(JSON.stringify(value)) as T;
 }
 
-function upsertFlowInLedger(
+export function upsertFlowInLedger(
 	ledger: FlowLedgerState,
 	input: PRDeliveryInput,
 	taskId: TaskId<PRDeliveryResult>,
@@ -675,16 +320,31 @@ export function createPRDeliveryTask(params: {
 		cp: PRDeliveryCheckpoint,
 		runtime: TaskRuntime<PRDeliveryInput, PRDeliveryCheckpoint, PRDeliveryResult, object>,
 		context: Context,
-		opts: {
-			step: NonNullable<PRDeliveryCheckpoint["waitStep"]>;
-			modelSpec: string;
-			readOnly: boolean;
-			prompt: string;
-			statusLine: string;
-			returnPhase?: "bot_review_loop" | "human_review_loop";
-		},
+		opts: QueuedAgentStep,
 	): Promise<void> {
 		const seq = cp.seq + 1;
+		const admission = admitStep(input, cp, opts.step);
+		if (typeof admission === "string") {
+			return parkForAttention(taskId, input, cp, runtime, context, {
+				targetPhase: "awaiting_human_decision", kind: "stuck_or_failed", retryPhase: opts.returnPhase,
+				statusLine: admission, summary: admission, notificationText: `[shepherd:${input.flowId}] ${admission}. Inspect, retry or revise.`,
+			});
+		}
+		// A slot wait, diagnostic agent or coordinator gate can outlive the observed permissions.
+		if (cp.prNumber && !opts.readOnly && cp.phase !== "bot_review_loop" && cp.phase !== "human_review_loop") {
+			const current = await gateway.pollPrSnapshot(input.repo, cp.prNumber);
+			const expected = opts.step === "human_fix" ? "human_review_loop" : "bot_review_loop";
+			if (await routeLifecycle(taskId, input, cp, runtime, context, current, expected)) return;
+			if (cp.watermark.lastSha && cp.watermark.lastSha !== current.headRefOid) throw new Error("PR head changed before writer launch; inspect and retry");
+			if (opts.readyPush === "conflict" && current.mergeable !== "CONFLICTING") {
+				throw new Error("Conflict permission expired; retry with current PR state");
+			}
+			if (opts.step === "human_fix" && !opts.readyPush && cp.phase === "wait_local_slot") {
+				// v1 queued Ready prompts always included the rebase instruction, even for nits.
+				opts = { ...opts, readyPush: "additive", prompt: opts.prompt.replace(/^- \*\*Merge conflicts .*$/m, "- Only additive commits and git push are permitted. Stop on conflicts.") };
+			}
+		}
+		cp = admission;
 		const signalKey = `sub-${seq}`;
 		const controlKey = `ctl-${seq}`;
 		const requestId = `pr-flow-${input.flowId}-step-${seq}`;
@@ -717,6 +377,7 @@ export function createPRDeliveryTask(params: {
 							seq,
 							queuedStep: opts,
 							waitStep: undefined,
+							waitReturnPhase: undefined,
 							waitConversationId: undefined,
 							waitSignalKey: undefined,
 						});
@@ -748,7 +409,7 @@ export function createPRDeliveryTask(params: {
 					model: toModelRef(parsed),
 					thinkingLevel: parsed.thinkingLevel,
 					cwd: input.worktree,
-					maxTurns: Math.max(input.maxTurnsPerStep, 160),
+					maxTurns: input.maxTurnsPerStep,
 					extensions,
 					instructions: makeFlowTag(input.flowId, opts.step),
 				});
@@ -808,7 +469,7 @@ export function createPRDeliveryTask(params: {
 			waitStartedAt: startedAt,
 			waitConversationId: convId as ConversationId,
 			waitSignalKey: signalKey,
-			...(opts.returnPhase ? { waitReturnPhase: opts.returnPhase } : {}),
+			waitReturnPhase: opts.returnPhase,
 		});
 
 		await runtime.commit(async (tx) => {
@@ -849,6 +510,7 @@ export function createPRDeliveryTask(params: {
 		const sig = await runtime.readSignal(ControlSignal, controlKey, context);
 		if (sig?.kind !== "value") return false;
 		const cmd: ControlSignalValue = sig.value;
+		validateControl(cp.phase, cmd.command, cmd.phase);
 
 		if (activeConvId !== undefined) {
 			const conv = await runtime.conversation(activeConvId, context);
@@ -863,7 +525,7 @@ export function createPRDeliveryTask(params: {
 				...cp,
 				phase: "paused",
 				seq: nextSeq,
-				resumePhase: resumeFallback,
+				resumePhase: cp.phase === "wait_local_slot" || cp.phase === "awaiting_human_decision" ? cp.phase : resumeFallback,
 				waitStep: undefined,
 				waitConversationId: undefined,
 				waitSignalKey: undefined,
@@ -964,7 +626,8 @@ export function createPRDeliveryTask(params: {
 			seq,
 			pendingSummary: opts.summary,
 			pendingDraftReply: opts.draftReply,
-			pendingFeedback: opts.pendingFeedback,
+			gateKind: opts.kind,
+			pendingFeedback: opts.pendingFeedback ?? cp.pendingFeedback,
 			pendingError: opts.error,
 			pendingRetryPhase: opts.retryPhase,
 			waitStep: undefined,
@@ -1106,6 +769,63 @@ export function createPRDeliveryTask(params: {
 		context: Context,
 	) => Promise<void>;
 
+
+	async function routeLifecycle(
+		taskId: TaskId<PRDeliveryResult>, input: PRDeliveryInput, cp: PRDeliveryCheckpoint,
+		runtime: Parameters<PhaseFn>[1], context: Context, snapshot: PrSnapshot,
+		expected: "bot_review_loop" | "human_review_loop",
+	): Promise<boolean> {
+		const phase = lifecycle(snapshot);
+		if (phase === expected) return false;
+		if (phase === "aborted") {
+			await runtime.commit(async (tx) => {
+				const ledger = await tx.doc(FlowLedgerDoc);
+				upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+					phase: "aborted", pendingAttention: undefined, gateKey: undefined, controlKey: undefined,
+					statusLine: `PR #${snapshot.number} was closed without merge`,
+					completedAt: runtime.now(),
+				});
+				return {
+					status: "terminal",
+					outcome: {
+						status: "aborted",
+						reason: "pr_closed",
+						result: { flowId: input.flowId, status: "aborted", prNumber: snapshot.number, prUrl: snapshot.url },
+					},
+				};
+			}, context);
+			notify();
+		} else {
+			// Never promote privileges when a reviewer converts the PR back to Draft.
+			if (phase === "bot_review_loop") throw new Error("Ready PR returned to Draft; inspect before restarting automation");
+			await runtime.commit(() => ({ status: "running", checkpoint: stripUndefined({
+				...cp, phase, seq: cp.seq + 1, prUrl: snapshot.url, queuedStep: undefined, pendingFeedback: undefined,
+			}) }), context);
+		}
+		return true;
+	}
+
+	async function parkFailure(task: Parameters<PhaseFn>[0], cp: PRDeliveryCheckpoint, runtime: Parameters<PhaseFn>[1], context: Context,
+		retryPhase: JumpablePhase, summary: string) {
+		await parkForAttention(task.id, task.input, cp, runtime, context, {
+			targetPhase: "awaiting_human_decision", kind: "stuck_or_failed", retryPhase,
+			statusLine: summary.slice(0, 160), summary, error: summary,
+			notificationText: `[shepherd:${task.input.flowId}] ${summary}. Inspect, retry or revise.`,
+		});
+	}
+
+	async function sleepAfterStep(task: Parameters<PhaseFn>[0], cp: PRDeliveryCheckpoint, runtime: Parameters<PhaseFn>[1], context: Context, delay: number, statusLine: string) {
+		const seq = cp.seq + 1;
+		const controlKey = `ctl-${seq}`;
+		await runtime.commit(async tx => {
+			upsertFlowInLedger(await tx.doc(FlowLedgerDoc), task.input, task.id, runtime.now(), {
+				phase: cp.phase, botFixRound: cp.botFixRound, statusLine, controlKey,
+			});
+			return { status: "sleeping", until: runtime.now() + delay, signals: [ControlSignal.key(controlKey)], checkpoint: stripUndefined({ ...cp, seq }) };
+		}, context);
+		notify();
+	}
+
 	/**
 	 * Safety-net phase wrapper: no unexpected runtime/network/gh error may escape a phase
 	 * and permanently brick the durable task into `terminal / faulted` with a silent zombie ledger.
@@ -1119,12 +839,7 @@ export function createPRDeliveryTask(params: {
 				const msg = formatErrorMessage(err);
 				const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 160);
 				const cp = task.state.checkpoint;
-				const retryPhase: JumpablePhase =
-					phaseName === "wait_agent" && cp.waitReturnPhase
-						? cp.waitReturnPhase
-						: phaseName === "awaiting_human_decision" && cp.pendingRetryPhase
-							? cp.pendingRetryPhase
-							: fallbackRetryPhase;
+				const retryPhase = recoveryPhase(cp, fallbackRetryPhase);
 				await parkForAttention(task.id, task.input, cp, runtime, context, {
 					targetPhase: "awaiting_human_decision",
 					kind: "stuck_or_failed",
@@ -1157,18 +872,7 @@ export function createPRDeliveryTask(params: {
 				const cp = task.state.checkpoint;
 				const ctlKey = `ctl-${cp.seq}`;
 				const queued = cp.queuedStep;
-				const fallbackPhase: JumpablePhase = queued
-					? queued.step === "bot_fix" ||
-						queued.step === "revise" ||
-						queued.step === "describe_ready" ||
-						queued.step === "ci_triage"
-						? (queued.returnPhase ?? "bot_review_loop")
-						: queued.step === "human_triage" || queued.step === "human_fix"
-							? "human_review_loop"
-							: queued.step === "describe_draft"
-								? "open_draft"
-								: queued.step
-					: "implement";
+				const fallbackPhase = recoveryPhase(cp, "implement");
 
 				if (
 					await handleControlIfPresent(task.id, task.input, cp, ctlKey, fallbackPhase, runtime, context)
@@ -1237,14 +941,7 @@ export function createPRDeliveryTask(params: {
 				const cp = task.state.checkpoint;
 				const step = cp.waitStep ?? "implement";
 				const ctlKey = `ctl-${cp.seq}`;
-				const fallbackPhase: JumpablePhase =
-					step === "bot_fix" || step === "revise" || step === "describe_ready" || step === "ci_triage"
-						? (cp.waitReturnPhase ?? "bot_review_loop")
-						: step === "human_triage" || step === "human_fix"
-							? "human_review_loop"
-							: step === "describe_draft"
-								? "open_draft"
-								: step;
+				const fallbackPhase = recoveryPhase(cp, "implement");
 
 				if (
 					await handleControlIfPresent(
@@ -1358,6 +1055,7 @@ export function createPRDeliveryTask(params: {
 					waitStartedAt: undefined,
 					waitConversationId: undefined,
 					waitSignalKey: undefined,
+					waitReturnPhase: undefined,
 					revisionNote: undefined,
 				});
 
@@ -1456,6 +1154,9 @@ export function createPRDeliveryTask(params: {
 					let updatedDesc = cp.prDescription;
 					let descNote = "";
 					if (refreshed.status === "UPDATED" && cp.prNumber !== undefined) {
+						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "bot_review_loop")) return;
+						if (current.headRefOid !== cp.watermark.lastSha) throw new Error("PR head changed during description refresh");
 						const noIssueLine = task.input.issueNumber ? undefined : detectNoIssueOptOutLine(task.input.worktree);
 						const fullBody = composePrBody(
 							refreshed.description,
@@ -1499,313 +1200,50 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				if (step === "ci_triage") {
-					const target = cp.waitReturnPhase ?? "bot_review_loop";
-					const triaged = parseCiTriageVerdict(answerText);
-					const sha = cp.watermark.lastSha ?? "";
-					const failedChecks = cp.pendingCiChecks ?? [];
-					const cleanBase = stripUndefined<PRDeliveryCheckpoint>({
-						...baseNext,
-						pendingCiChecks: undefined,
-					});
-
-					if (triaged.verdict === "WAIT_CI") {
-						const nextSeq = cleanBase.seq + 1;
-						const nextCtl = `ctl-${nextSeq}`;
-						const nextWm = stripUndefined<BotWatermark>({
-							...cleanBase.watermark,
-							seenFailedSha: undefined,
-						});
-						await runtime.commit(async (tx) => {
-							const ledger = await tx.doc(FlowLedgerDoc);
-							upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-								phase: target,
-								statusLine: `waiting for in-progress CI workflow run to finish → ci_triage`,
-								controlKey: nextCtl,
-							});
-							return {
-								status: "sleeping",
-								until: runtime.now() + task.input.pollActiveMs,
-								signals: [ControlSignal.key(nextCtl)],
-								checkpoint: {
-									...cleanBase,
-									phase: target,
-									seq: nextSeq,
-									watermark: nextWm,
-									lastSummary: triaged.summary,
-								},
-							};
-						}, context);
-						notify();
-						return;
+				if (step === "ci_triage" || step === "bot_fix") {
+					const target = "bot_review_loop";
+					const verdict = step === "ci_triage" ? parseCiTriageVerdict(answerText).verdict : parseBotFixVerdict(answerText);
+					const sha = cp.watermark.lastSha;
+					const summary = answerText.trim().slice(0, 16_000);
+					const next = stripUndefined<PRDeliveryCheckpoint>({ ...baseNext, phase: target, lastSummary: summary, pendingCiChecks: undefined });
+					if (!verdict) return parkFailure(task, next, runtime, context, target, `Invalid ${step} verdict: ${summary}`);
+					if (verdict === "WAIT_CI") {
+						const { watermark, delay } = ciWait(cp.watermark, task.input.pollActiveMs);
+						next.watermark = watermark;
+						if (!delay) return parkFailure(task, next, runtime, context, target, `WAIT_CI limit reached on ${sha}`);
+						return sleepAfterStep(task, next, runtime, context, delay, "waiting for CI workflow to finish");
 					}
-
-					if (triaged.verdict === "RERAN_FLAKE") {
-						const prevCount =
-							cleanBase.watermark.flakeRerunSha === sha ? (cleanBase.watermark.flakeRerunCount ?? 0) : 0;
-						const nextCount = prevCount + 1;
-						if (nextCount <= MAX_FLAKE_RERUNS_PER_SHA) {
-							const nextWm = stripUndefined<BotWatermark>({
-								...cleanBase.watermark,
-								seenFailedSha: undefined,
-								flakeRerunSha: sha || undefined,
-								flakeRerunCount: nextCount,
-							});
-							await runtime.commit(async (tx) => {
-								const ledger = await tx.doc(FlowLedgerDoc);
-								upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-									phase: target,
-									statusLine: `re-ran flaky CI job (${nextCount}/${MAX_FLAKE_RERUNS_PER_SHA}) → CI`,
-								});
-								return {
-									status: "running",
-									checkpoint: {
-										...cleanBase,
-										phase: target,
-										watermark: nextWm,
-										lastSummary: triaged.summary,
-									},
-								};
-							}, context);
-							notify();
-							return;
+					if (verdict === "RERAN_FLAKE" || verdict === "UNRELATED_FLAKE") {
+						const count = (cp.watermark.flakeRerunSha === sha ? cp.watermark.flakeRerunCount ?? 0 : 0) + 1;
+						if (verdict === "UNRELATED_FLAKE" || count > MAX_FLAKE_RERUNS_PER_SHA) {
+							return parkFailure(task, next, runtime, context, target, `Unrelated CI flake on #${cp.prNumber}: ${summary}`);
 						}
+						next.watermark = { ...cp.watermark, seenFailedSha: undefined, flakeRerunSha: sha, flakeRerunCount: count };
+						if (step === "bot_fix") next.botFixRound = Math.max(0, cp.botFixRound - 1);
+						return sleepAfterStep(task, next, runtime, context, task.input.pollActiveMs, `re-ran flaky CI job (${count}/${MAX_FLAKE_RERUNS_PER_SHA})`);
 					}
-
-					if (triaged.verdict === "UNRELATED_FLAKE" || triaged.verdict === "RERAN_FLAKE") {
-						await parkForAttention(
-							task.id,
-							task.input,
-							{ ...cleanBase, lastSummary: triaged.summary },
-							runtime,
-							context,
-							{
-								targetPhase: "awaiting_human_decision",
-								kind: "stuck_or_failed",
-								statusLine: `unrelated CI flake on #${cleanBase.prNumber ?? "?"} — needs decision`,
-								summary: `ci_triage diagnosed an unrelated upstream CI flake on Draft PR #${cleanBase.prNumber ?? "?"} (${sha.slice(0, 7) || "?"}): ${triaged.summary.slice(0, 500)}`,
-								retryPhase: "bot_review_loop",
-								notificationText: [
-									`[shepherd:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit an unrelated CI flake (triaged read-only without holding build slot):`,
-									"",
-									triaged.summary.slice(0, 4_000),
-									"",
-									`Reply with \`decision: "retry"\` (after rerun/main fix), \`decision: "approve"\` (proceed to Ready gate anyway), or \`decision: "revise"\` (custom guidance).`,
-								].join("\n"),
-							},
-						);
-						return;
-					}
-
-					// CODE_FIX_NEEDED -> check botFixRound cap and launch write-capable bot_fix with pre-fetched diagnosis
-					const nextFixRound = cleanBase.botFixRound + 1;
-					if (nextFixRound > task.input.maxBotFixRounds) {
-						await parkForAttention(task.id, task.input, cleanBase, runtime, context, {
-							targetPhase: "awaiting_human_decision",
-							kind: "stuck_or_failed",
-							statusLine: `bot/CI fix cap (${task.input.maxBotFixRounds}) reached on PR #${cleanBase.prNumber ?? "?"}`,
-							summary: `Reached maxBotFixRounds (${task.input.maxBotFixRounds}) on Draft PR #${cleanBase.prNumber ?? "?"}. Diagnosis: ${triaged.summary.slice(0, 400)}`,
-							retryPhase: "bot_review_loop",
-							notificationText: [
-								`[shepherd:${task.input.flowId}] Draft PR #${cleanBase.prNumber ?? "?"} (${cleanBase.prUrl ?? ""}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
-								"",
-								triaged.summary.slice(0, 3_000),
-								"",
-								`Reply with \`decision: "revise"\` (guidance), \`decision: "retry"\` (fresh rounds), or \`decision: "approve"\` (move to Ready gate anyway).`,
-							].join("\n"),
+					if (verdict === "CODE_FIX_NEEDED") {
+						const round = cp.botFixRound + 1;
+						return startAgentStep(task.id, task.input, { ...next, phase: "wait_agent" }, runtime, context, {
+							step: "bot_fix", modelSpec: task.input.models.fix, readOnly: false, returnPhase: target,
+							prompt: buildBotFixPrompt({ input: task.input, prNumber: cp.prNumber!, failedChecks: cp.pendingCiChecks ?? [], botFeedback: [], round, triageDiagnosis: summary }),
+							statusLine: `fixing CI on Draft PR #${cp.prNumber} (round ${round})`,
 						});
-						return;
 					}
-
-					const nextWm = stripUndefined<BotWatermark>({
-						...cleanBase.watermark,
-						seenFailedSha: sha || cleanBase.watermark.seenFailedSha,
-					});
-					await startAgentStep(
-						task.id,
-						task.input,
-						{ ...cleanBase, botFixRound: nextFixRound, watermark: nextWm },
-						runtime,
-						context,
-						{
-							step: "bot_fix",
-							modelSpec: task.input.models.fix,
-							readOnly: false,
-							prompt: buildBotFixPrompt({
-								input: task.input,
-								prNumber: cleanBase.prNumber ?? 0,
-								failedChecks,
-								botFeedback: [],
-								round: nextFixRound,
-								triageDiagnosis: triaged.summary,
-							}),
-							statusLine: `fixing CI on Draft PR #${cleanBase.prNumber ?? "?"} (round ${nextFixRound})`,
-							returnPhase: "bot_review_loop",
-						},
-					);
-					return;
-				}
-
-				if (step === "bot_fix") {
-					const target = cp.waitReturnPhase ?? "bot_review_loop";
-					const outcome = parseBotFixVerdict(answerText);
-					const sha = cp.watermark.lastSha ?? "";
-
-					if (outcome === "WAIT_CI") {
-						const refundedRound = Math.max(0, cp.botFixRound - 1);
-						const nextSeq = cp.seq + 1;
-						const nextCtl = `ctl-${nextSeq}`;
-						const nextWm = stripUndefined<BotWatermark>({
-							...cp.watermark,
-							seenFailedSha: undefined,
-						});
-						await runtime.commit(async (tx) => {
-							const ledger = await tx.doc(FlowLedgerDoc);
-							upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-								phase: target,
-								botFixRound: refundedRound,
-								statusLine: `waiting for in-progress CI workflow run to finish → bot_fix`,
-								controlKey: nextCtl,
-							});
-							return {
-								status: "sleeping",
-								until: runtime.now() + task.input.pollActiveMs,
-								signals: [ControlSignal.key(nextCtl)],
-								checkpoint: {
-									...baseNext,
-									phase: target,
-									seq: nextSeq,
-									botFixRound: refundedRound,
-									watermark: nextWm,
-									lastSummary: answerText.slice(0, 16_000),
-								},
-							};
-						}, context);
-						notify();
-						return;
-					}
-
-					if (outcome === "RERAN_FLAKE") {
-						const prevCount = cp.watermark.flakeRerunSha === sha ? (cp.watermark.flakeRerunCount ?? 0) : 0;
-						const nextCount = prevCount + 1;
-						if (nextCount <= MAX_FLAKE_RERUNS_PER_SHA) {
-							const refundedRound = Math.max(0, cp.botFixRound - 1);
-							const nextWm = stripUndefined<BotWatermark>({
-								...cp.watermark,
-								seenFailedSha: undefined,
-								flakeRerunSha: sha || undefined,
-								flakeRerunCount: nextCount,
-							});
-							await runtime.commit(async (tx) => {
-								const ledger = await tx.doc(FlowLedgerDoc);
-								upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-									phase: target,
-									botFixRound: refundedRound,
-									statusLine: `re-ran flaky CI job (${nextCount}/${MAX_FLAKE_RERUNS_PER_SHA}) → CI`,
-								});
-								return {
-									status: "running",
-									checkpoint: {
-										...baseNext,
-										phase: target,
-										botFixRound: refundedRound,
-										watermark: nextWm,
-										lastSummary: answerText.slice(0, 16_000),
-									},
-								};
-							}, context);
-							notify();
-							return;
-						}
-						// Exceeded per-SHA flake rerun cap -> escalate immediately instead of burning code-fix rounds
-					}
-
-					if (outcome === "UNRELATED_FLAKE" || outcome === "RERAN_FLAKE") {
-						await parkForAttention(
-							task.id,
-							task.input,
-							{ ...baseNext, lastSummary: answerText.slice(0, 16_000) },
-							runtime,
-							context,
-							{
-								targetPhase: "awaiting_human_decision",
-								kind: "stuck_or_failed",
-								statusLine: `unrelated CI flake on #${cp.prNumber ?? "?"} — needs decision`,
-								summary: `bot_fix diagnosed an unrelated upstream CI flake on Draft PR #${cp.prNumber ?? "?"} (${sha.slice(0, 7) || "?"}): ${answerText.slice(0, 500)}`,
-								retryPhase: "bot_review_loop",
-								notificationText: [
-									`[shepherd:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) hit an unrelated CI flake:`,
-									"",
-									answerText.slice(0, 4_000),
-									"",
-									`Reply with \`decision: "retry"\` (after rerun/main fix), \`decision: "approve"\` (proceed to Ready gate anyway), or \`decision: "revise"\` (custom guidance).`,
-								].join("\n"),
-							},
-						);
-						return;
-					}
-
-					// If bot_fix returned FIXED without changing HEAD SHA (e.g. `gh pr edit` fixed PR body/metadata
-					// or triggered a workflow rerun), give GitHub Actions a short grace window (~20s in prod)
-					// to spawn the `edited`/rerun CheckRun before polling and concluding "still red".
 					const headAfter = await gateway.getHeadSha(task.input.worktree).catch(() => undefined);
 					if (headAfter && headAfter === cp.botFixHead) {
-						const graceMs = Math.min(20_000, task.input.pollActiveMs);
-						const nextSeq = cp.seq + 1;
-						const nextCtl = `ctl-${nextSeq}`;
-						await runtime.commit(async (tx) => {
-							const ledger = await tx.doc(FlowLedgerDoc);
-							upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-								phase: target,
-								statusLine: `waiting for GitHub checks to reflect PR update…`,
-								controlKey: nextCtl,
-							});
-							return {
-								status: "sleeping",
-								until: runtime.now() + graceMs,
-								signals: [ControlSignal.key(nextCtl)],
-								checkpoint: {
-									...baseNext,
-									phase: target,
-									seq: nextSeq,
-									lastSummary: answerText.slice(0, 16_000),
-								},
-							};
-						}, context);
-						notify();
-						return;
+						return sleepAfterStep(task, acknowledge(next), runtime, context, Math.min(20_000, task.input.pollActiveMs), "waiting for GitHub checks to reflect PR update");
 					}
-
-					await runtime.commit(
-						() => ({
-							status: "running",
-							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 16_000) },
-						}),
-						context,
-					);
+					await runtime.commit(() => ({ status: "running", checkpoint: stripUndefined(acknowledge(next)) }), context);
 					return;
 				}
 
-				if (step === "revise") {
-					const target = cp.waitReturnPhase ?? "bot_review_loop";
-					await runtime.commit(
-						() => ({
-							status: "running",
-							checkpoint: { ...baseNext, phase: target, lastSummary: answerText.slice(0, 16_000) },
-						}),
-						context,
-					);
-					return;
-				}
-
-				if (step === "human_fix") {
-					await runtime.commit(
-						() => ({
-							status: "running",
-							checkpoint: { ...baseNext, phase: "human_review_loop", lastSummary: answerText.slice(0, 16_000) },
-						}),
-						context,
-					);
+				if (step === "revise" || step === "human_fix") {
+					const next = stripUndefined<PRDeliveryCheckpoint>({ ...acknowledge(baseNext), phase: fallbackPhase, lastSummary: answerText.slice(0, 16_000) });
+					if (step === "human_fix" && cp.watermark.seenFailedSha === cp.watermark.lastSha && cp.watermark.lastSha) {
+						return sleepAfterStep(task, next, runtime, context, Math.min(20_000, task.input.pollActiveMs), "waiting for Ready PR checks");
+					}
+					await runtime.commit(() => ({ status: "running", checkpoint: next }), context);
 					return;
 				}
 
@@ -1831,14 +1269,9 @@ export function createPRDeliveryTask(params: {
 						return;
 					}
 					if (triaged.classification === "SIMPLE_NIT" && cp.prNumber !== undefined) {
-						const markedWatermark = markItemsSeen(cp.watermark, feedback);
-						const fixCp: PRDeliveryCheckpoint = {
-							...baseNext,
-							watermark: markedWatermark,
-							pendingFeedback: undefined,
-						};
-						await startAgentStep(task.id, task.input, fixCp, runtime, context, {
+						await startAgentStep(task.id, task.input, baseNext, runtime, context, {
 							step: "human_fix",
+							readyPush: "additive",
 							modelSpec: task.input.models.fix,
 							readOnly: false,
 							prompt: buildHumanFixPrompt({
@@ -1871,7 +1304,7 @@ export function createPRDeliveryTask(params: {
 							"Proposed draft reply:",
 							triaged.draftReply || "(none drafted)",
 							"",
-							`Reply with \`shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "reply" | "revise" | "ignore", message: "..." })\`.`,
+							"Use revise with private instructions, ignore after handling via gh, or reply without message to confirm one displayed draft for one target.",
 						].join("\n"),
 					});
 				}
@@ -1902,7 +1335,7 @@ export function createPRDeliveryTask(params: {
 					prConfig: task.input.prConfig,
 				});
 
-				if (task.input.hooks.afterOpenDraft) {
+				if (!opened.alreadyReady && task.input.hooks.afterOpenDraft) {
 					await gateway.runHook(task.input.hooks.afterOpenDraft, task.input.worktree, {
 						PR_FLOW_ID: task.input.flowId,
 						PR_FLOW_PR_NUMBER: String(opened.number),
@@ -1913,7 +1346,7 @@ export function createPRDeliveryTask(params: {
 
 				const nextCp: PRDeliveryCheckpoint = {
 					...cp,
-					phase: "bot_review_loop",
+					phase: opened.alreadyReady ? "human_review_loop" : "bot_review_loop",
 					prNumber: opened.number,
 					prUrl: opened.url,
 					prNodeId: opened.nodeId,
@@ -1924,11 +1357,11 @@ export function createPRDeliveryTask(params: {
 				await runtime.commit(async (tx) => {
 					const ledger = await tx.doc(FlowLedgerDoc);
 					upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-						phase: "bot_review_loop",
+						phase: opened.alreadyReady ? "human_review_loop" : "bot_review_loop",
 						prNumber: opened.number,
 						prUrl: opened.url,
 						lastDiffStat: diffStat,
-						statusLine: `Draft PR #${opened.number} opened — watching CI & bots`,
+						statusLine: opened.alreadyReady ? "attached to Ready PR" : `Draft PR #${opened.number} opened — watching CI & bots`,
 					});
 					return { status: "running", checkpoint: nextCp };
 				}, context);
@@ -1963,68 +1396,31 @@ export function createPRDeliveryTask(params: {
 				if (!polled.ok) return;
 				const { snapshot } = polled;
 				const activeCp = polled.cp;
-				if (snapshot.state === "MERGED") {
-					await runtime.commit(() => ({ status: "running", checkpoint: { ...activeCp, phase: "done" } }), context);
-					return;
-				}
-
-				let wm = markAllSnapshotNoiseSeen(snapshot, activeCp.watermark);
-				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
+				if (await routeLifecycle(task.id, task.input, activeCp, runtime, context, snapshot, "bot_review_loop")) return;
 				const liveIgnoreChecks = resolveLiveIgnoreChecks(task.input);
-				const checks = classifyPrChecks(snapshot.checks, isStacked, liveIgnoreChecks, {
-					rollupState: snapshot.rollupState,
-					checksTruncated: snapshot.checksTruncated,
-				});
-				// If a rerun put CI back into pending on the same SHA, clear seenFailedSha so a second failure is caught
-				if (checks.state === "pending" && wm.seenFailedSha === snapshot.headRefOid) {
-					wm = { ...wm, seenFailedSha: undefined };
-				}
-				const maxBotReviewRounds = task.input.maxBotReviewRounds ?? 2;
-				const currentBotReviewRound = activeCp.botReviewRound ?? 0;
-				const botReviewCapReached = currentBotReviewRound >= maxBotReviewRounds;
-				const rawBotFeedback = collectNewBotFeedback(snapshot, wm);
-				if (botReviewCapReached && rawBotFeedback.length > 0) {
-					wm = markItemsSeen(wm, rawBotFeedback);
-				}
-				const botFeedback = botReviewCapReached ? [] : rawBotFeedback;
-
-				// 0. Request Copilot review once per draft milestone as soon as CI is pending or green
-				//    (in parallel with initial CI, rather than waiting 45m for CI to finish — while skipping known-failing SHAs).
-				const copilotEffort = task.input.prConfig.copilotReview;
-				const copilotAlreadyReviewed = Boolean(
-					wm.copilotCompleted || wm.copilotReviewedForSha === snapshot.headRefOid,
-				);
-				if (
-					(checks.state === "pending" || checks.state === "success") &&
-					copilotEffort !== false &&
-					!botReviewCapReached &&
-					!copilotAlreadyReviewed &&
-					!wm.copilotRequestedForSha
-				) {
-					try {
-						await gateway.requestCopilotReview(snapshot.id, copilotEffort);
-						wm = { ...wm, copilotRequestedForSha: snapshot.headRefOid };
-					} catch {
-						// Non-fatal (e.g. PR just opened / transient GraphQL hiccup); next poll will retry
+				const plan = draftPlan(snapshot, activeCp, task.input, liveIgnoreChecks);
+				const { checks, siblings: activeFailedWfSiblings, settledRed, hasNewCiFailure, maxBotReviewRounds,
+					botReviewCapReached, botFeedback, unresolvedBotThreads, copilotSatisfied, copilotEffort } = plan;
+				let wm = plan.watermark;
+				if (copilotEffort !== false && !copilotSatisfied) {
+					const now = runtime.now();
+					// A v1 checkpoint has no timestamp. Give it one deadline, not a fresh one per poll.
+					if (wm.copilotRequestedForSha) wm.copilotRequestedAt ??= now;
+					const action = copilotAction(wm, now);
+					if (action === "timeout" || action === "exhausted") {
+						return parkFailure(task, { ...activeCp, watermark: wm }, runtime, context, "bot_review_loop", `Copilot review ${action}`);
+					}
+					if (action === "request" && checks.state !== "failure") {
+						const attempts = (wm.copilotAttempts ?? 0) + 1;
+						try {
+							await gateway.requestCopilotReview(snapshot.id, copilotEffort);
+							wm = { ...wm, copilotRequestedForSha: snapshot.headRefOid, copilotRequestedAt: now };
+						} catch (error) {
+							wm = { ...wm, copilotAttempts: attempts, copilotRetryAt: now + Math.min(300_000, task.input.pollActiveMs * 2 ** (attempts - 1)) };
+							if (attempts >= 3) return parkFailure(task, { ...activeCp, watermark: wm }, runtime, context, "bot_review_loop", `Copilot request failed: ${formatErrorMessage(error)}`);
+						}
 					}
 				}
-
-				// 1. Real CI failure OR new actionable bot feedback -> fresh fixer conversation
-				// Wait until the failed check's parent GHA workflow run has NO active sibling jobs
-				// (otherwise `gh run rerun --failed` fails with "This workflow is already running" and
-				// concurrent failures in the same run trigger duplicate bot_fix rounds).
-				const activeFailedWfSiblings =
-					checks.state === "failure"
-						? countActiveSiblingsInFailedWorkflows(snapshot.checks, checks.failedChecks, {
-								rollupState: snapshot.rollupState,
-								checksTruncated: snapshot.checksTruncated,
-							})
-						: 0;
-				const hasNewCiFailure =
-					checks.state === "failure" &&
-					checks.pendingCount === 0 &&
-					activeFailedWfSiblings === 0 &&
-					wm.seenFailedSha !== snapshot.headRefOid;
 
 				// Cheap zero-LLM auto-rerun once per SHA when ALL failed checks are explicit GitHub infra/timeout failures
 				if (
@@ -2110,36 +1506,13 @@ export function createPRDeliveryTask(params: {
 					}
 
 					const nextFixRound = cp.botFixRound + 1;
-					if (nextFixRound > task.input.maxBotFixRounds) {
-						await parkForAttention(task.id, task.input, { ...cp, watermark: wm }, runtime, context, {
-							targetPhase: "awaiting_human_decision",
-							kind: "stuck_or_failed",
-							statusLine: `bot/CI fix cap (${task.input.maxBotFixRounds}) reached on PR #${snapshot.number}`,
-							summary: `Reached maxBotFixRounds (${task.input.maxBotFixRounds}) on Draft PR #${snapshot.number}. Failing checks: ${checks.failedChecks.map((c) => c.name).join(", ") || "none"}. Open bot items: ${botFeedback.length}.`,
-							retryPhase: "bot_review_loop",
-							notificationText: [
-								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) hit the automated bot/CI fix limit (${task.input.maxBotFixRounds} rounds).`,
-								checks.failedChecks.length
-									? `Failing checks: ${checks.failedChecks.map((c) => c.name).join(", ")}`
-									: "",
-								botFeedback.length ? `Unresolved bot comments: ${botFeedback.length}` : "",
-								`Reply with \`decision: "revise"\` (guidance), \`decision: "approve"\` (move to Ready gate anyway), or pause/inspect.`,
-							]
-								.filter(Boolean)
-								.join("\n"),
-						});
-						return;
-					}
-
-					wm = markItemsSeen(wm, botFeedback);
 					if (hasNewCiFailure) wm.seenFailedSha = snapshot.headRefOid;
 
 					const fixCp: PRDeliveryCheckpoint = {
 						...activeCp,
 						prNodeId: snapshot.id,
 						prUrl: snapshot.url,
-						botFixRound: nextFixRound,
-						botReviewRound: botFeedback.length > 0 ? currentBotReviewRound + 1 : currentBotReviewRound,
+						pendingFeedback: botFeedback,
 						watermark: wm,
 					};
 
@@ -2160,14 +1533,7 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				// 2. Ready for Lena's Ready-for-Human gate when CI is green + Copilot completed (or disabled / cap reached) + no unresolved bot threads (unless bot-review cap reached)
-				const unresolvedBotThreads = snapshot.threads.filter(
-					(t) => !t.isResolved && !t.isOutdated && t.comments.at(-1)?.actorKind === "bot",
-				);
-				const copilotSatisfied = copilotEffort === false || copilotAlreadyReviewed || botReviewCapReached;
-				const botThreadsSatisfied = botReviewCapReached || unresolvedBotThreads.length === 0;
-
-				if (checks.state === "success" && copilotSatisfied && botThreadsSatisfied) {
+				if (plan.ready) {
 					const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
 					const localSha = await gateway.getHeadSha(task.input.worktree).catch(() => snapshot.headRefOid);
 					const currentSha = localSha || snapshot.headRefOid;
@@ -2243,41 +1609,13 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				// 3.5 Guard against silent deadlock: CI is still failing with 0 pending jobs after bot_fix already ran on this SHA
-				// (e.g. bot_fix diagnosed a flake without pushing a commit or triggering `gh run rerun --failed`).
-				if (
-					checks.state === "failure" &&
-					checks.pendingCount === 0 &&
-					activeFailedWfSiblings === 0 &&
-					wm.seenFailedSha === snapshot.headRefOid
-				) {
+				if (settledRed && wm.seenFailedSha === snapshot.headRefOid) {
 					const failedNames = checks.failedChecks
 						.map((c) => (c.workflow ? `${c.workflow} / ${c.name}` : c.name))
 						.slice(0, 5)
 						.join(", ");
-					await parkForAttention(
-						task.id,
-						task.input,
-						{ ...cp, prNodeId: snapshot.id, prUrl: snapshot.url, watermark: wm },
-						runtime,
-						context,
-						{
-							targetPhase: "awaiting_human_decision",
-							kind: "stuck_or_failed",
-							statusLine: `CI still failing (${failedNames || `${checks.failedChecks.length} check(s)`}) — needs decision`,
-							summary: `CI is still failing on Draft PR #${snapshot.number} (${snapshot.headRefOid.slice(0, 7)}) after bot_fix ran with no new commit or rerun in flight: ${failedNames || "unknown"}.`,
-							retryPhase: "bot_review_loop",
-							notificationText: [
-								`[shepherd:${task.input.flowId}] Draft PR #${snapshot.number} (${snapshot.url}) is still red after bot_fix ran on ${snapshot.headRefOid.slice(0, 7)} (no new commit or rerun in flight).`,
-								`Failing checks: ${failedNames || "unknown"}`,
-								cp.lastSummary ? `Last bot_fix note: ${cp.lastSummary.slice(0, 400)}` : "",
-								`Reply with \`decision: "revise"\` (e.g. rerun failed jobs or apply fix), \`decision: "retry"\` (re-check after manual rerun), or \`decision: "approve"\` (proceed to Ready gate anyway).`,
-							]
-								.filter(Boolean)
-								.join("\n"),
-						},
-					);
-					return;
+					return parkFailure(task, { ...activeCp, watermark: wm }, runtime, context, "bot_review_loop",
+						`CI still failing (${failedNames}) on Draft PR #${snapshot.number} at ${snapshot.headRefOid}`);
 				}
 
 				// 4. Otherwise sleep durably and poll again
@@ -2358,7 +1696,7 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				const decision: GateDecisionValue = sig.value;
+				const decision = gateDecision(cp, sig.value);
 				if (decision.decision === "approve") {
 					const nextCp = stripUndefined<PRDeliveryCheckpoint>({
 						...cp,
@@ -2370,14 +1708,7 @@ export function createPRDeliveryTask(params: {
 				}
 
 				if (decision.decision === "revise" && cp.prNumber !== undefined) {
-					const resetWm: BotWatermark = {
-						...cp.watermark,
-						seenFailedSha: undefined,
-						flakeRerunSha: undefined,
-						flakeRerunCount: undefined,
-						copilotRequestedForSha: undefined,
-						copilotCompleted: false,
-					};
+					const resetWm = { ...retryWatermark(cp.watermark), copilotCompleted: false };
 					await startAgentStep(
 						task.id,
 						task.input,
@@ -2401,12 +1732,6 @@ export function createPRDeliveryTask(params: {
 					);
 					return;
 				}
-
-				// Fallback: re-enter bot_review_loop
-				await runtime.commit(
-					() => ({ status: "running", checkpoint: { ...cp, phase: "bot_review_loop" } }),
-					context,
-				);
 			},
 
 			ready_for_human: async (task, runtime, context) => {
@@ -2419,6 +1744,8 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
+				const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+				if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "bot_review_loop")) return;
 				if (task.input.hooks.beforeReady) {
 					await gateway.runHook(task.input.hooks.beforeReady, task.input.worktree, {
 						PR_FLOW_ID: task.input.flowId,
@@ -2479,44 +1806,13 @@ export function createPRDeliveryTask(params: {
 				if (!polled.ok) return;
 				const { snapshot } = polled;
 				const activeCp = polled.cp;
-				if (snapshot.state === "MERGED") {
-					await runtime.commit(
-						() => ({ status: "running", checkpoint: { ...activeCp, phase: "done", prUrl: snapshot.url } }),
-						context,
-					);
-					return;
-				}
-				if (snapshot.state === "CLOSED") {
-					await runtime.commit(async (tx) => {
-						const ledger = await tx.doc(FlowLedgerDoc);
-						upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-							phase: "aborted",
-							statusLine: `PR #${snapshot.number} was closed without merge`,
-							completedAt: runtime.now(),
-						});
-						return {
-							status: "terminal",
-							outcome: {
-								status: "aborted",
-								reason: "pr_closed",
-								result: { flowId: task.input.flowId, status: "aborted", prNumber: snapshot.number, prUrl: snapshot.url },
-							},
-						};
-					}, context);
-					notify();
-					return;
-				}
-
-				const isStacked = snapshot.baseRefName !== task.input.defaultBranch;
+				if (await routeLifecycle(task.id, task.input, activeCp, runtime, context, snapshot, "human_review_loop")) return;
 				const liveIgnoreChecks = resolveLiveIgnoreChecks(task.input);
-				const checks = classifyPrChecks(snapshot.checks, isStacked, liveIgnoreChecks, {
-					rollupState: snapshot.rollupState,
-					checksTruncated: snapshot.checksTruncated,
-				});
-				const mqEjected = Boolean(cp.watermark.wasInMergeQueue && !snapshot.inMergeQueue);
+				const plan = readyPlan(snapshot, activeCp, task.input, liveIgnoreChecks);
+				const { checks } = plan;
+				let wm = plan.watermark;
 				// Second-pass trim for late CODEOWNERS auto-reviewers added asynchronously after `gh pr ready`
-				let trimmedLateReviewers = cp.watermark.reviewersTrimmedInHumanLoop;
-				if (!trimmedLateReviewers) {
+				if (!cp.watermark.reviewersTrimmedInHumanLoop) {
 					const effectiveReviewers = cp.reviewersOverride ?? task.input.prConfig.reviewers;
 					if (
 						task.input.prConfig.trimAutoReviewers &&
@@ -2535,128 +1831,24 @@ export function createPRDeliveryTask(params: {
 							// Best-effort second-pass trim
 						}
 					}
-					trimmedLateReviewers = true;
 				}
-				let wm: BotWatermark = {
-					...cp.watermark,
-					lastSha: snapshot.headRefOid,
-					wasInMergeQueue: snapshot.inMergeQueue,
-					reviewersTrimmedInHumanLoop: trimmedLateReviewers,
-					...(checks.state === "pending" && cp.watermark.seenFailedSha === snapshot.headRefOid
-						? { seenFailedSha: undefined }
-						: {}),
-				};
-
-				const { human, self, bot } = collectNewHumanAndSelfFeedback(snapshot, wm);
-				// Once a PR is Ready for Review (`human_review_loop`), bot reviews/comments (late Copilot
-				// re-reviews, PIT/coverage/preview bots, etc.) are marked seen and NEVER auto-dispatch
-				// `human_fix` or push commits onto a human-reviewed PR.
-				if (bot.length > 0) {
-					wm = markItemsSeen(wm, bot);
+				if (plan.kind === "stalled") {
+					return parkFailure(task, { ...activeCp, watermark: wm }, runtime, context, "human_review_loop",
+						`CI still failing on Ready PR #${snapshot.number} at ${snapshot.headRefOid}`);
 				}
-				const activeFailedWfSiblings =
-					checks.state === "failure"
-						? countActiveSiblingsInFailedWorkflows(snapshot.checks, checks.failedChecks, {
-								rollupState: snapshot.rollupState,
-								checksTruncated: snapshot.checksTruncated,
-							})
-						: 0;
-				const hasNewCiFailure =
-					checks.state === "failure" &&
-					checks.pendingCount === 0 &&
-					activeFailedWfSiblings === 0 &&
-					wm.seenFailedSha !== snapshot.headRefOid;
-				const hasConflict =
-					snapshot.mergeable === "CONFLICTING" && wm.conflictNotifiedForSha !== snapshot.headRefOid;
-
-				// 1. Auto-handle CI failure, merge conflict, merge-queue ejection, or author (`self`) comment
-				//    (bounded by a circuit-breaker so an unattended loop cannot churn commits on a Ready PR).
-				if (hasNewCiFailure || hasConflict || mqEjected || self.length > 0) {
-					wm = markItemsSeen(wm, self);
-					if (hasNewCiFailure) wm.seenFailedSha = snapshot.headRefOid;
-					if (hasConflict) wm.conflictNotifiedForSha = snapshot.headRefOid;
-
-					const reasons = [
-						hasNewCiFailure ? "CI failure" : "",
-						hasConflict ? "merge conflict" : "",
-						mqEjected ? "merge-queue ejection" : "",
-						self.length ? `${self.length} author comment(s)` : "",
-					]
-						.filter(Boolean)
-						.join(" + ");
-
-					const maxHumanAutoFixRounds = Math.max(1, Math.min(task.input.maxBotFixRounds, 3));
-					const nextAutoFixRound = (activeCp.humanAutoFixRounds ?? 0) + 1;
-					if (nextAutoFixRound > maxHumanAutoFixRounds) {
-						await parkForAttention(
-							task.id,
-							task.input,
-							{ ...activeCp, prUrl: snapshot.url, watermark: wm },
-							runtime,
-							context,
-							{
-								targetPhase: "awaiting_human_decision",
-								kind: "stuck_or_failed",
-								statusLine: `auto-fix cap (${maxHumanAutoFixRounds}) reached on PR #${snapshot.number} — awaiting decision`,
-								summary: `Reached ${maxHumanAutoFixRounds} consecutive unattended auto-fix round(s) on Ready PR #${snapshot.number} (${reasons}). Paused to avoid churning commits during human review.`,
-								retryPhase: "human_review_loop",
-								pendingFeedback: self.length > 0 ? self : undefined,
-								notificationText: [
-									`[shepherd:${task.input.flowId}] Ready PR #${snapshot.number} (${snapshot.url}) hit the consecutive auto-fix limit (${maxHumanAutoFixRounds}) on: ${reasons}.`,
-									`Paused rather than pushing more unattended commits during human review.`,
-									`Inspect the branch and reply with \`decision: "retry"\` (resets counter), \`decision: "revise"\`, or \`decision: "ignore"\`.`,
-								].join("\n"),
-							},
-						);
-						return;
-					}
-
-					await startAgentStep(
-						task.id,
-						task.input,
-						{ ...activeCp, prUrl: snapshot.url, watermark: wm, humanAutoFixRounds: nextAutoFixRound },
-						runtime,
-						context,
-						{
-							step: "human_fix",
-							modelSpec: task.input.models.fix,
-							readOnly: false,
-							prompt: buildHumanFixPrompt({
-								input: task.input,
-								prNumber: snapshot.number,
-								reason: reasons,
-								failedChecks: hasNewCiFailure ? checks.failedChecks : [],
-								feedback: self,
-								hasConflict,
-							}),
-							statusLine: `auto-handling ${reasons} on PR #${snapshot.number}`,
-							returnPhase: "human_review_loop",
-						},
-					);
-					return;
-				}
-
-				// 2. New human feedback -> read-only triage (SIMPLE_NIT vs SUBSTANTIAL)
-				if (human.length > 0) {
-					await startAgentStep(
-						task.id,
-						task.input,
-						{ ...activeCp, prUrl: snapshot.url, watermark: wm, pendingFeedback: human },
-						runtime,
-						context,
-						{
-							step: "human_triage",
-							modelSpec: task.input.models.triage,
-							readOnly: true,
-							prompt: buildHumanTriagePrompt({
-								input: task.input,
-								prNumber: snapshot.number,
-								feedback: human,
-							}),
-							statusLine: `triaging ${human.length} human comment(s) on PR #${snapshot.number}`,
-						},
-					);
-					return;
+				if (plan.kind === "fix" || plan.kind === "triage") {
+					const next = { ...activeCp, prUrl: snapshot.url, watermark: wm, pendingFeedback: plan.feedback };
+					const args = { input: task.input, prNumber: snapshot.number, feedback: plan.feedback };
+					return startAgentStep(task.id, task.input, next, runtime, context, plan.kind === "fix" ? {
+						step: "human_fix", modelSpec: task.input.models.fix, readOnly: false, returnPhase: "human_review_loop",
+						readyPush: plan.hasConflict ? "conflict" : "additive",
+						prompt: buildHumanFixPrompt({ ...args, reason: plan.reason, failedChecks: plan.failedChecks, hasConflict: plan.hasConflict }),
+						statusLine: `auto-handling ${plan.reason} on PR #${snapshot.number}`,
+					} : {
+						step: "human_triage", modelSpec: task.input.models.triage, readOnly: true,
+						prompt: buildHumanTriagePrompt(args),
+						statusLine: `triaging ${plan.feedback.length} human comment(s) on PR #${snapshot.number}`,
+					});
 				}
 
 				// 3. Quiet — check for clean approval wake, then sleep durably and poll again
@@ -2785,66 +1977,43 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				const decision = sig.value;
+				const decision = gateDecision(cp, sig.value);
 				const feedback = cp.pendingFeedback ?? [];
 				const markedWm = markItemsSeen(cp.watermark, feedback);
 				const retryPhase = cp.pendingRetryPhase ?? "human_review_loop";
 
-				// Clear attention before acting
-				const clearAttention = async (statusLine: string, nextPhase: PRDeliveryCheckpoint["phase"]) => {
-					await runtime.commit(async (tx) => {
-						const ledger = await tx.doc(FlowLedgerDoc);
-						upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-							phase: nextPhase,
-							statusLine,
-							pendingAttention: undefined,
-							gateKey: undefined,
+				const finishGate = async (statusLine: string, next: PRDeliveryCheckpoint) => {
+					await runtime.commit(async tx => {
+						upsertFlowInLedger(await tx.doc(FlowLedgerDoc), task.input, task.id, runtime.now(), {
+							phase: next.phase, statusLine, botFixRound: next.botFixRound,
+							pendingAttention: undefined, gateKey: undefined, controlKey: undefined,
 						});
-						return undefined;
+						return { status: "running", checkpoint: stripUndefined({
+							...next, seq: next.seq + 1, gateKind: undefined, pendingRetryPhase: undefined, pendingSummary: undefined,
+							pendingDraftReply: undefined, pendingError: undefined, humanAutoFixRounds: undefined,
+						}) };
 					}, context);
+					notify();
 				};
 
 				if (decision.decision === "reply" && cp.prNumber !== undefined) {
-					const replyBody = (decision.message?.trim() || cp.pendingDraftReply || "").trim();
-					if (replyBody) {
-						const primary = feedback[0];
-						if (primary?.kind === "review_thread" && primary.commentId) {
-							await gateway.replyToReviewComment(task.input.repo, cp.prNumber, primary.commentId, replyBody);
-						} else {
-							await gateway.replyToIssueComment(task.input.repo, cp.prNumber, replyBody);
-						}
-					}
-					await clearAttention(`posted reply on PR #${cp.prNumber}`, retryPhase);
-					await runtime.commit(
-						() => ({
-							status: "running",
-							checkpoint: {
-								...cp,
-								phase: retryPhase,
-								watermark: markedWm,
-								pendingFeedback: undefined,
-								pendingDraftReply: undefined,
-								pendingSummary: undefined,
-								pendingError: undefined,
-							},
-						}),
-						context,
-					);
-					notify();
-					return;
+					const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+					if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "human_review_loop")) return;
+					const primary = feedback[0]!;
+					const body = cp.pendingDraftReply!;
+					const nodeId = primary.kind === "review_thread"
+						? await gateway.replyToReviewComment(task.input.repo, cp.prNumber, primary.commentId!, body)
+						: await gateway.replyToIssueComment(task.input.repo, cp.prNumber, body);
+					if (nodeId) (primary.kind === "review_thread" ? markedWm.seenCommentIds : markedWm.seenIssueCommentIds).push(nodeId);
+					return finishGate(`posted reply on PR #${cp.prNumber}`, {
+						...cp, phase: retryPhase, watermark: markedWm, pendingFeedback: undefined,
+					});
 				}
 
 				if (decision.decision === "revise") {
 					if (cp.prNumber !== undefined) {
 						const isDraft = retryPhase !== "human_review_loop";
-						const nextWm = isDraft
-							? stripUndefined<BotWatermark>({
-									...markedWm,
-									seenFailedSha: undefined,
-									flakeRerunSha: undefined,
-									flakeRerunCount: undefined,
-								})
-							: markedWm;
+						const nextWm = retryWatermark(cp.watermark);
 						await startAgentStep(
 							task.id,
 							task.input,
@@ -2852,13 +2021,13 @@ export function createPRDeliveryTask(params: {
 								...cp,
 								...(isDraft ? { botFixRound: 0 } : { humanAutoFixRounds: undefined }),
 								watermark: nextWm,
-								pendingFeedback: undefined,
 								pendingDraftReply: undefined,
 							},
 							runtime,
 							context,
 							{
 								step: isDraft ? "revise" : "human_fix",
+								readyPush: isDraft ? undefined : "additive",
 								modelSpec: task.input.models.fix,
 								readOnly: false,
 								prompt: buildHumanFixPrompt({
@@ -2875,21 +2044,10 @@ export function createPRDeliveryTask(params: {
 						);
 						return;
 					}
-					// Pre-PR revision (e.g. review exhausted) -> run implement/simplify with guidance
-					await runtime.commit(
-						() => ({
-							status: "running",
-							checkpoint: {
-								...cp,
-								phase: "simplify",
-								reviewRound: Math.max(0, cp.reviewRound - 1),
-								lastReviewFeedback: decision.message ?? cp.pendingSummary,
-								pendingError: undefined,
-							},
-						}),
-						context,
-					);
-					return;
+					return finishGate("revising before opening draft", {
+						...cp, phase: "simplify", reviewRound: Math.max(0, cp.reviewRound - 1),
+						lastReviewFeedback: decision.message ?? cp.pendingSummary,
+					});
 				}
 
 				if (decision.decision === "approve") {
@@ -2910,76 +2068,16 @@ export function createPRDeliveryTask(params: {
 						);
 						return;
 					}
-					await clearAttention(`approved to continue -> ${retryPhase}`, retryPhase);
-					await runtime.commit(
-						() => ({
-							status: "running",
-							checkpoint: stripUndefined<PRDeliveryCheckpoint>({
-								...cp,
-								phase: retryPhase,
-								humanAutoFixRounds: undefined,
-								watermark: markedWm,
-								pendingFeedback: undefined,
-								pendingDraftReply: undefined,
-								pendingError: undefined,
-							}),
-						}),
-						context,
-					);
-					notify();
-					return;
+					return finishGate(`approved to continue → ${retryPhase}`, { ...acknowledge(cp), phase: retryPhase });
 				}
-
 				if (decision.decision === "retry") {
-					const resetBotFix = retryPhase === "bot_review_loop";
-					await runtime.commit(async (tx) => {
-						const ledger = await tx.doc(FlowLedgerDoc);
-						upsertFlowInLedger(ledger, task.input, task.id, runtime.now(), {
-							phase: retryPhase,
-							statusLine: `retrying ${retryPhase}`,
-							...(resetBotFix ? { botFixRound: 0 } : {}),
-							pendingAttention: undefined,
-							gateKey: undefined,
-						});
-						return {
-							status: "running",
-							checkpoint: stripUndefined<PRDeliveryCheckpoint>({
-								...cp,
-								phase: retryPhase,
-								...(resetBotFix ? { botFixRound: 0 } : { humanAutoFixRounds: undefined }),
-								consecutivePollErrors: undefined,
-								watermark: {
-									...cp.watermark,
-									seenFailedSha: undefined,
-									...(resetBotFix ? { flakeRerunSha: undefined, flakeRerunCount: undefined } : {}),
-								},
-								revisionNote: decision.message,
-								pendingError: undefined,
-							}),
-						};
-					}, context);
-					notify();
-					return;
+					return finishGate(`retrying ${retryPhase}`, {
+						...cp, phase: retryPhase, consecutivePollErrors: undefined, revisionNote: decision.message,
+						...(retryPhase === "bot_review_loop" ? { botFixRound: 0, botReviewRound: 0 } : {}),
+						watermark: retryWatermark(cp.watermark),
+					});
 				}
-
-				// "ignore" -> mark feedback seen & resume watching
-				await clearAttention(`dismissed feedback, resuming ${retryPhase}`, retryPhase);
-				await runtime.commit(
-					() => ({
-						status: "running",
-						checkpoint: stripUndefined<PRDeliveryCheckpoint>({
-							...cp,
-							phase: retryPhase,
-							humanAutoFixRounds: undefined,
-							watermark: markedWm,
-							pendingFeedback: undefined,
-							pendingDraftReply: undefined,
-							pendingError: undefined,
-						}),
-					}),
-					context,
-				);
-				notify();
+				return finishGate(`dismissed feedback → ${retryPhase}`, { ...acknowledge(cp), phase: retryPhase });
 			},
 
 			paused: async (task, runtime, context) => {
@@ -2999,10 +2097,19 @@ export function createPRDeliveryTask(params: {
 				}
 
 				const cmd = sig.value;
-				const target: JumpablePhase =
+				validateControl(cp.phase, cmd.command, cmd.phase);
+				const target =
 					cmd.command === "jump" && cmd.phase && isValidJumpPhase(cmd.phase)
 						? cmd.phase
 						: (cp.resumePhase ?? "implement");
+				if (target === "awaiting_human_decision" || target === "awaiting_ready_ack") {
+					const summary = cp.pendingSummary ?? "Resumed gate";
+					return parkForAttention(task.id, task.input, cp, runtime, context, {
+						targetPhase: target, kind: cp.gateKind ?? (target === "awaiting_ready_ack" ? "ready_for_human_gate" : "stuck_or_failed"),
+						statusLine: summary.slice(0, 160), summary, draftReply: cp.pendingDraftReply, pendingFeedback: cp.pendingFeedback,
+						retryPhase: cp.pendingRetryPhase, error: cp.pendingError, notificationText: `[shepherd:${task.input.flowId}] ${summary}`,
+					});
+				}
 				const resetReviewLoop =
 					cmd.command === "jump" && (target === "implement" || target === "simplify");
 				const resetBotFixLoop =
@@ -3027,13 +2134,14 @@ export function createPRDeliveryTask(params: {
 						checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 							...cp,
 							phase: target,
+							seq: cp.seq + 1,
 							...(resetReviewLoop ? { reviewRound: 0, lastReviewFeedback: cmd.note } : {}),
 							...(resetBotFixLoop ? { botFixRound: 0 } : {}),
 							...(cmd.command === "jump" && target === "open_draft" ? { prDescription: undefined } : {}),
 							...(cmd.prNumber !== undefined ? { prNumber: cmd.prNumber } : {}),
 							...(cmd.prUrl !== undefined ? { prUrl: cmd.prUrl } : {}),
 							...(cmd.note !== undefined ? { revisionNote: cmd.note } : {}),
-							queuedStep: undefined,
+							queuedStep: target === "wait_local_slot" ? cp.queuedStep : undefined,
 						}),
 					};
 				}, context);
@@ -3156,903 +2264,3 @@ export function createPRDeliveryTask(params: {
 		},
 	});
 }
-
-export interface HungToolThresholds {
-	/** Minimum tool open duration before a silent hang triggers (default 8m). */
-	silentOpenAfterMs?: number;
-	/** Minimum output-idle silence duration for a silent hang trigger (default 4m). */
-	silentIdleAfterMs?: number;
-	/** Minimum tool open duration before alerting even when output is still streaming (default 12m). */
-	longOpenAfterMs?: number;
-	/** Interval between repeated alerts for the same open tool call (default 5m). */
-	repeatEveryMs?: number;
-}
-
-export interface HungToolAlert {
-	flowId: string;
-	callId: string;
-	toolName: string;
-	argHint?: string;
-	elapsedMs: number;
-	idleMs: number;
-	outputTail?: string;
-	reason: "silent_hang" | "long_running";
-	alertCount: number;
-}
-
-export interface LiveToolTiming {
-	elapsedMs: number;
-	idleMs: number;
-}
-
-const DEFAULT_SILENT_OPEN_AFTER_MS = 8 * 60_000;
-const DEFAULT_SILENT_IDLE_AFTER_MS = 4 * 60_000;
-const DEFAULT_LONG_OPEN_AFTER_MS = 12 * 60_000;
-const DEFAULT_HUNG_REPEAT_MS = 5 * 60_000;
-
-interface TrackedToolSlot {
-	startedAt: number;
-	lastOutputAt: number;
-	outputSig: string;
-	lastAlertAt?: number;
-	alertCount: number;
-}
-
-function toolSlotOutputSignature(slot: { output?: string; droppedBytes?: number; droppedLines?: number }): string {
-	const out = slot.output ?? "";
-	return `${slot.droppedBytes ?? 0}:${slot.droppedLines ?? 0}:${out.length}:${out.slice(-120)}`;
-}
-
-function formatCompactDur(ms: number): string {
-	const secs = Math.max(0, Math.floor(ms / 1_000));
-	if (secs < 60) return `${secs}s`;
-	const mins = Math.floor(secs / 60);
-	if (mins < 60) return `${mins}m`;
-	const hrs = Math.floor(mins / 60);
-	const remM = mins % 60;
-	return remM > 0 ? `${hrs}h${remM}m` : `${hrs}h`;
-}
-
-/**
- * Tracks live open tool durations and output-idle time (`lastOutputAt`) per running tool call,
- * and emits repeating hung-tool alerts so deadlocked build/test JVMs never go silent.
- */
-export class ToolProgressTracker {
-	readonly #slots = new Map<string, TrackedToolSlot>();
-
-	observe(
-		flowId: string,
-		tools: ReadonlyArray<{
-			callId: string;
-			name: string;
-			status: string;
-			output?: string;
-			droppedBytes?: number;
-			droppedLines?: number;
-		}>,
-		now: number,
-	): Map<string, LiveToolTiming> {
-		const activeKeys = new Set<string>();
-		const timings = new Map<string, LiveToolTiming>();
-
-		for (const slot of tools) {
-			if (slot.status === "done") continue;
-			const key = `${flowId}:${slot.callId}`;
-			activeKeys.add(key);
-			const sig = toolSlotOutputSignature(slot);
-			let rec = this.#slots.get(key);
-			if (!rec) {
-				rec = { startedAt: now, lastOutputAt: now, outputSig: sig, alertCount: 0 };
-				this.#slots.set(key, rec);
-			} else if (rec.outputSig !== sig) {
-				rec.outputSig = sig;
-				rec.lastOutputAt = now;
-			}
-			timings.set(slot.callId, {
-				elapsedMs: Math.max(0, now - rec.startedAt),
-				idleMs: Math.max(0, now - rec.lastOutputAt),
-			});
-		}
-
-		const prefix = `${flowId}:`;
-		for (const key of this.#slots.keys()) {
-			if (key.startsWith(prefix) && !activeKeys.has(key)) {
-				this.#slots.delete(key);
-			}
-		}
-		return timings;
-	}
-
-	collectHungAlerts(
-		flowId: string,
-		tools: ReadonlyArray<{
-			callId: string;
-			name: string;
-			status: string;
-			output?: string;
-		}>,
-		callArgs: ReadonlyMap<string, string>,
-		now: number,
-		thresholds: HungToolThresholds = {},
-	): HungToolAlert[] {
-		const silentOpenAfterMs = thresholds.silentOpenAfterMs ?? DEFAULT_SILENT_OPEN_AFTER_MS;
-		const silentIdleAfterMs = thresholds.silentIdleAfterMs ?? DEFAULT_SILENT_IDLE_AFTER_MS;
-		const longOpenAfterMs = thresholds.longOpenAfterMs ?? DEFAULT_LONG_OPEN_AFTER_MS;
-		const repeatEveryMs = thresholds.repeatEveryMs ?? DEFAULT_HUNG_REPEAT_MS;
-
-		const alerts: HungToolAlert[] = [];
-		for (const slot of tools) {
-			// Ignore parked tools (e.g. ask_coordinator sleeping for Coordinator reply)
-			if (slot.status !== "running") continue;
-			const rec = this.#slots.get(`${flowId}:${slot.callId}`);
-			if (!rec) continue;
-			const elapsedMs = Math.max(0, now - rec.startedAt);
-			const idleMs = Math.max(0, now - rec.lastOutputAt);
-
-			let reason: "silent_hang" | "long_running" | undefined;
-			if (elapsedMs >= silentOpenAfterMs && idleMs >= silentIdleAfterMs) {
-				reason = "silent_hang";
-			} else if (elapsedMs >= longOpenAfterMs) {
-				reason = "long_running";
-			}
-			if (!reason) continue;
-
-			if (rec.lastAlertAt !== undefined && now - rec.lastAlertAt < repeatEveryMs) {
-				continue;
-			}
-			rec.lastAlertAt = now;
-			rec.alertCount += 1;
-			const argHint = callArgs.get(slot.callId);
-			const outputTail = extractLastNonEmptyLine(slot.output);
-			alerts.push({
-				flowId,
-				callId: slot.callId,
-				toolName: slot.name,
-				...(argHint ? { argHint } : {}),
-				elapsedMs,
-				idleMs,
-				...(outputTail ? { outputTail } : {}),
-				reason,
-				alertCount: rec.alertCount,
-			});
-		}
-		return alerts;
-	}
-
-	pruneFlow(flowId: string): void {
-		const prefix = `${flowId}:`;
-		for (const key of this.#slots.keys()) {
-			if (key.startsWith(prefix)) this.#slots.delete(key);
-		}
-	}
-}
-
-export interface LiveFlowActivity {
-	flowId: string;
-	conversationId: number;
-	turns: number;
-	liveCostUsd: number;
-	state: "thinking" | "generating" | "tools" | "retrying" | "compacting" | "idle";
-	summary: string;
-	toolOutputTail?: string;
-	streamingSnippet?: string;
-	hungAlerts?: HungToolAlert[];
-	activeTools: Array<{
-		callId?: string;
-		name: string;
-		status: string;
-		argHint?: string;
-		outputTail?: string;
-		elapsedMs?: number;
-		idleMs?: number;
-	}>;
-}
-
-function summarizeToolArgs(name: string, args: unknown): string | undefined {
-	if (!args || typeof args !== "object") return undefined;
-	const rec = args as Record<string, unknown>;
-	if (name === "bash" && typeof rec.command === "string") {
-		return rec.command.replace(/\s+/g, " ").trim().slice(0, 80);
-	}
-	if ((name === "read" || name === "edit" || name === "write") && typeof rec.path === "string") {
-		const p = rec.path.trim();
-		const parts = p.split("/");
-		return parts.length > 2 ? parts.slice(-2).join("/") : p;
-	}
-	if (name === "ask_coordinator" && typeof rec.question === "string") {
-		return rec.question.replace(/\s+/g, " ").trim().slice(0, 70);
-	}
-	for (const v of Object.values(rec)) {
-		if (typeof v === "string" && v.trim()) {
-			return v.replace(/\s+/g, " ").trim().slice(0, 60);
-		}
-	}
-	return undefined;
-}
-
-function extractLastNonEmptyLine(text: string | undefined, maxLen = 110): string | undefined {
-	if (!text) return undefined;
-	const lines = text
-		.split(/\r?\n/)
-		.map((l) => l.replace(/\x1b\[[0-9;]*[a-zA-Z]/g, "").trim())
-		.filter(Boolean);
-	const last = lines.at(-1);
-	return last ? last.slice(0, maxLen) : undefined;
-}
-
-function extractCallArgMap(entries: readonly { model?: readonly unknown[] }[]): Map<string, string> {
-	const map = new Map<string, string>();
-	for (const entry of entries) {
-		const msg = entry.model?.[0] as { role?: string; content?: unknown } | undefined;
-		if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
-		for (const block of msg.content as Array<{ type?: string; id?: string; name?: string; arguments?: unknown }>) {
-			if (block.type === "toolCall" && block.id && block.name) {
-				const hint = summarizeToolArgs(block.name, block.arguments);
-				if (hint) map.set(block.id, hint);
-			}
-		}
-	}
-	return map;
-}
-
-export function deriveLiveActivity(params: {
-	flowId: string;
-	conversationId: number;
-	live: Readonly<LiveState> | undefined;
-	usageCostUsd: number;
-	callArgs: ReadonlyMap<string, string>;
-	toolTimings?: ReadonlyMap<string, LiveToolTiming>;
-	hungAlerts?: HungToolAlert[];
-}): LiveFlowActivity {
-	const { flowId, conversationId, live, usageCostUsd, callArgs, toolTimings, hungAlerts } = params;
-	const turns = live?.run?.turns ?? 0;
-
-	if (live?.compactions && live.compactions.length > 0) {
-		return {
-			flowId,
-			conversationId,
-			turns,
-			liveCostUsd: usageCostUsd,
-			state: "compacting",
-			summary: "compacting context…",
-			activeTools: [],
-		};
-	}
-
-	if (live?.tools && live.tools.length > 0) {
-		const activeTools = live.tools.map((slot) => {
-			const argHint = callArgs.get(slot.callId);
-			const outputTail = extractLastNonEmptyLine(slot.output);
-			const timing = toolTimings?.get(slot.callId);
-			return {
-				callId: slot.callId,
-				name: slot.name,
-				status: slot.status,
-				...(argHint ? { argHint } : {}),
-				...(outputTail ? { outputTail } : {}),
-				...(timing ? { elapsedMs: timing.elapsedMs, idleMs: timing.idleMs } : {}),
-			};
-		});
-		const running = activeTools.filter((t) => t.status === "running" || t.status === "sleeping" || t.status === "pending");
-		const focus = running.length > 0 ? running : activeTools;
-		const summary = focus
-			.slice(0, 3)
-			.map((t) => {
-				const arg = t.argHint ? `(${t.argHint})` : "";
-				if (t.status === "sleeping") return `${t.name}${arg} [parked]`;
-				if (t.status === "running" && t.elapsedMs !== undefined && t.elapsedMs >= 30_000) {
-					const idleMs = t.idleMs ?? 0;
-					const idleTag =
-						idleMs >= 60_000
-							? `quiet ${formatCompactDur(idleMs)}`
-							: idleMs >= 5_000
-								? `out ${formatCompactDur(idleMs)} ago`
-								: "active";
-					return `${t.name}${arg} [${formatCompactDur(t.elapsedMs)} · ${idleTag}]`;
-				}
-				return `${t.name}${arg}`;
-			})
-			.join(", ");
-		const tail = focus.find((t) => t.outputTail)?.outputTail;
-		return {
-			flowId,
-			conversationId,
-			turns,
-			liveCostUsd: usageCostUsd,
-			state: "tools",
-			summary: summary || "running tools…",
-			...(tail ? { toolOutputTail: tail } : {}),
-			...(hungAlerts && hungAlerts.length > 0 ? { hungAlerts } : {}),
-			activeTools,
-		};
-	}
-
-	if (live?.generation?.retry) {
-		return {
-			flowId,
-			conversationId,
-			turns,
-			liveCostUsd: usageCostUsd,
-			state: "retrying",
-			summary: `retrying (attempt ${live.generation.attempt}): ${live.generation.retry.error.slice(0, 60)}`,
-			activeTools: [],
-		};
-	}
-
-	if (live?.generation) {
-		const content = (live.generation.message as AssistantMessage | undefined)?.content;
-		let textSnippet = "";
-		let hasThinking = false;
-		if (Array.isArray(content)) {
-			for (const b of content as Array<{ type?: string; text?: string; thinking?: string }>) {
-				if (b.type === "text" && b.text) textSnippet += b.text;
-				if (b.type === "thinking" && b.thinking) hasThinking = true;
-			}
-		}
-		const clean = textSnippet.replace(/\s+/g, " ").trim();
-		if (clean) {
-			const tail = clean.length > 72 ? `…${clean.slice(-72)}` : clean;
-			return {
-				flowId,
-				conversationId,
-				turns,
-				liveCostUsd: usageCostUsd,
-				state: "generating",
-				summary: `generating: "${tail}"`,
-				streamingSnippet: clean.slice(-400),
-				activeTools: [],
-			};
-		}
-		return {
-			flowId,
-			conversationId,
-			turns,
-			liveCostUsd: usageCostUsd,
-			state: "thinking",
-			summary: hasThinking ? "thinking…" : "calling model…",
-			activeTools: [],
-		};
-	}
-
-	return {
-		flowId,
-		conversationId,
-		turns,
-		liveCostUsd: usageCostUsd,
-		state: "idle",
-		summary: "working…",
-		activeTools: [],
-	};
-}
-
-/**
- * In-process durable engine wrapping one `@earendil-works/pi-durable` Harness.
- * Cleanly opens/resumes from SQLite, enforces single-writer PID locking when
- * backed by a file, and exposes typed control methods for the Pi extension.
- */
-export class PrFlowEngine {
-	readonly harness: Harness;
-	readonly #deliveryTask: ReturnType<typeof createPRDeliveryTask>;
-	readonly #callbacks: EngineCallbacks;
-	readonly #lockPath?: string;
-	readonly #toolTracker = new ToolProgressTracker();
-	readonly #now: () => number;
-	#closed = false;
-
-	private constructor(
-		harness: Harness,
-		deliveryTask: ReturnType<typeof createPRDeliveryTask>,
-		callbacks: EngineCallbacks,
-		lockPath?: string,
-		now?: () => number,
-	) {
-		this.harness = harness;
-		this.#deliveryTask = deliveryTask;
-		this.#callbacks = callbacks;
-		this.#lockPath = lockPath;
-		this.#now = now ?? (() => Date.now());
-	}
-
-	static async open(
-		options: PrFlowEngineOptions & { projectRoot: string; lockPath?: string; startScheduling?: boolean },
-	): Promise<PrFlowEngine> {
-		const callbacks = options.callbacks ?? {};
-		const gateway = options.gateway ?? createGitHubGateway(undefined, { botLogins: loadBotLogins(options.projectRoot) });
-
-		let engineRef: PrFlowEngine | undefined;
-		const notify = () => {
-			if (!engineRef || engineRef.#closed) return;
-			void engineRef.snapshotLedger().then((ledger) => {
-				callbacks.onLedgerUpdated?.(ledger);
-			});
-		};
-
-		const { writerToolsExt, readOnlyToolsExt } = createFlowToolExtensions(
-			options.defaultBashTimeoutSec ?? DEFAULT_BASH_TIMEOUT_SEC,
-		);
-		const contextExt = buildContextSections(options.projectRoot, options.configuredEnvKeys);
-		const coordExt = createAskCoordinatorExtension(
-			notify,
-			options.maxConcurrentLocalSteps,
-			options.localSlotPollMs,
-		);
-		const deliveryTask = createPRDeliveryTask({
-			gateway,
-			writerToolsExt,
-			readOnlyToolsExt,
-			contextExt,
-			coordExt,
-			notify,
-			getCiStats: callbacks.getCiStats,
-			onCiStatsUpdated: callbacks.onCiStatsUpdated,
-			maxConcurrentLocalSteps: options.maxConcurrentLocalSteps,
-			localSlotPollMs: options.localSlotPollMs,
-		});
-		const workflowExt = defineExtension({
-			name: "pr-flow-workflow",
-			tasks: [deliveryTask],
-		});
-
-		const registry = createRegistry();
-		registry.install(writerToolsExt);
-		registry.install(readOnlyToolsExt);
-		registry.install(contextExt);
-		registry.install(coordExt);
-		registry.install(workflowExt);
-
-		const harness = await Harness.open(
-			options.storage,
-			{
-				models: options.models,
-				registry,
-				...(options.now ? { now: options.now } : {}),
-				env: ({ cwd }) =>
-					new NodeExecutionEnv({
-						cwd: cwd ?? options.projectRoot,
-						...(options.shellEnv ? { shellEnv: options.shellEnv } : {}),
-					}),
-				settings: {
-					compaction: {
-						enabled: true,
-						reserveTokens: 32_768,
-						keepRecentTokens: 20_000,
-						backgroundTokens: 65_536,
-						modelOverrides: {
-							"github-copilot/gpt-6.3-astra": {
-								reserveTokens: 525_000,
-								backgroundTokens: 100_000,
-							},
-						},
-					},
-					retry: {
-						enabled: true,
-						maxRetries: 3,
-						baseDelayMs: 2_000,
-					},
-				},
-				onReport: (info) => {
-					const errMsg = formatErrorMessage(info.error);
-					callbacks.onReportError?.(`${info.kind}: ${errMsg}`);
-					if (info.kind === "task_faulted" && engineRef && !engineRef.#closed) {
-						void engineRef.reconcileFaultedFlows(errMsg);
-					}
-				},
-			},
-			BACKGROUND_CONTEXT,
-		);
-
-		await harness.root(BACKGROUND_CONTEXT);
-		const engine = new PrFlowEngine(harness, deliveryTask, callbacks, options.lockPath, options.now);
-		engineRef = engine;
-		await engine.reconcileFaultedFlows();
-
-		if (options.startScheduling) {
-			harness.resume();
-		}
-		return engine;
-	}
-
-	static async openSqlite(params: {
-		dbPath: string;
-		lockPath: string;
-		projectRoot: string;
-		models: Models | (() => Models);
-		gateway?: GitHubGateway;
-		callbacks?: EngineCallbacks;
-		shellEnv?: NodeJS.ProcessEnv;
-		configuredEnvKeys?: readonly string[];
-		maxConcurrentLocalSteps?: number;
-		localSlotPollMs?: number;
-		defaultBashTimeoutSec?: number;
-		startScheduling?: boolean;
-	}): Promise<PrFlowEngine> {
-		fs.mkdirSync(path.dirname(params.dbPath), { recursive: true });
-		acquirePidLock(params.lockPath);
-		try {
-			const storage = await openNodeSqliteStorage(params.dbPath);
-			return await PrFlowEngine.open({
-				storage,
-				projectRoot: params.projectRoot,
-				lockPath: params.lockPath,
-				models: params.models,
-				gateway: params.gateway,
-				callbacks: params.callbacks,
-				...(params.shellEnv ? { shellEnv: params.shellEnv } : {}),
-				...(params.configuredEnvKeys ? { configuredEnvKeys: params.configuredEnvKeys } : {}),
-				...(params.maxConcurrentLocalSteps !== undefined
-					? { maxConcurrentLocalSteps: params.maxConcurrentLocalSteps }
-					: {}),
-				...(params.localSlotPollMs !== undefined ? { localSlotPollMs: params.localSlotPollMs } : {}),
-				...(params.defaultBashTimeoutSec !== undefined
-					? { defaultBashTimeoutSec: params.defaultBashTimeoutSec }
-					: {}),
-				startScheduling: params.startScheduling,
-			});
-		} catch (err) {
-			releasePidLock(params.lockPath);
-			throw err;
-		}
-	}
-
-	resumeScheduling(): void {
-		if (!this.#closed) this.harness.resume();
-	}
-
-	/**
-	 * Reconcile `FlowLedgerDoc` against actual `pi-durable` task states so any task that
-	 * already terminated/faulted (e.g. from an earlier crash or pre-fix transient error)
-	 * never lingers as a silent zombie in `pr_flow status`.
-	 */
-	async reconcileFaultedFlows(reportReason?: string): Promise<number> {
-		if (this.#closed) return 0;
-		const ledger = await this.snapshotLedger();
-		const activeFlows = Object.values(ledger.flows).filter((f) => !TERMINAL_FLOW_PHASES.has(f.phase));
-		if (activeFlows.length === 0) return 0;
-
-		const dead: Array<{ flow: FlowSummaryRecord; nextPhase: "faulted" | "aborted" | "done"; reason: string }> = [];
-		for (const flow of activeFlows) {
-			const rec = await this.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
-			if (!rec) {
-				dead.push({ flow, nextPhase: "faulted", reason: "underlying durable task missing" });
-				continue;
-			}
-			if (rec.state.status === "terminal") {
-				const outcome = rec.state.outcome as { status?: string; reason?: string; error?: unknown } | undefined;
-				const outcomeStatus = outcome?.status ?? "faulted";
-				if (outcomeStatus === "completed") {
-					dead.push({ flow, nextPhase: "done", reason: "task completed" });
-				} else if (outcomeStatus === "aborted") {
-					dead.push({ flow, nextPhase: "aborted", reason: outcome?.reason ?? "task aborted" });
-				} else {
-					const errDetail =
-						outcome?.error !== undefined
-							? formatErrorMessage(outcome.error)
-							: outcome?.reason || reportReason || "unexpected task fault";
-					dead.push({ flow, nextPhase: "faulted", reason: errDetail });
-				}
-			}
-		}
-
-		if (dead.length === 0) return 0;
-		const root = await this.harness.root(BACKGROUND_CONTEXT);
-		const now = Date.now();
-		await root.commit(async (tx) => {
-			const doc = await tx.doc(FlowLedgerDoc);
-			for (const item of dead) {
-				const f = doc.flows[item.flow.flowId];
-				if (!f || TERMINAL_FLOW_PHASES.has(f.phase)) continue;
-				const prevPhase = f.phase;
-				const shortReason = item.reason.replace(/\s+/g, " ").trim().slice(0, 180);
-				f.phase = item.nextPhase;
-				f.statusLine =
-					item.nextPhase === "faulted"
-						? `faulted in ${prevPhase}: ${shortReason}`
-						: item.nextPhase === "aborted"
-							? `aborted (${shortReason})`
-							: `PR #${f.prNumber ?? "?"} merged`;
-				delete f.activeConversationId;
-				delete f.waitingForLocalSlot;
-				delete f.controlKey;
-				delete f.gateKey;
-				f.completedAt = now;
-				f.updatedAt = now;
-
-				if (item.nextPhase === "faulted") {
-					const notifId = `faulted-${f.flowId}-${f.taskId}`;
-					f.pendingAttention = {
-						id: notifId,
-						kind: "stuck_or_failed",
-						flowId: f.flowId,
-						phase: "faulted",
-						summary: `Task #${f.taskId} faulted during \`${prevPhase}\`: ${shortReason}`,
-						askedAt: now,
-					};
-					if (!doc.pendingNotifications.some((n) => n.id === notifId)) {
-						doc.pendingNotifications.push({
-							id: notifId,
-							flowId: f.flowId,
-							kind: "error",
-							message: [
-								`[shepherd:${f.flowId}] Durable task #${f.taskId}${f.prNumber ? ` (PR #${f.prNumber})` : ""} faulted during \`${prevPhase}\`: ${shortReason}`,
-								`You can re-attach cleanly with \`shepherd({ action: "start", worktree: "${f.worktree}", branch: "${f.branch}", baseBranch: "${f.baseBranch}", title: "${f.title.replace(/"/g, '\\"')}", task: "...", startPhase: "${f.prNumber ? "bot_review_loop" : "implement"}"${f.prNumber ? `, prNumber: ${f.prNumber}` : ""} })\`.`,
-							].join("\n"),
-							createdAt: now,
-						});
-					}
-				} else {
-					delete f.pendingAttention;
-				}
-			}
-		}, BACKGROUND_CONTEXT);
-
-		this.#callbacks.onLedgerUpdated?.(await this.snapshotLedger());
-		return dead.length;
-	}
-
-	async startFlow(input: PRDeliveryInput): Promise<FlowSummaryRecord> {
-		const root = await this.harness.root(BACKGROUND_CONTEXT);
-		await this.reconcileFaultedFlows();
-		const existing = await this.snapshotLedger();
-		if (existing.flows[input.flowId] && !TERMINAL_FLOW_PHASES.has(existing.flows[input.flowId]!.phase)) {
-			throw new Error(`Flow "${input.flowId}" is already active in phase ${existing.flows[input.flowId]!.phase}`);
-		}
-
-		// Guard against two concurrent active flows targeting the same worktree
-		const canonicalWt = path.resolve(input.worktree);
-		for (const f of Object.values(existing.flows)) {
-			if (
-				!TERMINAL_FLOW_PHASES.has(f.phase) &&
-				path.resolve(f.worktree) === canonicalWt
-			) {
-				throw new Error(
-					`Worktree "${input.worktree}" is already owned by active flow "${f.flowId}" (${f.phase}). Pause or abort it first.`,
-				);
-			}
-		}
-
-		const safeInput = stripUndefined(input);
-		const record = await root.commit(async (tx) => {
-			const taskId = await tx.createTask(this.#deliveryTask, safeInput, {
-				ownership: { kind: "conversation" },
-			});
-			const ledger = await tx.doc(FlowLedgerDoc);
-			return upsertFlowInLedger(ledger, safeInput, taskId, Date.now(), {
-				taskId: Number(taskId),
-				phase: safeInput.startPhase,
-				statusLine: `starting (${safeInput.startPhase})`,
-				...(safeInput.prNumber !== undefined ? { prNumber: safeInput.prNumber } : {}),
-				...(safeInput.prUrl !== undefined ? { prUrl: safeInput.prUrl } : {}),
-				activeConversationId: undefined,
-				waitingForLocalSlot: undefined,
-				controlKey: undefined,
-				gateKey: undefined,
-				pendingAttention: undefined,
-				completedAt: undefined,
-			});
-		}, BACKGROUND_CONTEXT);
-
-		this.harness.resume();
-		this.#callbacks.onLedgerUpdated?.(await this.snapshotLedger());
-		return record;
-	}
-
-	async replyFlow(params: {
-		flowId: string;
-		message?: string;
-		decision?: GateDecisionValue["decision"];
-		reviewers?: string[];
-	}): Promise<string> {
-		const ledger = await this.snapshotLedger();
-		const flow = ledger.flows[params.flowId];
-		if (!flow) throw new Error(`Unknown flow "${params.flowId}"`);
-
-		// Case 1: parked sub-agent `ask_coordinator` tool call
-		if (flow.pendingAttention?.kind === "ask_coordinator" && flow.pendingAttention.targetTaskId !== undefined) {
-			const answer = params.message?.trim();
-			if (!answer) throw new Error("A reply message is required to answer ask_coordinator");
-			const res = await this.harness.signal(
-				flow.pendingAttention.targetTaskId as TaskId,
-				HelpAnswerSignal,
-				"answer",
-				{ answer },
-				BACKGROUND_CONTEXT,
-			);
-			return `Delivered answer to sub-agent (${res})`;
-		}
-
-		// Case 2: parked gate (`awaiting_ready_ack` or `awaiting_human_decision`)
-		if (flow.gateKey) {
-			const decision: GateDecisionValue["decision"] =
-				params.decision ??
-				(flow.phase === "awaiting_ready_ack" ? "approve" : params.message ? "reply" : "approve");
-			const res = await this.harness.signal(
-				flow.taskId as TaskId,
-				GateDecisionSignal,
-				flow.gateKey,
-				{
-					decision,
-					...(params.message ? { message: params.message } : {}),
-					...(params.reviewers ? { reviewers: params.reviewers } : {}),
-				},
-				BACKGROUND_CONTEXT,
-			);
-			return `Delivered gate decision "${decision}" (${res})`;
-		}
-
-		throw new Error(`Flow "${params.flowId}" is not waiting for a reply (phase: ${flow.phase})`);
-	}
-
-	async controlFlow(params: {
-		flowId: string;
-		command: "pause" | "resume" | "jump" | "abort";
-		phase?: string;
-		prNumber?: number;
-		prUrl?: string;
-		note?: string;
-	}): Promise<string> {
-		const ledger = await this.snapshotLedger();
-		const flow = ledger.flows[params.flowId];
-		if (!flow) throw new Error(`Unknown flow "${params.flowId}"`);
-
-		if (params.command === "abort") {
-			const res = await this.harness.abortTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
-			return `Abort requested (${res})`;
-		}
-
-		if (params.command === "jump") {
-			if (!params.phase || !isValidJumpPhase(params.phase)) {
-				throw new Error(`Invalid jump phase "${params.phase ?? ""}"`);
-			}
-		}
-
-		if (!flow.controlKey) {
-			throw new Error(
-				`Flow "${params.flowId}" is currently in a short deterministic transition (${flow.phase}); try again in a moment.`,
-			);
-		}
-
-		const res = await this.harness.signal(
-			flow.taskId as TaskId,
-			ControlSignal,
-			flow.controlKey,
-			{
-				command: params.command,
-				...(params.phase ? { phase: params.phase } : {}),
-				...(params.prNumber !== undefined ? { prNumber: params.prNumber } : {}),
-				...(params.prUrl ? { prUrl: params.prUrl } : {}),
-				...(params.note ? { note: params.note } : {}),
-			},
-			BACKGROUND_CONTEXT,
-		);
-		return `Control "${params.command}" delivered (${res})`;
-	}
-
-	async snapshotLedger(): Promise<FlowLedgerState> {
-		const snap = await this.harness.snapshot(FlowLedgerDoc, BACKGROUND_CONTEXT);
-		return snap ? (JSON.parse(JSON.stringify(snap)) as FlowLedgerState) : { flows: {}, pendingNotifications: [] };
-	}
-
-	async takeNextUndeliveredNotification(): Promise<{ id: string; flowId: string; kind: string; message: string } | undefined> {
-		const ledger = await this.snapshotLedger();
-		const next = ledger.pendingNotifications.find((n) => n.deliveredAt === undefined);
-		if (!next) return undefined;
-		await this.harness.commit(async (tx) => {
-			const doc = await tx.doc(FlowLedgerDoc);
-			const target = doc.pendingNotifications.find((n) => n.id === next.id);
-			if (target && target.deliveredAt === undefined) {
-				target.deliveredAt = Date.now();
-			}
-			// Keep ledger tidy: drop delivered notifications older than 25 entries
-			if (doc.pendingNotifications.length > 40) {
-				const delivered = doc.pendingNotifications.filter((n) => n.deliveredAt !== undefined);
-				if (delivered.length > 20) {
-					const dropIds = new Set(delivered.slice(0, delivered.length - 20).map((n) => n.id));
-					doc.pendingNotifications = doc.pendingNotifications.filter((n) => !dropIds.has(n.id));
-				}
-			}
-		}, BACKGROUND_CONTEXT);
-		return next;
-	}
-
-	async getLiveFlowActivity(
-		flowId: string,
-		options?: { collectAlerts?: boolean; hungThresholds?: HungToolThresholds },
-	): Promise<LiveFlowActivity | undefined> {
-		if (this.#closed) return undefined;
-		const ledger = await this.snapshotLedger();
-		const flow = ledger.flows[flowId];
-		const convId = flow?.activeConversationId;
-		if (!flow || convId === undefined) {
-			this.#toolTracker.pruneFlow(flowId);
-			return undefined;
-		}
-
-		const [live, usage, conv] = await Promise.all([
-			this.harness.snapshot(LiveDoc, convId as ConversationId, BACKGROUND_CONTEXT),
-			this.harness.snapshot(UsageDoc, convId as ConversationId, BACKGROUND_CONTEXT),
-			this.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT),
-		]);
-		let callArgs = new Map<string, string>();
-		if (conv && live?.tools && live.tools.length > 0) {
-			const recent = await conv.entries({}, 6, undefined, BACKGROUND_CONTEXT);
-			callArgs = extractCallArgMap(recent.items);
-		}
-		const now = this.#now();
-		const tools = live?.tools ?? [];
-		const toolTimings = this.#toolTracker.observe(flowId, tools, now);
-		const hungAlerts = options?.collectAlerts
-			? this.#toolTracker.collectHungAlerts(flowId, tools, callArgs, now, options.hungThresholds)
-			: undefined;
-		return deriveLiveActivity({
-			flowId,
-			conversationId: convId,
-			live,
-			usageCostUsd: sumUsageCost(usage),
-			callArgs,
-			toolTimings,
-			hungAlerts,
-		});
-	}
-
-	async inspectRecentConversation(flowId: string, limit = 16): Promise<string[]> {
-		const ledger = await this.snapshotLedger();
-		const flow = ledger.flows[flowId];
-		const convId = flow?.activeConversationId ?? flow?.lastConversationId;
-		if (!flow || convId === undefined) return [];
-		const conv = await this.harness.conversation(convId as ConversationId, BACKGROUND_CONTEXT);
-		if (!conv) return [];
-		const page = await conv.entries({}, limit, undefined, BACKGROUND_CONTEXT);
-		const lines: string[] = [];
-		for (const entry of [...page.items].reverse()) {
-			const msg = entry.model?.[0] as { role?: string; content?: unknown; toolName?: string; isError?: boolean } | undefined;
-			if (!msg) continue;
-			const role = msg.role ?? entry.kind;
-			if (role === "toolResult") {
-				const raw = Array.isArray(msg.content)
-					? (msg.content as Array<{ type?: string; text?: string }>)
-							.filter((b) => b.type === "text" && b.text)
-							.map((b) => b.text!)
-							.join(" ")
-					: typeof msg.content === "string"
-						? msg.content
-						: "";
-				const preview = raw.replace(/\s+/g, " ").trim().slice(0, 140);
-				const tag = msg.isError ? "ERR" : "ok";
-				lines.push(`  <- ${msg.toolName ?? "tool"} [${tag}] ${preview}`);
-				continue;
-			}
-			let text = "";
-			if (typeof msg.content === "string") {
-				text = msg.content;
-			} else if (Array.isArray(msg.content)) {
-				text = (msg.content as Array<{ type?: string; text?: string; name?: string; arguments?: unknown }>)
-					.map((b) => {
-						if (b.type === "text") return b.text ?? "";
-						if (b.type === "toolCall" && b.name) {
-							const hint = summarizeToolArgs(b.name, b.arguments);
-							return `[${b.name}${hint ? `(${hint})` : ""}]`;
-						}
-						return "";
-					})
-					.filter(Boolean)
-					.join(" ");
-			}
-			if (text.trim()) {
-				lines.push(`[${role}] ${text.replace(/\s+/g, " ").trim().slice(0, 240)}`);
-			}
-		}
-		return lines;
-	}
-
-	async close(): Promise<void> {
-		if (this.#closed) return;
-		this.#closed = true;
-		try {
-			await this.harness.close(BACKGROUND_CONTEXT);
-		} finally {
-			if (this.#lockPath) releasePidLock(this.#lockPath);
-		}
-	}
-}
-
-export { acquirePidLock, releasePidLock };

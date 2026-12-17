@@ -11,6 +11,7 @@ import {
 	fauxText,
 	fauxToolCall,
 } from "@earendil-works/pi-ai/providers/faux";
+import { AgentDoc, type ConversationId, type TaskId } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
 	applyFlowOverrides,
@@ -41,6 +42,8 @@ import {
 	buildImplementPrompt,
 	buildReviewPrompt,
 	buildSimplifyPrompt,
+} from "../src/flow/prompts.ts";
+import {
 	parseBotFixVerdict,
 	parseCiTriageVerdict,
 	parseRefreshDescriptionVerdict,
@@ -48,8 +51,9 @@ import {
 	parseSimplifyVerdict,
 	parseTriageVerdict,
 	sanitizePrDescription,
-} from "../src/flow/prompts.ts";
-import { FlowLedgerDoc, parseModelSpec, type PRDeliveryInput } from "../src/flow/types.ts";
+} from "../src/flow/verdicts.ts";
+import { ciWait, copilotAction, gateDecision, readyPlan, recoveryPhase } from "../src/flow/policy.ts";
+import { createEmptyWatermark, FlowLedgerDoc, parseModelSpec, type PRDeliveryCheckpoint, type PRDeliveryInput } from "../src/flow/types.ts";
 import {
 	PrFlowEngine,
 	ToolProgressTracker,
@@ -58,7 +62,7 @@ import {
 	formatErrorMessage,
 	formatStepCostBreakdown,
 	selectWidgetFlows,
-} from "../src/flow/workflow.ts";
+} from "../src/flow/engine.ts";
 import { scalePollDelayForRateLimit } from "../src/github.ts";
 import { buildWorkspaceView } from "../src/view.ts";
 
@@ -148,6 +152,115 @@ async function waitForCondition(fn: () => Promise<boolean>, timeoutMs = 8_000): 
 	}
 	throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
 }
+
+describe("delivery safety policy", () => {
+	const cp: PRDeliveryCheckpoint = { phase: "human_review_loop", seq: 0, reviewRound: 0, botFixRound: 0, watermark: createEmptyWatermark() };
+	const input = makeInput("/tmp/wt");
+
+	it("#73684/#73926: bot traffic and self replies cannot contribute Ready work on any root", () => {
+		for (const actorKind of ["bot", "human"] as const) {
+			const root = { id: "root", databaseId: 9, actorKind, body: "review", author: "reviewer", createdAt: "" };
+			const snapshot = baseSnapshot({ isDraft: false, issueComments: [{ ...root, actorKind: "bot" }],
+				threads: [{ id: "t", isResolved: false, isOutdated: false, path: "file", comments: [root, { ...root, id: "answer", actorKind: "self" }] }] });
+			assert.equal(readyPlan(snapshot, cp, input, []).kind, "sleep");
+			for (const mergeable of ["MERGEABLE", "UNKNOWN", "CONFLICTING"]) {
+				const plan = readyPlan({ ...snapshot, mergeable, checks: [{ name: "CI", status: "COMPLETED", conclusion: "FAILURE" }] }, cp, input, []);
+				assert.equal(plan.kind, "fix");
+				assert.deepEqual(plan.feedback, []);
+				assert.equal(plan.hasConflict, mergeable === "CONFLICTING");
+			}
+		}
+	});
+
+	it("#73808: requires an explicit decision, one real target, a reviewed draft, and no message", () => {
+		const item = { id: "c1", kind: "review_thread" as const, commentId: 1, author: "A", body: "why?" };
+		const gate: PRDeliveryCheckpoint = { ...cp, phase: "awaiting_human_decision", gateKind: "human_feedback", prNumber: 1, pendingFeedback: [item], pendingDraftReply: "Reviewed" };
+		assert.throws(() => gateDecision(gate, {}), /explicit/);
+		assert.throws(() => gateDecision(gate, { decision: "reply", message: "" }), /private/);
+		for (const patch of [{ pendingDraftReply: "" }, { pendingFeedback: [] }, { pendingFeedback: [item, { ...item, id: "c2" }] },
+			{ pendingFeedback: [{ ...item, commentId: undefined }] }, { gateKind: "stuck_or_failed" as const }]) {
+			assert.throws(() => gateDecision({ ...gate, ...patch }, { decision: "reply" }), /one target/);
+		}
+		assert.equal(gateDecision(gate, { decision: "reply" }).decision, "reply");
+	});
+
+	it("bounds backoffs by SHA, expires Copilot and derives recovery from the queued step", () => {
+		const first = ciWait({ ...cp.watermark, lastSha: "a" }, 200_000);
+		const second = ciWait(first.watermark, 200_000);
+		const third = ciWait(second.watermark, 200_000);
+		assert.deepEqual([first.delay, second.delay, third.delay], [200_000, 300_000, 0]);
+		assert.equal(third.watermark.seenFailedSha, "a");
+		assert.equal(ciWait({ ...third.watermark, lastSha: "b" }, 100).delay, 100);
+		const requested = { ...cp.watermark, copilotRequestedForSha: "a", copilotRequestedAt: 0 };
+		assert.equal(copilotAction(requested, 1_799_999), "wait");
+		assert.equal(copilotAction(requested, 1_800_000), "timeout");
+		assert.equal(recoveryPhase({ ...cp, phase: "wait_local_slot", waitReturnPhase: "bot_review_loop",
+			queuedStep: { step: "human_fix", prompt: "", modelSpec: "", readOnly: false, statusLine: "" } }, "implement"), "human_review_loop");
+		for (const text of ["", "CI_TRIAGE_VERDICT: CODE_FIX_NEEDED_extra", "CI_TRIAGE_VERDICT: WAIT_CI\nCI_TRIAGE_VERDICT: CODE_FIX_NEEDED", "CI_TRIAGE_VERDICT: CODE_FIX_NEEDED\nnot sure"]) {
+			assert.equal(parseCiTriageVerdict(text).verdict, undefined);
+		}
+	});
+
+	for (const scenario of ["#73658 WAIT_CI", "malformed triage", "failed bot fix", "Copilot rejection", "closed draft", "red Ready", "SIMPLE_NIT cap"]) {
+		it(`parks or finishes without runaway work: ${scenario}`, async () => {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-safety-"));
+			const { faux, models } = makeModelsWithFaux();
+			const triage = scenario.includes("triage") || scenario.includes("WAIT_CI");
+			const ready = scenario === "red Ready" || scenario === "SIMPLE_NIT cap";
+			const copilot = scenario === "Copilot rejection";
+			let requests = 0;
+			let calls = 0;
+			const gateway: GitHubGateway = {
+				...createGitHubGateway(async () => assert.fail("Unexpected remote operation")),
+				getHeadSha: async () => "sha-1111111",
+				requestCopilotReview: async () => { requests++; throw new Error("Not enabled"); },
+				pollPrSnapshot: async () => baseSnapshot({
+					isDraft: !ready, state: scenario === "closed draft" ? "CLOSED" : "OPEN",
+					checks: [{ name: "build", status: "COMPLETED", conclusion: copilot || scenario === "SIMPLE_NIT cap" ? "SUCCESS" : "FAILURE" }],
+					issueComments: scenario === "failed bot fix" || scenario === "SIMPLE_NIT cap" ? [{
+						id: calls >= 2 && ready ? "second" : "first", databaseId: 1, body: "Please correct this typo", author: "reviewer",
+						actorKind: ready ? "human" : "bot", createdAt: "",
+					}] : [],
+				}),
+			};
+			faux.setResponses(Array.from({ length: 5 }, () => async () => {
+				calls++;
+				if (scenario.includes("WAIT_CI")) return fauxAssistantMessage("CI_TRIAGE_VERDICT: WAIT_CI");
+				if (scenario === "SIMPLE_NIT cap" && calls % 2) return fauxAssistantMessage("TRIAGE_CLASSIFICATION: SIMPLE_NIT");
+				return fauxAssistantMessage("No verdict");
+			}));
+			const eng = await PrFlowEngine.open({ storage: await openNodeSqliteStorage(path.join(dir, "flows.sqlite")), projectRoot: dir, models, gateway, startScheduling: true });
+			try {
+				const spec = makeInput(dir, { startPhase: "bot_review_loop", prNumber: 42, maxBotFixRounds: 1, pollQuietMs: 20, pollActiveMs: 20 });
+				spec.prConfig.copilotReview = copilot ? "ADAPTIVE" : false;
+				if (triage) spec.models.ciTriage = "faux/reviewer:low";
+				const flow = await eng.startFlow(spec);
+				const expected = scenario === "closed draft" ? "aborted" : "awaiting_human_decision";
+				await waitForCondition(async () => (await eng.snapshotLedger()).flows[flow.flowId]?.phase === expected);
+				const ledger = await eng.snapshotLedger();
+				const parked = ledger.flows[flow.flowId]!;
+				assert.equal(requests, copilot ? 3 : 0);
+				assert.equal(calls, copilot || expected === "aborted" ? 0 : scenario.includes("WAIT_CI") || scenario === "SIMPLE_NIT cap" ? 3 : 1);
+				if (parked.lastConversationId) {
+					const agent = await eng.harness.snapshot(AgentDoc, parked.lastConversationId as ConversationId, BACKGROUND_CONTEXT);
+					assert.equal(agent?.maxTurns, 20);
+				}
+				if (expected === "aborted") return;
+				const task = await eng.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
+				assert.equal(task?.state.status, "sleeping");
+				const checkpoint = task.state.checkpoint as PRDeliveryCheckpoint;
+				if (scenario.includes("WAIT_CI")) assert.equal(checkpoint.watermark.seenFailedSha, "sha-1111111");
+				if (scenario === "red Ready") assert.match(parked.statusLine, /CI still failing/);
+				if (scenario === "SIMPLE_NIT cap") assert.match(parked.statusLine, /auto-fix cap/);
+				if (scenario === "failed bot fix") {
+					assert.equal(checkpoint.pendingFeedback?.[0]?.id, "first");
+					assert.deepEqual(checkpoint.watermark.seenIssueCommentIds, []);
+					assert.equal(checkpoint.botFixRound, 1);
+				}
+			} finally { await eng.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+		});
+	}
+});
 
 describe("pure helpers & config", () => {
 	it("parses model specs cleanly", () => {
@@ -554,6 +667,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			},
 			async replyToReviewComment(_repo, _pr, commentId, body) {
 				calls.reviewReplies.push({ commentId, body: formatGitHubReply(body) });
+				return "reply-node";
 			},
 			async replyToIssueComment() {},
 			async resolveReviewThread() {},
@@ -596,7 +710,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 					reviews: currentSnapshot.reviews,
 					threads: [{ ...currentSnapshot.threads[0]!, isResolved: true }],
 				});
-				return fauxAssistantMessage("Fixed Copilot null check in abc1234 and resolved thread.");
+				return fauxAssistantMessage("Fixed Copilot null check in abc1234 and resolved thread.\nBOT_FIX_VERDICT: FIXED");
 			},
 			// 7b. describe_ready (triggered because bot_fix pushed new SHA sha-2222222!)
 			fauxAssistantMessage(
@@ -662,6 +776,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			});
 
 			const notif1 = await eng1.takeNextUndeliveredNotification();
+			await assert.rejects(eng1.controlFlow({ flowId: "flow-42", command: "resume" }), /paused/);
 			assert.ok(notif1?.message.includes("Should we use LogId or clusterId?"));
 
 			// SIMULATE CRASH / /reload MID-TOOL-CALL!
@@ -715,6 +830,8 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 				startScheduling: true,
 			});
 
+			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", message: "needs revisions" }), /explicit/);
+			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", decision: "reply" }), /Ready requires/);
 			await eng3.replyFlow({ flowId: "flow-42", decision: "approve", reviewers: ["override-reviewer"] });
 
 			await waitForCondition(async () => calls.markedReady === 1);
@@ -752,10 +869,23 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 
 			assert.equal(calls.reviewReplies.length, 0, "MUST NOT auto-post reply to substantial human comment");
 
+			// #73808: private agent instructions can never become a public reply.
+			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", decision: "reply", message: "Post concise replies on both threads" }), /private guidance/);
+			await assert.rejects(eng3.replyFlow({ flowId: "flow-42", decision: "approve" }), /Human feedback/);
+			assert.equal(calls.reviewReplies.length, 0);
+			await eng3.controlFlow({ flowId: "flow-42", command: "pause" });
+			await waitForCondition(async () => (await eng3.snapshotLedger()).flows["flow-42"]?.phase === "paused");
+			await eng3.controlFlow({ flowId: "flow-42", command: "resume" });
+			await waitForCondition(async () => (await eng3.snapshotLedger()).flows["flow-42"]?.pendingAttention?.kind === "human_feedback");
 			// Approve posting the drafted reply (verifies backticks around SHA are stripped!)
 			await eng3.replyFlow({ flowId: "flow-42", decision: "reply" });
 
-			await waitForCondition(async () => calls.reviewReplies.length === 1);
+			await waitForCondition(async () => {
+				const flow = (await eng3.snapshotLedger()).flows["flow-42"]!;
+				const rec = await eng3.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
+				return rec?.state.status === "sleeping" && (rec.state.checkpoint as PRDeliveryCheckpoint).watermark.seenCommentIds.includes("reply-node");
+			});
+			assert.equal(calls.reviewReplies.length, 1);
 			assert.equal(calls.reviewReplies[0]!.commentId, 9009);
 			assert.ok(
 				calls.reviewReplies[0]!.body.includes("(abc1234)") && !calls.reviewReplies[0]!.body.includes("`abc1234`"),
@@ -805,6 +935,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			async pollPrSnapshot() {
 				return baseSnapshot({
 					number: 77,
+					isDraft: false,
 					checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }],
 				});
 			},
@@ -971,7 +1102,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 					headRefOid: `sha-fail-${shaCounter + 1}`,
 					checks: [{ name: "Unit Tests", workflow: "CI", status: "COMPLETED", conclusion: "FAILURE" }],
 				});
-				return fauxAssistantMessage("Attempted CI fix 1");
+				return fauxAssistantMessage("Attempted CI fix 1\nBOT_FIX_VERDICT: FIXED");
 			},
 			async () => {
 				// After revise at Ready gate, turn green
@@ -1015,6 +1146,36 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 });
 
 describe("GitHubGateway CLI & REST argument verification", () => {
+	it("attaches an existing Ready PR before any push, edit or metadata write", async () => {
+		const gateway = createGitHubGateway(async (cmd, args) => {
+			assert.equal(cmd, "gh");
+			assert.deepEqual(args.slice(0, 2), ["pr", "list"]);
+			assert.ok(args.some(a => a.includes("isDraft")));
+			return { stdout: JSON.stringify([{ id: "node", number: 42, url: "pr", isDraft: false }]), stderr: "", exitCode: 0 };
+		});
+		const input = makeInput("/tmp/wt");
+		const opened = await gateway.openDraftPr({ ...input, summary: "must not publish" });
+		assert.equal(opened.alreadyReady, true);
+	});
+
+	it("keeps the true root and latest comment, configured bot identity and REST reply ID", async () => {
+		const gw = createGitHubGateway(async (_cmd, args, options) => {
+			if (args.includes("POST")) return { stdout: '{"node_id":"node-123"}', stderr: "", exitCode: 0 };
+			const { query } = JSON.parse(options?.stdin ?? "{}");
+			assert.match(query, /rootComments: comments\(first: 1\)/);
+			assert.match(query, /comments\(last: 15\)/);
+			const root = { id: "root", author: { login: "reports", __typename: "User" } };
+			const latest = { id: "c99", author: { login: "me", __typename: "User" } };
+			const pullRequest = { ...baseSnapshot(), author: { login: "other" }, reviewThreads: { nodes: [
+				{ id: "thread", rootComments: { nodes: [root] }, comments: { nodes: [latest] } },
+			] } };
+			return { stdout: JSON.stringify({ data: { viewer: { login: "me" }, repository: { pullRequest } } }), stderr: "", exitCode: 0 };
+		}, { botLogins: ["Reports"] });
+		const snap = await gw.pollPrSnapshot("org/repo", 42);
+		assert.deepEqual(snap.threads[0]?.comments.map(c => [c.id, c.actorKind]), [["root", "bot"], ["c99", "self"]]);
+		assert.equal(await gw.replyToIssueComment("org/repo", 42, "ok"), "node-123");
+		assert.equal(await gw.replyToReviewComment("org/repo", 42, 3, "ok"), "node-123");
+	});
 	it("reuses existing PR idempotently, links stacks with --base, trims reviewers, and replies via REST with plain-text SHAs", async () => {
 		const recorded: Array<{ cmd: string; args: readonly string[]; stdin?: string }> = [];
 		const fakeExec: ExecFn = async (cmd, args, opts) => {
@@ -1025,7 +1186,7 @@ describe("GitHubGateway CLI & REST argument verification", () => {
 					return { stdout: JSON.stringify([{ number: 100 }]), stderr: "", exitCode: 0 };
 				}
 				return {
-					stdout: JSON.stringify([{ number: 101, url: "https://github.com/org/repo/pull/101", id: "PR_101" }]),
+					stdout: JSON.stringify([{ number: 101, url: "https://github.com/org/repo/pull/101", id: "PR_101", isDraft: true }]),
 					stderr: "",
 					exitCode: 0,
 				};
@@ -1416,6 +1577,7 @@ describe("prompt & config papercut guards", () => {
 
 		const humanFix = buildHumanFixPrompt({ input, prNumber: 42, reason: "review", isDraft: false });
 		assert.match(humanFix, /do NOT force-push\/rewrite reviewed commits/i);
+		assert.doesNotMatch(humanFix, /--force-with-lease|git rebase/);
 	});
 
 	for (const rerun of [false, true]) it(rerun
@@ -1466,7 +1628,7 @@ describe("prompt & config papercut guards", () => {
 		faux.setResponses([
 			async () => {
 				fixedAt = Date.now();
-				return fauxAssistantMessage("Diagnosed flake — no code changes warranted.");
+				return fauxAssistantMessage("Diagnosed flake — no code changes warranted.\nBOT_FIX_VERDICT: FIXED");
 			},
 		]);
 
@@ -1515,7 +1677,7 @@ describe("prompt & config papercut guards", () => {
 		assert.equal(parseBotFixVerdict("Fixed bug.\nBOT_FIX_VERDICT: FIXED"), "FIXED");
 		assert.equal(parseBotFixVerdict("Flake!\nBOT_FIX_VERDICT: RERAN_FLAKE"), "RERAN_FLAKE");
 		assert.equal(parseBotFixVerdict("Main broken.\nBOT_FIX_VERDICT: UNRELATED_FLAKE"), "UNRELATED_FLAKE");
-		assert.equal(parseBotFixVerdict("No marker"), "FIXED");
+		assert.equal(parseBotFixVerdict("No marker"), undefined);
 
 		assert.equal(
 			extractWorkflowRunId("https://github.com/camunda/camunda/actions/runs/49397013777/job/12345"),
@@ -1626,8 +1788,10 @@ describe("prompt & config papercut guards", () => {
 			assert.equal(f.botFixRound, 1);
 
 			// Verify revise from awaiting_human_decision resets botFixRound back to 0!
-			snapshot = baseSnapshot({ number: 101, headRefOid: "sha-clean-2" });
-			faux.setResponses([async () => fauxAssistantMessage("Applied revision")]);
+			faux.setResponses([async () => {
+				snapshot = baseSnapshot({ number: 101, headRefOid: "sha-clean-2" });
+				return fauxAssistantMessage("Applied revision");
+			}]);
 			await eng.replyFlow({ flowId: "flake1", decision: "revise", message: "Rebase onto main" });
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["flake1"]?.phase === "awaiting_ready_ack");
 			assert.equal((await eng.snapshotLedger()).flows["flake1"]!.botFixRound, 0);
@@ -1751,6 +1915,10 @@ describe("prompt & config papercut guards", () => {
 			await waitForCondition(async () => (await eng!.snapshotLedger()).flows["slot2"]?.phase === "wait_local_slot");
 			const queued = (await eng.snapshotLedger()).flows["slot2"]!;
 			assert.match(queued.statusLine, /queued for local build slot/i);
+			await eng.controlFlow({ flowId: "slot2", command: "pause" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows.slot2?.phase === "paused");
+			await eng.controlFlow({ flowId: "slot2", command: "resume" });
+			await waitForCondition(async () => (await eng!.snapshotLedger()).flows.slot2?.phase === "wait_local_slot");
 			assert.equal(peakConcurrent, 1);
 
 			// Release flow 1 -> both reach awaiting_ready_ack with peakConcurrent === 1!
@@ -2422,7 +2590,7 @@ describe("prompt & config papercut guards", () => {
 		assert.equal(parseCiTriageVerdict("Flake.\nCI_TRIAGE_VERDICT: UNRELATED_FLAKE").verdict, "UNRELATED_FLAKE");
 		assert.equal(parseCiTriageVerdict("Reran.\nCI_TRIAGE_VERDICT: RERAN_FLAKE").verdict, "RERAN_FLAKE");
 		assert.equal(parseCiTriageVerdict("Broken test.\nCI_TRIAGE_VERDICT: CODE_FIX_NEEDED").verdict, "CODE_FIX_NEEDED");
-		assert.equal(parseCiTriageVerdict("No marker").verdict, "CODE_FIX_NEEDED");
+		assert.equal(parseCiTriageVerdict("No marker").verdict, undefined);
 
 		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pr-flow-citriage-"));
 		const wt1 = path.join(tmpDir, "wt1");

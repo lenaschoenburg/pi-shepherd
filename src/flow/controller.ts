@@ -50,7 +50,7 @@ import {
 	selectWidgetFlows,
 	type HungToolAlert,
 	type LiveFlowActivity,
-} from "./workflow.ts";
+} from "./engine.ts";
 
 const WIDGET_KEY = "shepherd-flows";
 const ARMED_ENTRY_TYPE = "shepherd-flow-armed";
