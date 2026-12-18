@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
 	archiveDreamProposal,
 	countArchivedDreamProposals,
+	dreamSchedule,
 	isDreamDue,
 	isVerifiedGeneratedProposal,
 	listPendingDreamProposals,
@@ -73,6 +74,19 @@ test("isDreamDue triggers once per local day at or after HH:MM", () => {
 	assert.equal(isDreamDue("08:30", d(7, 0).toISOString(), d(8, 35)), true);
 });
 
+test("daily slots and proposal dates follow the project clock across DST", () => {
+	const zone = parseDreamConfig({ timeZone: "Europe/Berlin" })!.timeZone;
+	const slot = (iso: string, prev: string | null = null) => dreamSchedule("08:30", prev, new Date(iso), zone);
+	assert.equal(slot("2026-12-18T07:29Z").due, false);
+	assert.equal(slot("2026-12-18T07:30Z").due, true);
+	assert.equal(slot("2026-06-18T06:30Z").due, true);
+	assert.equal(slot("2026-06-18T22:30Z").day, "2026-06-19");
+	assert.match(slot("2026-12-18T13:00Z", "2026-12-18T07:30Z").label, /tomorrow.*08:30 Europe\/Berlin/);
+	assert.equal(isDreamDue("02:30", null, new Date("2026-03-29T01:00Z"), zone), true); // skipped hour
+	assert.equal(isDreamDue("02:30", "2026-10-25T00:30Z", new Date("2026-10-25T01:30Z"), zone), false);
+	assert.equal(dreamSchedule("08:30", null, new Date(), "bad/zone").due, false);
+});
+
 test("redactSecrets scrubs tokens, keys, Bearer headers (incl. trailing =), and private key blocks", () => {
 	const sample = [
 		"token=ghp_1234567890abcdefghij1234567890",
@@ -121,7 +135,7 @@ test("runDreamHarvest respects project boundaries, promptFile confinement, verif
 			sessCurrent,
 			[
 				JSON.stringify({ type: "session", cwd: root, timestamp: "2026-12-17T09-00:00Z" }),
-				JSON.stringify({ type: "message", id: "1", message: { role: "user", content: "Current session excluded" } }),
+				JSON.stringify({ type: "message", id: "1", message: { role: "user", content: "Unfinished turn excluded" } }),
 			].join("\n") + "\n",
 		);
 		fs.writeFileSync(
@@ -148,7 +162,7 @@ test("runDreamHarvest respects project boundaries, promptFile confinement, verif
 		const r1 = await runDreamHarvest({
 			projectRoot: root,
 			config: cfg,
-			excludeSessionFile: sessCurrent,
+			activeSessionFile: sessCurrent,
 			sessionsRoot,
 			provenanceDir,
 			resolveOwnerRoot: (cwd) => resolveProjectRoot(cwd).root,
@@ -160,11 +174,12 @@ test("runDreamHarvest respects project boundaries, promptFile confinement, verif
 		});
 		assert.equal(r1.status, "proposed");
 		assert.equal(r1.sessionsChecked, 1);
+		assert.equal(r1.messagesConsidered, 2);
 		assert.ok(r1.proposalPath && fs.existsSync(r1.proposalPath));
 		assert.match(capturedSystem, /Prefer concise bullet points/);
 		assert.doesNotMatch(capturedSystem, /TOP SECRET OUTSIDE PROMPT/);
 		assert.doesNotMatch(capturedUser, /ghp_1234567890/);
-		assert.doesNotMatch(capturedUser, /Current session excluded/);
+		assert.doesNotMatch(capturedUser, /Unfinished turn excluded/);
 		assert.doesNotMatch(capturedUser, /OPTED_OUT_CHILD_SECRET/);
 		assert.doesNotMatch(capturedUser, /HEADERLESS_LEAK/);
 
@@ -181,7 +196,7 @@ test("runDreamHarvest respects project boundaries, promptFile confinement, verif
 		const r2 = await runDreamHarvest({
 			projectRoot: root,
 			config: cfg,
-			excludeSessionFile: sessCurrent,
+			activeSessionFile: sessCurrent,
 			sessionsRoot,
 			provenanceDir,
 			resolveOwnerRoot: (cwd) => resolveProjectRoot(cwd).root,
@@ -199,7 +214,7 @@ test("runDreamHarvest respects project boundaries, promptFile confinement, verif
 			projectRoot: root,
 			config: cfg,
 			force: true,
-			excludeSessionFile: sessCurrent,
+			activeSessionFile: sessCurrent,
 			sessionsRoot,
 			provenanceDir,
 			resolveOwnerRoot: (cwd) => resolveProjectRoot(cwd).root,
@@ -226,6 +241,125 @@ test("runDreamHarvest respects project boundaries, promptFile confinement, verif
 		fs.rmSync(sessionsRoot, { recursive: true, force: true });
 		fs.rmSync(outsideFile, { force: true });
 	}
+});
+
+function liveSession(t: import("node:test").TestContext) {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-live-"));
+	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+	const file = path.join(root, "custom-dir_active.jsonl");
+	const append = (data: object) => fs.appendFileSync(file, JSON.stringify(data) + "\n");
+	append({ type: "session", cwd: root, version: 3, id: "active" });
+	let last: string | null = null;
+	function message(id: string, role: string, content: unknown, stopReason?: string, parentId = last) {
+		append({ type: "message", id, parentId, message: { role, content, stopReason } });
+		last = id;
+	}
+	const prompts: string[] = [];
+	const options = {
+		projectRoot: root, sessionsRoot: root, activeSessionFile: file, config: parseDreamConfig(true)!,
+		synthesize: async ({ userPrompt }: { userPrompt: string }) => { prompts.push(userPrompt); return "NO_PROPOSALS"; },
+	};
+	return { root, file, append, message, prompts, options };
+}
+
+test("live Pi: process only finished exchanges; keep unfinished and concurrently appended turns for later", async t => {
+	const { root, file, message, prompts, options } = liveSession(t);
+	message("a", "user", "first request");
+	message("b", "assistant", "first answer", "stop");
+	message("c", "user", "second request");
+	message("d", "assistant", [{ type: "toolCall", name: "edit", arguments: { path: "notes.md" } }], "toolUse");
+	message("e", "toolResult", "private tool output");
+	const result = await runDreamHarvest({ ...options, synthesize: async request => {
+		message("f", "assistant", "second answer", "stop");
+		return options.synthesize(request);
+	} });
+	assert.equal(result.messagesConsidered, 2);
+	assert.match(prompts[0]!, /first answer/);
+	assert.doesNotMatch(prompts[0]!, /second|notes.md|private tool output/);
+	const before = readDreamCursor(root);
+	await assert.rejects(runDreamHarvest({ ...options, synthesize: async () => { throw new Error("secret stderr"); } }));
+	const failed = readDreamCursor(root);
+	assert.deepEqual(failed.processed, before.processed);
+	assert.equal(failed.lastRunAt, before.lastRunAt);
+	assert.equal(failed.lastFailure?.reason, "synthesizing proposals");
+	assert.doesNotMatch(JSON.stringify(failed), /secret stderr/);
+	await runDreamHarvest(options);
+	assert.match(prompts[1]!, /second request[\s\S]*notes.md[\s\S]*second answer/);
+	assert.doesNotMatch(prompts[1]!, /first|private tool output/);
+	assert.deepEqual(readDreamCursor(root).lastResult, { status: "no-proposals", sessionsChecked: 1, messagesConsidered: 2 });
+	fs.appendFileSync(file, '{"type":"message","id":"g","parentId":"f","message":{"role":"user","content":"pending');
+	await runDreamHarvest(options);
+	assert.equal(prompts.length, 2);
+	fs.appendFileSync(file, '"}}\n');
+	message("h", "assistant", "now finished", "stop", "g");
+	await runDreamHarvest(options);
+	assert.match(prompts[2]!, /pending[\s\S]*now finished/);
+	assert.doesNotMatch(prompts[2]!, /first|second/);
+});
+
+test("branch changes, context edits and synthetic dream turns cannot resurrect previous material", async t => {
+	const { append, message, prompts, options } = liveSession(t);
+	message("a", "user", "old request");
+	message("b", "assistant", "old reply", "stop");
+	message("c", "user", "discarded branch");
+	message("d", "assistant", "discarded answer", "stop");
+	await runDreamHarvest(options);
+	append({ type: "custom_message", id: "e", parentId: "b", customType: "shepherd-dream", content: "review material" });
+	message("f", "assistant", "automatic review text", "stop", "e");
+	message("g", "user", "Review the dream proposal at dream-proposals/old.md");
+	message("h", "assistant", "legacy reply", "stop");
+	append({ type: "compaction", id: "i", parentId: "h", summary: "legacy summary" });
+	message("j", "user", "edited away", undefined, "i");
+	message("k", "assistant", "fresh answer", "stop");
+	append({ type: "context_edit", id: "l", parentId: "k", targetId: "j", replacement: "fresh question" });
+	await runDreamHarvest(options);
+	assert.match(prompts[1]!, /fresh question[\s\S]*fresh answer/);
+	assert.doesNotMatch(prompts[1]!, /old request|old reply|discarded|review|legacy|edited away/);
+	append({ type: "custom_message", id: "m", parentId: "l", customType: "dream-review" });
+	message("n", "assistant", "nothing to apply", "stop", "m");
+	await runDreamHarvest(options);
+	assert.equal(prompts.length, 2);
+});
+
+test("an oversized increment drains in whole exchanges without another file change", async t => {
+	const { message, prompts, options } = liveSession(t);
+	message("a", "user", "initial");
+	message("b", "assistant", "done", "stop");
+	await runDreamHarvest(options);
+	for (let i = 0; i < 24; i++) {
+		message(`u${i}`, "user", `question ${i}`);
+		message(`a${i}`, "assistant", `result ${i}: ${"a".repeat(1200)}`, "stop");
+	}
+	const first = await runDreamHarvest(options);
+	const second = await runDreamHarvest(options);
+	assert.ok(first.messagesConsidered && second.messagesConsidered);
+	assert.equal(first.messagesConsidered + second.messagesConsidered, 48);
+	assert.equal((await runDreamHarvest(options)).status, "up-to-date");
+	assert.deepEqual([...prompts.slice(1).join("\n").matchAll(/result (\d+):/g)].map(m => Number(m[1])), Array.from({ length: 24 }, (_, i) => i));
+});
+
+test("native Pi and non-Pi Atuin are combined once, regardless of configured order", async t => {
+	const { root, message, prompts, options } = liveSession(t);
+	const bin = path.join(root, "atuin");
+	const threads = ["pi", "claude"].map(harness => ({ cwd: root, atuin_id: harness, harness, message_count: 2 }));
+	fs.writeFileSync(bin, `#!/bin/sh
+case "$2" in
+list) printf '%s\\n' '${JSON.stringify(threads)}' ;;
+show) printf '{"messages":[{"role":"user","content":"%s transcript"},{"role":"assistant","content":"done"}]}' "$5" ;;
+esac\n`, { mode: 0o700 });
+	const old = process.env.ATUIN_BIN;
+	process.env.ATUIN_BIN = bin;
+	t.after(() => { if (old === undefined) delete process.env.ATUIN_BIN; else process.env.ATUIN_BIN = old; });
+	message("a", "user", "native request");
+	message("b", "assistant", "native answer", "stop");
+	options.config = parseDreamConfig({ sources: ["atuin", "pi-sessions"] })!;
+	const mixed = await runDreamHarvest(options);
+	assert.equal(mixed.messagesConsidered, 4);
+	assert.match(prompts[0]!, /native answer/);
+	assert.match(prompts[0]!, /claude transcript/);
+	assert.doesNotMatch(prompts[0]!, /pi transcript/);
+	options.config.sources.reverse();
+	assert.equal((await runDreamHarvest(options)).status, "up-to-date");
 });
 
 test("runDreamHarvest supports host-approved custom command hook and honors harvest lock", async () => {

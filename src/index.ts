@@ -96,7 +96,7 @@ import {
 	archiveDreamProposal,
 	buildDreamReviewPrompt,
 	countArchivedDreamProposals,
-	isDreamDue,
+	dreamSchedule,
 	isVerifiedGeneratedProposal,
 	listPendingDreamProposals,
 	parseDreamConfig,
@@ -1071,15 +1071,20 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		const pending = listPendingDreamProposals(projectRoot);
 		const archived = countArchivedDreamProposals(projectRoot);
 		const parts = [
-			cfg.schedule ? `schedule ${cfg.schedule}` : "manual only",
+			dreamSchedule(cfg.schedule, cursor.lastRunAt, new Date(), cfg.timeZone).label,
+			...(!armed ? ["paused (not armed)"] : []),
 			cfg.hostCommand ? "host command" : `sources: ${cfg.sources.join(", ")}`,
 			cfg.autoApply ? "auto-apply on" : "propose-only",
 			dreamRunning ? "running now" : `${pending.length} pending (${archived} archived)`,
 		];
 		if (cursor.lastRunAt) {
 			const ago = formatRelativeDuration(Date.now() - Date.parse(cursor.lastRunAt));
-			parts.push(`last run ${ago} ago`);
+			const r = cursor.lastResult;
+			parts.push(`last run ${ago} ago` + (r ? `: ${r.status} · sessions checked: ${r.sessionsChecked} · messages: ${r.messagesConsidered}` : ""));
+		} else {
+			parts.push("no completed runs yet");
 		}
+		if (cursor.lastFailure) parts.push(`last failure ${cursor.lastFailure.at}: ${cursor.lastFailure.reason}`);
 		if (dreamBackoffUntilMs > Date.now()) {
 			parts.push(`retry in ${formatRelativeDuration(dreamBackoffUntilMs - Date.now())}`);
 		}
@@ -1143,14 +1148,13 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		if (options.manual && ctx.hasUI) {
 			ctx.ui.notify("Running dream synthesis in background…", "info");
 		}
-		const excludeSessionFile = ctx.sessionManager.getSessionFile?.() ?? null;
+		const activeSessionFile = ctx.sessionManager.getSessionFile?.() ?? null;
 		let proposedNow = false;
-		let hadError = false;
 		void runDreamHarvest({
 			projectRoot,
 			config: cfg,
 			force: options.force,
-			excludeSessionFile,
+			activeSessionFile,
 			resolveOwnerRoot: (cwd) => resolveProjectRoot(cwd).root,
 			signal: controller.signal,
 		})
@@ -1163,13 +1167,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					const msg =
 						res.status === "proposed"
 							? `Dream proposal created (${res.sessionsChecked} session(s)): ${path.basename(res.proposalPath!)}`
-							: `Dream complete (${res.status}, ${res.sessionsChecked} session(s) checked).`;
+							: `Dream complete (${res.status}, ${res.sessionsChecked} session(s) checked, ${res.messagesConsidered} messages).`;
 					activeCtx.ui.notify(msg, "info");
 				}
 			})
 			.catch((err) => {
 				if (myGen !== generation || activeDreamAbort !== controller || controller.signal.aborted) return;
-				hadError = true;
 				dreamConsecutiveErrors++;
 				const backoffMs = Math.min(4 * 60 * 60_000, 15 * 60_000 * 2 ** (dreamConsecutiveErrors - 1));
 				dreamBackoffUntilMs = Date.now() + backoffMs;
@@ -1185,7 +1188,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					if (proposedNow) lastShepherdActivityMs = Date.now();
 					syncSessionPresence();
 					if (proposedNow && activeCtx) maybeTickDream(activeCtx);
-					if (!hadError || !options.manual) void scheduleIdleNapCheck(myGen);
+					void scheduleIdleNapCheck(myGen);
 				}
 			});
 	}
@@ -1199,7 +1202,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			cfg.schedule &&
 			!dreamRunning &&
 			Date.now() >= dreamBackoffUntilMs &&
-			isDreamDue(cfg.schedule, readDreamCursor(projectRoot).lastRunAt)
+			dreamSchedule(cfg.schedule, readDreamCursor(projectRoot).lastRunAt, new Date(), cfg.timeZone).due
 		) {
 			launchDreamHarvest(ctx, cfg, { force: false, manual: false });
 			return true;

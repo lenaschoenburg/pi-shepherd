@@ -10,8 +10,7 @@
  *   loaded strictly from host-local `~/.pi/agent/shepherd/host.json`) or read files outside
  *   `projectRoot` (`promptFile` must stay inside `projectRoot` after realpath resolution).
  * - `autoApply` defaults to `false` (explicit opt-in) and ONLY auto-dispatches proposals
- *   whose filename & SHA-256 match `dream-proposals/.cursor.json`'s `generatedHashes`
- *   recorded by `runDreamHarvest` (never arbitrary committed `.md` files).
+ *   whose filename & SHA-256 match Shepherd's host-local provenance record.
  * - Built-in sources: `"pi-sessions"` (default, zero external deps) and `"atuin"` (opt-in
  *   cross-harness `atuin threads` adapter), filtering out sessions owned by nested child
  *   projects so a child project's `"dream": null` opt-out never leaks into a parent harvest.
@@ -40,13 +39,14 @@ export type DreamSource = "pi-sessions" | "atuin";
 
 export interface DreamConfig {
 	enabled: boolean;
-	/** Local daily HH:MM time after which an armed idle session triggers a harvest once per day. */
+	/** Daily wall time in the configured IANA zone (host time by default). */
 	schedule?: string;
+	timeZone?: string;
 	/** Model spec (`provider/model[:thinking]`) used for read-only synthesis. */
 	model: string;
 	/** Opt-in: auto-wake the idle armed Shepherd session to apply verified generated proposals (default: false). */
 	autoApply: boolean;
-	/** Ordered transcript sources to try (first available wins). Defaults to `["pi-sessions"]`. */
+	/** Combine enabled sources, taking Pi sessions from their native JSONL files. */
 	sources: DreamSource[];
 	/** Optional extra domain/style instructions appended to the generic synthesis system prompt. */
 	prompt?: string;
@@ -71,6 +71,8 @@ export interface DreamCursor {
 	lastRunAt: string | null;
 	source: string | null;
 	processed: Record<string, Record<string, unknown>>;
+	lastResult?: Pick<DreamRunResult, "status" | "sessionsChecked" | "messagesConsidered">;
+	lastFailure?: { at: string; reason: string };
 }
 
 function provenancePathFor(projectRoot: string, provenanceDir?: string): string {
@@ -100,6 +102,7 @@ export interface DreamRunResult {
 	status: "up-to-date" | "no-substantive-sessions" | "no-proposals" | "proposed" | "busy";
 	source: string;
 	sessionsChecked: number;
+	messagesConsidered: number;
 	proposalPath: string | null;
 }
 
@@ -120,8 +123,7 @@ interface TranscriptCandidate {
 }
 
 interface ExtractedDigest {
-	citation: string;
-	userTurns: number;
+	messages: number;
 	digest: string;
 }
 
@@ -196,6 +198,7 @@ export function parseDreamConfig(raw: unknown, hostCommand?: string): DreamConfi
 	return {
 		enabled: true,
 		...(schedule ? { schedule } : {}),
+		...(typeof r.timeZone === "string" && r.timeZone.trim() ? { timeZone: r.timeZone.trim() } : {}),
 		model,
 		autoApply,
 		sources,
@@ -219,27 +222,39 @@ export function loadHostDreamCommand(hostConfigPath: string): string | undefined
 	}
 }
 
-/**
- * Pure scheduler check: returns true once per local calendar day once `now` has reached
- * `schedule` (`HH:MM`) and `lastRunAt` is absent or earlier than today's scheduled slot.
- */
-export function isDreamDue(
+/** Compare wall clocks, not fixed UTC offsets. A repeated DST hour is one slot. */
+export function dreamSchedule(
 	schedule: string | undefined,
 	lastRunAt: string | null,
 	now: Date = new Date(),
-): boolean {
-	if (!schedule) return false;
-	const m = /^(\d{1,2}):(\d{2})$/.exec(schedule.trim());
-	if (!m) return false;
-	const hour = Number(m[1]);
-	const minute = Number(m[2]);
-	if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return false;
+	timeZone?: string,
+): { due: boolean; label: string; day: string } {
+	let clock: Intl.DateTimeFormat;
+	try {
+		clock = new Intl.DateTimeFormat("sv-SE", {
+			timeZone, year: "numeric", month: "2-digit", day: "2-digit",
+			hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+		});
+	} catch {
+		return { due: false, label: "invalid dream.timeZone", day: now.toISOString().slice(0, 10) };
+	}
+	const wall = clock.format(now);
+	const day = wall.slice(0, 10);
+	if (!schedule) return { due: false, label: "manual only", day };
+	if (!/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(schedule)) {
+		return { due: false, label: "invalid dream.schedule", day };
+	}
+	const hhmm = schedule.padStart(5, "0");
+	const slot = day + " " + hhmm;
+	const last = Date.parse(lastRunAt ?? "");
+	const done = Number.isFinite(last) && clock.format(last) >= slot;
+	const due = !done && wall >= slot;
+	const next = due ? "due now" : done ? "next tomorrow" : "next today";
+	return { due, day, label: next + " (" + hhmm + " " + clock.resolvedOptions().timeZone + ")" };
+}
 
-	const scheduledToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hour, minute, 0, 0);
-	if (now.getTime() < scheduledToday.getTime()) return false;
-	if (!lastRunAt) return true;
-	const lastMs = Date.parse(lastRunAt);
-	return !Number.isFinite(lastMs) || lastMs < scheduledToday.getTime();
+export function isDreamDue(schedule: string | undefined, lastRunAt: string | null, now = new Date(), timeZone?: string): boolean {
+	return dreamSchedule(schedule, lastRunAt, now, timeZone).due;
 }
 
 function realpathSafe(p: string): string {
@@ -279,6 +294,8 @@ export function readDreamCursor(projectRoot: string): DreamCursor {
 		return {
 			lastRunAt: typeof data.lastRunAt === "string" ? data.lastRunAt : null,
 			source: typeof data.source === "string" ? data.source : null,
+			...(data.lastResult ? { lastResult: data.lastResult } : {}),
+			...(data.lastFailure ? { lastFailure: data.lastFailure } : {}),
 			processed: data.processed && typeof data.processed === "object" && !Array.isArray(data.processed)
 				? (data.processed as Record<string, Record<string, unknown>>)
 				: {},
@@ -457,7 +474,7 @@ export function releaseDreamProposalLock(handle: DreamLockHandle | null): void {
 export function buildDreamReviewPrompt(proposal: DreamProposalSummary, usesAtuin: boolean): string {
 	const archiveDir = path.join(path.dirname(proposal.filePath), ARCHIVE_DIR_NAME);
 	const verifyHint = usesAtuin
-		? " (and verify with `atuin_threads_read` if a citation looks doubtful or ambiguous)"
+		? " (check the native Pi session for JSONL citations, `atuin_threads_read` for atuin: citations)"
 		: " (and double-check the cited session/file if anything looks doubtful)";
 	return [
 		`Review the dream proposal at \`${proposal.filePath}\` and apply it directly without asking for approval, unless a specific item genuinely needs human eyes.`,
@@ -583,7 +600,8 @@ async function discoverAtuinThreads(
 			? parsed
 			: Array.isArray((parsed as { threads?: unknown[] })?.threads)
 				? (parsed as { threads: unknown[] }).threads
-				: [];
+				: null;
+		if (!list) return null;
 
 		const matched: TranscriptCandidate[] = [];
 		for (const raw of list) {
@@ -618,13 +636,104 @@ async function discoverAtuinThreads(
 	}
 }
 
+interface TranscriptMessage {
+	role?: string;
+	content?: unknown;
+	stopReason?: string;
+	endTurn?: boolean;
+	customType?: string;
+}
+
+interface IndexedMessage extends TranscriptMessage {
+	position: number;
+}
+
+/**
+ * Only commit user requests paired with a terminal assistant reply. Tool calls, unfinished
+ * requests and dream reviews never become independent turns. Don't replay compaction
+ * summaries: the underlying messages are still in the file, including old reviews.
+ */
+function digestMessages(
+	item: TranscriptCandidate,
+	messages: IndexedMessage[],
+	previous: Record<string, unknown> | undefined,
+	header: string,
+): ExtractionOutcome {
+	const through = Number(previous?.through ?? 0);
+	item.fingerprint.through = through;
+	const turns: { text: string; count: number }[] = [];
+	let chars = 0;
+	const prompts: string[] = [];
+	const files = new Set<string>();
+	for (const msg of messages) {
+		if (msg.customType === "shepherd-dream" || msg.customType === "dream-review") {
+			prompts.length = 0;
+			files.clear();
+			continue;
+		}
+		if (msg.role === "user") {
+			const raw = extractTextFromContent(msg.content);
+			const text = cleanUserText(raw);
+			if (text) prompts.push(text);
+			else if (/Review the dream proposal at/i.test(raw)) {
+				prompts.length = 0;
+				files.clear();
+			}
+			continue;
+		}
+		if (msg.role !== "assistant" || !prompts.length) continue;
+		if (msg.stopReason === "aborted" || msg.stopReason === "error") {
+			prompts.length = 0;
+			files.clear();
+			continue;
+		}
+		let hasTools = false;
+		if (Array.isArray(msg.content)) {
+			for (const b of msg.content) {
+				if (b?.type !== "toolCall" && b?.type !== "tool_call") continue;
+				hasTools = true;
+				const file = b.arguments?.path ?? b.input?.path ?? b.input?.file_path;
+				if (typeof file === "string" && /^(edit|write|str_replace|apply_patch)$/i.test(b.name)) files.add(file);
+			}
+		}
+		if (hasTools || msg.endTurn === false || (msg.stopReason && msg.stopReason !== "stop")) continue;
+		const answer = extractTextFromContent(msg.content).trim();
+		if (msg.position > through && answer) {
+			const clip = (s: string) => trimMiddle(redactSecrets(s), MAX_TURN_CHARS);
+			const lines = prompts.map((p) => "USER: " + clip(p));
+			if (files.size) lines.push("Files edited/written: " + clip([...files].slice(0, 20).join(", ")));
+			lines.push("ASSISTANT: " + clip(answer));
+			const text = trimMiddle(lines.join("\n"), MAX_SESSION_CHARS);
+			if (previous?.through !== undefined && chars && chars + text.length > MAX_SESSION_CHARS) {
+				item.fingerprint.more = true; // drain the rest on the next run, even if the file doesn't change
+				break;
+			}
+			turns.push({ text, count: prompts.length + 1 });
+			chars += text.length + 2;
+			item.fingerprint.through = msg.position;
+		}
+		prompts.length = 0;
+		files.clear();
+	}
+	if (!turns.length) return { kind: "empty" };
+	// Bound the initial import of a long-lived session to its most recent complete exchanges.
+	while (chars > MAX_SESSION_CHARS + 2 && turns.length > 1) chars -= turns.shift()!.text.length + 2;
+	return {
+		kind: "ok",
+		digest: {
+			messages: turns.reduce((n, t) => n + t.count, 0),
+			digest: header + "\n" + turns.map(t => t.text).join("\n\n"),
+		},
+	};
+}
+
 async function extractAtuinThreadDigest(
 	thread: TranscriptCandidate,
+	previous?: Record<string, unknown>,
 	signal?: AbortSignal,
 ): Promise<ExtractionOutcome> {
 	const atuinBin = resolveAtuinBinary();
 	if (!atuinBin || !thread.atuinId) return { kind: "error" };
-	let data: { messages?: unknown[] };
 	try {
 		const { stdout } = await execFileAsync(atuinBin, ["threads", "show", "--style", "json", thread.atuinId], {
 			encoding: "utf8",
@@ -632,205 +741,132 @@ async function extractAtuinThreadDigest(
 			timeout: 20_000,
 			signal,
 		});
-		data = JSON.parse(stdout) as { messages?: unknown[] };
+		const data = JSON.parse(stdout) as { messages?: TranscriptMessage[] };
+		if (!Array.isArray(data.messages)) return { kind: "error" };
+		return digestMessages(thread, data.messages.map((m, i) => ({ ...m, position: i + 1 })), previous,
+			`=== THREAD atuin:${thread.shortId} (harness: ${thread.harness}, started: ${thread.startedAt}, updated: ${thread.updatedAt}, cwd: ${thread.cwd}) ===`);
 	} catch (err) {
 		if (signal?.aborted) throw err;
 		return { kind: "error" };
 	}
-
-	const messages = Array.isArray(data.messages) ? data.messages : [];
-	const turns: string[] = [];
-	const touchedFiles = new Set<string>();
-	let userTurns = 0;
-
-	for (const raw of messages) {
-		if (!raw || typeof raw !== "object") continue;
-		const msg = raw as { role?: string; content?: unknown };
-		if (msg.role === "compaction") {
-			const summary = extractTextFromContent(msg.content).trim();
-			if (summary) turns.push(`[COMPACTION SUMMARY]\n${trimMiddle(redactSecrets(summary), MAX_TURN_CHARS)}`);
-			continue;
-		}
-		if (msg.role === "user") {
-			const cleaned = cleanUserText(extractTextFromContent(msg.content));
-			if (!cleaned) continue;
-			userTurns++;
-			turns.push(`USER: ${trimMiddle(redactSecrets(cleaned), MAX_TURN_CHARS)}`);
-		} else if (msg.role === "assistant") {
-			if (Array.isArray(msg.content)) {
-				for (const block of msg.content) {
-					if (!block || typeof block !== "object") continue;
-					const b = block as { type?: string; name?: string; input?: Record<string, unknown>; arguments?: Record<string, unknown> };
-					if (b.type === "tool_call" || b.type === "toolCall") {
-						const name = String(b.name ?? "").toLowerCase();
-						if (name === "edit" || name === "write" || name === "str_replace" || name === "apply_patch") {
-							const inp = b.input ?? b.arguments ?? {};
-							const p = inp.path ?? inp.file_path;
-							if (typeof p === "string") touchedFiles.add(p);
-						}
-					}
-				}
-			}
-			const text = extractTextFromContent(msg.content).trim();
-			if (text) turns.push(`ASSISTANT: ${trimMiddle(redactSecrets(text), MAX_TURN_CHARS)}`);
-		}
-	}
-
-	if (userTurns < 1) return { kind: "empty" };
-	const fileNote = touchedFiles.size > 0 ? `Files edited/written: ${Array.from(touchedFiles).slice(0, 20).join(", ")}\n` : "";
-	const body = trimMiddle(turns.join("\n\n"), MAX_SESSION_CHARS);
-	return {
-		kind: "ok",
-		digest: {
-			citation: `atuin:${thread.shortId} (${thread.harness})`,
-			userTurns,
-			digest: `=== THREAD atuin:${thread.shortId} (harness: ${thread.harness}, started: ${thread.startedAt}, updated: ${thread.updatedAt}, cwd: ${thread.cwd}) ===\n${fileNote}${body}`,
-		},
-	};
 }
 
-export function discoverPiSessionFiles(projectRoot: string, sessionsRoot = getSessionsRoot()): TranscriptCandidate[] {
-	if (!isDirectory(sessionsRoot)) return [];
-	const encoded = encodeSessionDirPrefix(projectRoot);
-	const exactName = `--${encoded}--`;
-	const childPrefix = `--${encoded}-`;
-
-	const matchedDirs: string[] = [];
-	for (const entry of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
-		if (!entry.isDirectory()) continue;
-		if (entry.name === exactName || (entry.name.startsWith(childPrefix) && entry.name.endsWith("--"))) {
-			matchedDirs.push(path.join(sessionsRoot, entry.name));
-		}
-	}
-
+export function discoverPiSessionFiles(
+	projectRoot: string,
+	sessionsRoot = getSessionsRoot(),
+	activeSessionFile?: string | null,
+): TranscriptCandidate[] {
 	const files: TranscriptCandidate[] = [];
-	for (const dir of matchedDirs) {
-		for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-			if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
-			const fullPath = path.join(dir, entry.name);
-			try {
-				const stat = fs.statSync(fullPath);
-				if (stat.size === 0) continue;
-				files.push({
-					source: "pi-jsonl",
-					key: `pi:${path.basename(dir)}/${entry.name}`,
-					filename: entry.name,
-					sessionId: extractSessionIdFromPath(entry.name),
-					fullPath,
-					mtimeMs: stat.mtimeMs,
-					fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
-				});
-			} catch {
-				// ignore vanished file
+	function add(fullPath: string) {
+		try {
+			const stat = fs.lstatSync(fullPath);
+			if (!stat.isFile() || !stat.size) return;
+			const filename = path.basename(fullPath);
+			files.push({
+				source: "pi-jsonl",
+				key: `pi:${path.basename(path.dirname(fullPath))}/${filename}`,
+				filename,
+				sessionId: extractSessionIdFromPath(filename),
+				fullPath,
+				mtimeMs: stat.mtimeMs,
+				fingerprint: { mtimeMs: stat.mtimeMs, size: stat.size },
+			});
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		}
+	}
+
+	const prefix = `--${encodeSessionDirPrefix(projectRoot)}-`;
+	if (isDirectory(sessionsRoot)) {
+		for (const dir of fs.readdirSync(sessionsRoot, { withFileTypes: true })) {
+			if (!dir.isDirectory() || !dir.name.startsWith(prefix) || !dir.name.endsWith("--")) continue;
+			for (const entry of fs.readdirSync(path.join(sessionsRoot, dir.name), { withFileTypes: true })) {
+				if (entry.isFile() && entry.name.endsWith(".jsonl")) add(path.join(sessionsRoot, dir.name, entry.name));
 			}
 		}
 	}
-	files.sort((a, b) => (a.mtimeMs ?? 0) - (b.mtimeMs ?? 0));
-	return files;
+	// An explicit --session-dir need not follow Pi's default directory layout.
+	if (activeSessionFile && !files.some(f => f.fullPath === path.resolve(activeSessionFile))) add(path.resolve(activeSessionFile));
+	return files.sort((a, b) => (a.mtimeMs ?? 0) - (b.mtimeMs ?? 0));
 }
 
-function extractPiJsonlDigest(
+interface PiEntry {
+	type: string;
+	id?: string;
+	parentId?: string | null;
+	cwd?: string;
+	timestamp?: string;
+	message?: TranscriptMessage;
+	customType?: string;
+	targetId?: string;
+	replacement?: unknown;
+}
+
+async function extractPiJsonlDigest(
 	item: TranscriptCandidate,
 	projectRoot: string,
+	previous?: Record<string, unknown>,
 	resolveOwnerRoot?: (cwd: string) => string,
-): ExtractionOutcome {
+): Promise<ExtractionOutcome> {
 	if (!item.fullPath) return { kind: "error" };
-	let raw: string;
+	let lines: string[];
 	try {
-		raw = fs.readFileSync(item.fullPath, "utf8");
+		lines = (await fs.promises.readFile(item.fullPath, "utf8")).split("\n");
 	} catch {
 		return { kind: "error" };
 	}
-	const lines = raw.split(/\r?\n/).filter(Boolean);
-	if (lines.length === 0) return { kind: "empty" };
-
-	let header: { cwd?: string; timestamp?: string } | null = null;
-	const byId = new Map<string, Record<string, unknown>>();
-	const ordered: Array<Record<string, unknown>> = [];
-	let lastTreeEntry: Record<string, unknown> | null = null;
-
-	for (const line of lines) {
-		let entry: Record<string, unknown>;
+	const entries: PiEntry[] = [];
+	const byId = new Map<string, number>();
+	for (const [i, line] of lines.entries()) {
+		if (!line.trim()) continue;
+		let entry: PiEntry;
 		try {
-			entry = JSON.parse(line) as Record<string, unknown>;
+			entry = JSON.parse(line);
 		} catch {
-			continue;
+			// An append may be in flight. Never skip a corrupt interior record.
+			if (i === lines.length - 1) break;
+			return { kind: "error" };
 		}
-		if (entry.type === "session") {
-			header = entry as { cwd?: string; timestamp?: string };
-			continue;
-		}
-		ordered.push(entry);
-		if (typeof entry.id === "string") {
-			byId.set(entry.id, entry);
-			lastTreeEntry = entry;
-		}
+		if (!entry || typeof entry !== "object") return { kind: "error" };
+		if (entry.id) byId.set(entry.id, entries.length);
+		entries.push(entry);
 	}
-
-	if (!header?.cwd || !belongsToProject(header.cwd, projectRoot, resolveOwnerRoot)) {
+	const header = entries[0];
+	if (header?.type !== "session" || typeof header.cwd !== "string" || !belongsToProject(header.cwd, projectRoot, resolveOwnerRoot)) {
 		return { kind: "empty" };
 	}
 
-	let activeBranch = ordered;
-	if (lastTreeEntry && byId.size > 0) {
-		const chain: Array<Record<string, unknown>> = [];
-		const seen = new Set<string>();
-		let cur: Record<string, unknown> | null = lastTreeEntry;
-		while (cur && typeof cur.id === "string" && !seen.has(cur.id)) {
-			seen.add(cur.id);
-			chain.push(cur);
-			cur = typeof cur.parentId === "string" ? (byId.get(cur.parentId) ?? null) : null;
-		}
-		chain.reverse();
-		if (chain.length > 0) activeBranch = chain;
-	}
-
-	const turns: string[] = [];
-	const touchedFiles = new Set<string>();
-	let userTurns = 0;
-
-	for (const entry of activeBranch) {
-		if (entry.type === "compaction" && typeof entry.summary === "string" && entry.summary.trim()) {
-			turns.push(`[COMPACTION SUMMARY]\n${trimMiddle(redactSecrets(entry.summary.trim()), MAX_TURN_CHARS)}`);
-			continue;
-		}
-		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") continue;
-		const msg = entry.message as { role?: string; content?: unknown };
-
-		if (msg.role === "user") {
-			const cleaned = cleanUserText(extractTextFromContent(msg.content));
-			if (!cleaned) continue;
-			userTurns++;
-			turns.push(`USER: ${trimMiddle(redactSecrets(cleaned), MAX_TURN_CHARS)}`);
-		} else if (msg.role === "assistant") {
-			if (Array.isArray(msg.content)) {
-				for (const block of msg.content) {
-					if (!block || typeof block !== "object") continue;
-					const b = block as { type?: string; name?: string; arguments?: Record<string, unknown> };
-					if (b.type === "toolCall" && (b.name === "edit" || b.name === "write")) {
-						const p = b.arguments?.path;
-						if (typeof p === "string") touchedFiles.add(p);
-					}
-				}
+	// Walk the selected path backwards, applying only the latest edits on this branch.
+	// Positions refer to the append-only file, not the shorter path after /tree.
+	const edits = new Map<string, unknown>();
+	const messages: IndexedMessage[] = [];
+	let index = entries.length - 1;
+	while (index > 0) {
+		const entry = entries[index]!;
+		if (entry.type === "context_edit" && entry.targetId && !edits.has(entry.targetId)) {
+			edits.set(entry.targetId, entry.replacement);
+		} else if (entry.type === "custom_message") {
+			messages.push({ customType: entry.customType, position: index });
+		} else if (entry.type === "message" && entry.message) {
+			const msg = entry.message;
+			const content = entry.id && edits.has(entry.id) ? edits.get(entry.id) : msg.content;
+			if (content !== null && (msg.role === "assistant" || msg.role === "user" || msg.role === "custom")) {
+				messages.push({ ...msg, content, position: index });
 			}
-			const text = extractTextFromContent(msg.content).trim();
-			if (text) turns.push(`ASSISTANT: ${trimMiddle(redactSecrets(text), MAX_TURN_CHARS)}`);
+		}
+		if (entry.parentId === undefined) index--; // legacy linear sessions
+		else if (entry.parentId === null) break;
+		else {
+			const parent = byId.get(entry.parentId);
+			if (parent === undefined || parent >= index) return { kind: "error" };
+			index = parent;
 		}
 	}
-
-	if (userTurns < 1) return { kind: "empty" };
-	const cwd = header?.cwd || "unknown";
-	const startedAt = header?.timestamp || "unknown";
-	const fileNote = touchedFiles.size > 0 ? `Files edited/written: ${Array.from(touchedFiles).slice(0, 20).join(", ")}\n` : "";
-	const body = trimMiddle(turns.join("\n\n"), MAX_SESSION_CHARS);
-	return {
-		kind: "ok",
-		digest: {
-			citation: item.filename ?? item.key,
-			userTurns,
-			digest: `=== SESSION ${item.filename ?? item.key} (started: ${startedAt}, cwd: ${cwd}) ===\n${fileNote}${body}`,
-		},
-	};
+	if (previous?.entryId && entries[Number(previous.through)]?.id !== previous.entryId) previous = undefined;
+	const result = digestMessages(item, messages.reverse(), previous,
+		`=== SESSION ${item.filename ?? item.key} (started: ${header.timestamp ?? "unknown"}, cwd: ${header.cwd}) ===`);
+	item.fingerprint.entryId = entries[Number(item.fingerprint.through)]?.id;
+	return result;
 }
 
 function readProjectDocs(projectRoot: string): Array<{ name: string; content: string }> {
@@ -1078,8 +1114,17 @@ function runPiPrint(params: {
 			resolve(stdout.trim());
 		});
 
-		child.stdin.write(params.userPrompt);
-		child.stdin.end();
+		// A failed CLI can close stdin before consuming a large prompt. Don't let
+		// an unhandled EPIPE take down the owning interactive Pi session.
+		child.stdin.on("error", (err) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			params.signal?.removeEventListener("abort", onAbort);
+			killChild();
+			reject(err);
+		});
+		child.stdin.end(params.userPrompt);
 	});
 }
 
@@ -1087,18 +1132,18 @@ function fingerprintChanged(
 	prev: Record<string, unknown> | undefined,
 	next: Record<string, unknown>,
 ): boolean {
-	if (!prev) return true;
+	if (!prev || prev.more) return true;
 	if (typeof next.updatedAt === "string") {
 		return prev.updatedAt !== next.updatedAt || prev.messageCount !== next.messageCount;
 	}
-	return Number(prev.mtimeMs ?? 0) < Number(next.mtimeMs ?? 0) || prev.size !== next.size;
+	return prev.mtimeMs !== next.mtimeMs || prev.size !== next.size;
 }
 
 export async function runDreamHarvest(params: {
 	projectRoot: string;
 	config: DreamConfig;
 	force?: boolean;
-	excludeSessionFile?: string | null;
+	activeSessionFile?: string | null;
 	sessionsRoot?: string;
 	provenanceDir?: string;
 	resolveOwnerRoot?: (cwd: string) => string;
@@ -1106,168 +1151,131 @@ export async function runDreamHarvest(params: {
 	signal?: AbortSignal;
 }): Promise<DreamRunResult> {
 	const root = path.resolve(params.projectRoot);
-	const harvestLockPath = path.join(root, PROPOSALS_DIR_NAME, HARVEST_LOCK_FILE);
-	const harvestLock = tryAcquireIdentityLock(harvestLockPath);
-	if (!harvestLock) {
-		return { status: "busy", source: "locked", sessionsChecked: 0, proposalPath: null };
-	}
+	const lock = tryAcquireIdentityLock(path.join(root, PROPOSALS_DIR_NAME, HARVEST_LOCK_FILE));
+	if (!lock) return { status: "busy", source: "locked", sessionsChecked: 0, messagesConsidered: 0, proposalPath: null };
 
+	const cursor = readDreamCursor(root);
+	const { config, signal } = params;
+	let stage = "discovering transcripts";
 	try {
-		if (params.signal?.aborted) throw new Error("Dream synthesis aborted");
-		const cursor = readDreamCursor(root);
-		const today = new Date().toISOString().slice(0, 10);
+		signal?.throwIfAborted();
+		const { day: today } = dreamSchedule(config.schedule, cursor.lastRunAt, new Date(), config.timeZone);
+		const considered: TranscriptCandidate[] = [];
+		const digests: ExtractedDigest[] = [];
+		let source: string;
+		let output = "";
+		let status: DreamRunResult["status"] = "no-proposals";
+		let warning: string | undefined;
 
-		// Host-approved custom harvester command (never loaded from repo `.shepherd.json`)
-		if (params.config.hostCommand) {
+		if (config.hostCommand) {
+			stage = "running host command";
+			source = "custom-command";
 			const proposalsDir = path.join(root, PROPOSALS_DIR_NAME);
-			const cursorPath = path.join(proposalsDir, CURSOR_FILE_NAME);
-			const { stdout } = await execFileAsync("sh", ["-c", params.config.hostCommand], {
-				cwd: root,
-				encoding: "utf8",
-				maxBuffer: 16 * 1024 * 1024,
-				timeout: 240_000,
-				signal: params.signal,
+			const { stdout } = await execFileAsync("sh", ["-c", config.hostCommand], {
+				cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 240_000, signal,
 				env: {
 					...process.env,
 					SHEPHERD_PROJECT_ROOT: root,
 					SHEPHERD_PROPOSALS_DIR: proposalsDir,
-					SHEPHERD_CURSOR_PATH: cursorPath,
+					SHEPHERD_CURSOR_PATH: path.join(proposalsDir, CURSOR_FILE_NAME),
 					SHEPHERD_FORCE: params.force ? "1" : "0",
 				},
 			});
-			if (params.signal?.aborted) throw new Error("Dream synthesis aborted");
-			const normalized = stdout.trim();
-			let proposalPath: string | null = null;
-			if (normalized && normalized !== "NO_PROPOSALS" && !/^NO_PROPOSALS\b/.test(normalized)) {
-				proposalPath = nextProposalPath(root, today);
-				const content = normalized + "\n";
-				writeFileAtomic(proposalPath, content);
-				recordGeneratedProposalHash(root, proposalPath, content, params.provenanceDir);
-			}
-			cursor.lastRunAt = new Date().toISOString();
-			cursor.source = "custom-command";
-			writeDreamCursor(root, cursor);
-			return {
-				status: proposalPath ? "proposed" : "no-proposals",
-				source: "custom-command",
-				sessionsChecked: 0,
-				proposalPath,
-			};
-		}
-
-		const excludedSessionId = extractSessionIdFromPath(params.excludeSessionFile);
-		const excludedResolved = params.excludeSessionFile ? path.resolve(params.excludeSessionFile) : null;
-
-		let source = "pi-jsonl";
-		let allItems: TranscriptCandidate[] = [];
-		for (const src of params.config.sources) {
-			if (params.signal?.aborted) throw new Error("Dream synthesis aborted");
-			if (src === "atuin") {
-				const atuinItems = await discoverAtuinThreads(root, params.resolveOwnerRoot, params.signal);
-				if (atuinItems !== null) {
-					source = "atuin-threads";
-					allItems = atuinItems;
-					break;
+			output = stdout;
+		} else {
+			// Atuin can retain a stale cwd after a Pi session moves. Never ingest Pi
+			// twice or route it via an older index when native transcripts are enabled.
+			const native = config.sources.includes("pi-sessions");
+			const items = native ? discoverPiSessionFiles(root, params.sessionsRoot, params.activeSessionFile) : [];
+			const sources = native ? ["pi-jsonl"] : [];
+			if (config.sources.includes("atuin")) {
+				const threads = await discoverAtuinThreads(root, params.resolveOwnerRoot, signal);
+				if (threads === null) {
+					if (!native) throw new Error("Atuin thread discovery failed");
+					warning = "Atuin unavailable; used Pi only";
+				} else {
+					sources.push("atuin-threads");
+					const ids = new Set(items.map(item => item.sessionId));
+					const other = native ? threads.filter(t => t.harness?.toLowerCase() !== "pi" &&
+						!(t.sessionId && ids.has(t.sessionId))) : threads;
+					items.unshift(...other); // newest Pi sessions get first pick of the digest budget
 				}
-			} else if (src === "pi-sessions") {
-				source = "pi-jsonl";
-				allItems = discoverPiSessionFiles(root, params.sessionsRoot);
-				break;
 			}
-		}
-
-		const candidates = allItems.filter((item) => {
-			if (excludedSessionId && item.sessionId && item.sessionId === excludedSessionId) return false;
-			if (excludedResolved && item.fullPath && path.resolve(item.fullPath) === excludedResolved) return false;
-			if (params.force) return true;
-			return fingerprintChanged(cursor.processed[item.key], item.fingerprint);
-		});
-
-		if (candidates.length === 0) {
-			cursor.lastRunAt = new Date().toISOString();
-			cursor.source = source;
-			writeDreamCursor(root, cursor);
-			return { status: "up-to-date", source, sessionsChecked: 0, proposalPath: null };
-		}
-
-		const digests: ExtractedDigest[] = [];
-		const considered: TranscriptCandidate[] = [];
-		let digestChars = 0;
-		let extractionErrors = 0;
-
-		// Prioritize newest sessions if total digest budget is exceeded, then restore chronological order
-		for (let i = candidates.length - 1; i >= 0; i--) {
-			if (params.signal?.aborted) throw new Error("Dream synthesis aborted");
-			const item = candidates[i]!;
-			const outcome =
-				item.source === "atuin"
-					? await extractAtuinThreadDigest(item, params.signal)
-					: extractPiJsonlDigest(item, root, params.resolveOwnerRoot);
-			if (outcome.kind === "error") {
-				// Never advance cursor for failed reads/timeouts — retry next run
-				extractionErrors++;
-				continue;
-			}
-			if (outcome.kind === "empty") {
+			source = sources.join(" + ");
+			stage = "reading transcripts";
+			let digestChars = 0;
+			let errors = 0;
+			for (const item of items.reverse()) {
+				signal?.throwIfAborted();
+				const previous = params.force ? undefined : cursor.processed[item.key];
+				if (!fingerprintChanged(previous, item.fingerprint)) continue;
+				const result = item.source === "atuin"
+					? await extractAtuinThreadDigest(item, previous, signal)
+					: await extractPiJsonlDigest(item, root, previous, params.resolveOwnerRoot);
+				if (result.kind === "error") {
+					errors++;
+					continue;
+				}
+				if (result.kind === "ok") {
+					if (digests.length && digestChars + result.digest.digest.length > MAX_TOTAL_DIGEST_CHARS) break;
+					digestChars += result.digest.digest.length;
+					digests.unshift(result.digest);
+				}
 				considered.push(item);
-				continue;
 			}
-			if (digestChars + outcome.digest.digest.length > MAX_TOTAL_DIGEST_CHARS && digests.length > 0) break;
-			considered.push(item);
-			digests.push(outcome.digest);
-			digestChars += outcome.digest.digest.length;
-		}
-		digests.reverse();
-
-		if (digests.length === 0) {
-			if (considered.length === 0 && extractionErrors > 0) {
-				throw new Error(`Failed to extract ${extractionErrors} candidate session(s)`);
+			if (errors && !digests.length) throw new Error(`Failed to extract ${errors} session(s)`);
+			if (errors) warning = `${errors} session(s) unreadable`;
+			if (!digests.length) {
+				status = considered.length ? "no-substantive-sessions" : "up-to-date";
+			} else {
+				stage = "synthesizing proposals";
+				const docs = readProjectDocs(root);
+				const request = {
+					modelSpec: config.model,
+					systemPrompt: buildDreamSystemPrompt(config, root, docs.map(d => d.name)),
+					userPrompt: buildDreamUserPrompt({ projectRoot: root, today, docs, pendingProposals: listPendingDreamProposals(root), digests }),
+				};
+				signal?.throwIfAborted();
+				output = await (params.synthesize ? params.synthesize(request) : runPiPrint({ ...request, cwd: root, signal }));
+				if (!output.trim()) throw new Error("Empty dream response");
 			}
-			for (const item of considered) cursor.processed[item.key] = item.fingerprint;
-			cursor.lastRunAt = new Date().toISOString();
-			cursor.source = source;
-			writeDreamCursor(root, cursor);
-			return { status: "no-substantive-sessions", source, sessionsChecked: considered.length, proposalPath: null };
 		}
 
-		const docs = readProjectDocs(root);
-		const pendingProposals = listPendingDreamProposals(root);
-		const systemPrompt = buildDreamSystemPrompt(params.config, root, docs.map((d) => d.name));
-		const userPrompt = buildDreamUserPrompt({ projectRoot: root, today, docs, pendingProposals, digests });
-
-		if (params.signal?.aborted) throw new Error("Dream synthesis aborted");
-		const output = params.synthesize
-			? await params.synthesize({ systemPrompt, userPrompt, modelSpec: params.config.model })
-			: await runPiPrint({
-					modelSpec: params.config.model,
-					systemPrompt,
-					userPrompt,
-					cwd: root,
-					signal: params.signal,
-				});
-
-		if (params.signal?.aborted) throw new Error("Dream synthesis aborted");
+		signal?.throwIfAborted();
+		stage = "saving proposals";
 		const normalized = output.trim();
 		let proposalPath: string | null = null;
-		if (normalized && normalized !== "NO_PROPOSALS" && !/^NO_PROPOSALS\b/.test(normalized)) {
+		if (normalized && !/^NO_PROPOSALS\b/.test(normalized)) {
 			proposalPath = nextProposalPath(root, today);
 			const content = normalized + "\n";
 			writeFileAtomic(proposalPath, content);
 			recordGeneratedProposalHash(root, proposalPath, content, params.provenanceDir);
+			status = "proposed";
 		}
 
-		for (const item of considered) cursor.processed[item.key] = item.fingerprint;
-		cursor.lastRunAt = new Date().toISOString();
-		cursor.source = source;
-		writeDreamCursor(root, cursor);
-
-		return {
-			status: proposalPath ? "proposed" : "no-proposals",
-			source,
-			sessionsChecked: digests.length,
-			proposalPath,
+		// Save only the snapshot that actually made it through synthesis. Messages
+		// appended while the model runs remain eligible for the next harvest.
+		stage = "saving the cursor";
+		const processed = { ...cursor.processed };
+		for (const item of considered) processed[item.key] = item.fingerprint;
+		const lastRunAt = new Date().toISOString();
+		const lastResult = {
+			status, sessionsChecked: digests.length || considered.length,
+			messagesConsidered: digests.reduce((n, d) => n + d.messages, 0),
 		};
+		writeDreamCursor(root, {
+			lastRunAt, source, processed, lastResult,
+			lastFailure: warning ? { at: lastRunAt, reason: warning } : cursor.lastFailure,
+		});
+		return { ...lastResult, source, proposalPath };
+	} catch (err) {
+		// Do not store raw stderr (or command arguments) in the project.
+		if (!signal?.aborted) {
+			const detail = err instanceof Error && err.message.match(/^(pi --print (?:timed out after \d+s|exited with \d+)|Empty dream response|Failed to extract \d+ session\(s\)|Atuin thread discovery failed)/)?.[0];
+			writeDreamCursor(root, { ...cursor, lastFailure: { at: new Date().toISOString(), reason: detail || stage } });
+		}
+		throw err;
 	} finally {
-		releaseIdentityLock(harvestLock);
+		releaseIdentityLock(lock);
 	}
 }
