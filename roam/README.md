@@ -13,7 +13,17 @@ The preview is a bounded handoff (128,000 characters), not a JSONL migration. It
 
 ## Work from the transcript
 
-**Shepherd** below the native composer opens the live PR inbox beside the conversation. A PR or document discussion offers a reference to insert at the caret; it never sends automatically. The panel is for the owner in the main conversation at the project's exact local location. It does not give the model the CLI's extension tools. Keep the original armed CLI runner for delivery, CI and review wakes. Do not start a second delivery runner.
+**Shepherd** below the native composer opens the live PR inbox beside the conversation. A PR or document discussion offers a reference to insert at the caret; it never sends automatically. The panel is for the owner in the main conversation at the project's exact local location. Import alone doesn't connect automation. Unless the conversation is pinned as described below, keep the original armed CLI runner. Do not start a second delivery runner.
+
+### Optional native coordinator (one project per host)
+
+With a trusted, owner-only Roam instance and a working native model, use one private project and one private, directly nested session on this device. Confirm its local folder and identity. Stop and snapshot the old runner while idle. In the private desk directory put a mode-0600 `coordinator.json` with `folder` (absolute project root), `workspace`, `session` (both workspace IDs) and `main` (the Durable conversation key as a string, normally `"1"` for a fresh session). This operator pin, **not** a personal Main mark, authorizes the target. Don't change it under a running service.
+
+Use a separate install of the same revision with `npm ci --include=dev` (Node 22, matching Pi SDK). From the project root run `node /path/to/install/src/runner.ts` under a single systemd user unit with a host lock and UMask=0077. It hosts the existing extension in memory, not another agent. Start before reloading the plugin so the worker sees its tool schema. Check that the project says it receives events, ask the native conversation for Shepherd status, and verify the watch list. Only this session's main agent may call the tool. Use the panel to confirm public Ready and draft replies.
+
+The server checks identity, sharing and locations before sending. A closed page or evicted worker is fine. The runner holds unaccepted wakes locally and reuses their request IDs on retry. Acceptance is not completion: check open backlog after a stopped or failed model turn. Archived, moved, shared or disconnected sessions require operator attention. Scheduled dreams request only owner inputs and terminal assistant text from this main conversation, excluding the imported snapshot and plugin wakes. Roam owns compaction of its own history. The CLI's other extensions are not inherited.
+
+For rollback, wait for idle work, stop the service, move the pin aside, reload the worker and resume the original CLI session in its original folder. Arm it only after reconciling any outstanding native work. Reuse the **current** watch and SQLite stores, not an older snapshot.
 
 The overview also shows active subagents (when `pi-subagents` publishes fleet status), delivery steps, decisions and the project's committed library. **Show in Coding** brings up the native rail.
 

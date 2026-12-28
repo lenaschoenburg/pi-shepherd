@@ -73,7 +73,7 @@ function ProjectLink({
 		>
 			<strong>{name}</strong>
 			<small>{folder}</small>
-			<span>{live ? (live.coordinator?.blocked ?? "Connected") : "CLI disconnected"}</span>
+			<span>{live ? (live.coordinator?.blocked ?? "Connected") : "Runner disconnected"}</span>
 			{live && (
 				<small>
 					{live.cards.length} work items
@@ -311,7 +311,7 @@ function ProjectBody({
 				<p>
 					{matches.length
 						? "Multiple sessions claim this folder. Choose one owner in Pi."
-						: "CLI disconnected. Native conversations are still available; live delivery needs an armed CLI session."}
+						: "Shepherd is disconnected. Conversations and saved documents are still available."}
 				</p>
 			)}
 			{tab === "library" ? (

@@ -59,7 +59,20 @@ export function Conversations({
 	return (
 		<>
 			<h2>Project conversation</h2>
-			{main ? (
+			{project?.native && (
+				<p>
+					{project.native.state === "connected"
+						? "Shepherd sends PR events here even when the browser is closed."
+						: project.native.state === "paused"
+							? "Shepherd is paused. Ask this conversation to resume watching."
+							: "Waiting for the native coordinator."}
+				</p>
+			)}
+			{project?.native && project.native.session !== main?.row ? (
+				<button type="button" onClick={() => open(project.native!.session as WorkspaceId)}>
+					Open the pinned coordinator →
+				</button>
+			) : main ? (
 				<>
 					<button className={styles.primary} type="button" onClick={() => open(main.row)}>
 						Continue in Roam →
@@ -118,7 +131,7 @@ export function Conversations({
 										{row.attention === "none" ? "idle" : row.attention}
 									</small>
 								</div>
-								{(isMain || !selected) && (
+								{!project?.native && (isMain || !selected) && (
 									<button type="button" disabled={action.pending} onClick={() => mark(row.row, !isMain)}>
 										{isMain ? "Unset as main" : "Use as main"}
 									</button>

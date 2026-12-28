@@ -1,4 +1,16 @@
-import { bool, marked, method, obj, Server, Session, SessionId, str, WorkspaceId } from "@earendil-works/pi-roam/v1";
+import {
+	bool,
+	int,
+	marked,
+	method,
+	obj,
+	PersonId,
+	Server,
+	Session,
+	SessionId,
+	str,
+	WorkspaceId,
+} from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { ModelChoiceOrNull, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { HISTORY_LIMIT } from "./model.ts";
@@ -53,6 +65,24 @@ export const SeedConversation = deskPlugin.remote("seed-conversation", {
 	admission: obj({}),
 	state: {},
 	methods: { seed: method(obj({ text: history })) },
+});
+
+export const DreamHistory = deskPlugin.remote("dream-history", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: ({ session }) => Session({ session }),
+	admission: obj({}),
+	state: {},
+	methods: { read: method(obj({ main: str(), owner: PersonId, after: int({ min: 0 }) }), str()) },
+});
+
+export const CoordinatorTool = deskPlugin.remote("coordinator-tool", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	state: {},
+	methods: { invoke: method(obj({ conversation: str(), args: str({ max: 240000 }) }), str()) },
 });
 
 export const app = deskPlugin.app("desk");

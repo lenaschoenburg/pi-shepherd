@@ -1,3 +1,9 @@
+## [0.5.0]
+
+### Added
+
+- A host-pinned private conversation can now receive PR events without an open page, use the Shepherd tool and contribute completed owner exchanges to the scheduled project dream. The headless runner replaces, rather than supplements, that project's CLI runner.
+
 ## [0.4.1]
 
 ### Fixed

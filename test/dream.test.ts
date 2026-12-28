@@ -262,6 +262,29 @@ function liveSession(t: import("node:test").TestContext) {
 	return { root, file, append, message, prompts, options };
 }
 
+test("native coordinator advances only past completed, successfully harvested exchanges", async t => {
+	const { options, prompts } = liveSession(t);
+	const rows = [
+		{ position: 3, role: "user", content: "native request" },
+		{ position: 7, role: "assistant", content: "native answer", stopReason: "stop" },
+		{ position: 11, role: "user", content: "not yet finished" },
+	];
+	const offsets: number[] = [];
+	const coordinator = { session: "pinned", messages: async (after: number) => {
+		offsets.push(after);
+		return rows.filter(r => r.position > after);
+	} };
+	await assert.rejects(runDreamHarvest({ ...options, coordinator, synthesize: async () => { throw new Error("offline"); } }));
+	await runDreamHarvest({ ...options, coordinator });
+	assert.match(prompts[0]!, /roam:pinned[\s\S]+native answer/);
+	assert.doesNotMatch(prompts[0]!, /not yet finished/);
+	rows.push({ position: 19, role: "assistant", content: "now complete", stopReason: "stop" });
+	await runDreamHarvest({ ...options, coordinator });
+	assert.match(prompts[1]!, /not yet finished[\s\S]+now complete/);
+	assert.doesNotMatch(prompts[1]!, /native answer/);
+	assert.deepEqual(offsets, [0, 0, 7]);
+});
+
 test("live Pi: process only finished exchanges; keep unfinished and concurrently appended turns for later", async t => {
 	const { root, file, message, prompts, options } = liveSession(t);
 	message("a", "user", "first request");

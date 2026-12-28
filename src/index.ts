@@ -17,6 +17,7 @@
  */
 
 import path from "node:path";
+import { route } from "../roam/route.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -105,6 +106,7 @@ import {
 	runDreamHarvest,
 	tryAcquireDreamProposalLock,
 	type DreamConfig,
+	type IndexedMessage,
 	type DreamLockHandle,
 	type DreamProposalSummary,
 } from "./dream.ts";
@@ -184,7 +186,7 @@ function getReservation(ctx: ExtensionContext): IdleWakeReservation {
 	return next;
 }
 
-function isReservedByAnotherWake(ctx: ExtensionContext, now = Date.now()): boolean {
+function hasPendingWake(ctx: ExtensionContext, now = Date.now()): boolean {
 	const res = getReservation(ctx);
 	return res.sentAt !== undefined && now - res.sentAt < WAKE_PENDING_MS;
 }
@@ -310,7 +312,17 @@ const shepherdToolSchema = Type.Object({
 	),
 });
 
-export default function shepherdExtension(pi: ExtensionAPI) {
+export default function shepherdExtension(pi: ExtensionAPI, native?: {
+	session: string;
+	busy: () => boolean;
+	connected: () => boolean;
+	paused: () => boolean;
+	setPaused: (paused: boolean) => void;
+	messages: (after: number) => Promise<IndexedMessage[]>;
+}) {
+	// The service owns this project even when Roam is restarting or the operator paused wakes.
+	if (!native && route(path.join(getStoreDir(), "desk"))?.folder === resolveProjectRoot(process.cwd()).root) return;
+	const isReservedByAnotherWake = (ctx: ExtensionContext) => native?.busy() || hasPendingWake(ctx);
 	const exec: ExecFn = (cmd, args, opts) => pi.exec(cmd, args, opts);
 
 	let projectRoot = process.cwd();
@@ -857,6 +869,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		disarmIdleNapTimer();
 		if (armed) void scheduleIdleNapCheck(generation);
 		try {
+			native?.setPaused(!armed);
 			pi.appendEntry(MODE_ENTRY_TYPE, { armed });
 		} catch {
 			// Ignore if called before session is bound
@@ -1161,6 +1174,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			config: cfg,
 			force: options.force,
 			activeSessionFile,
+			coordinator: native,
 			resolveOwnerRoot: (cwd) => resolveProjectRoot(cwd).root,
 			signal: controller.signal,
 		})
@@ -1692,25 +1706,27 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		stopDesk?.();
 		fleet?.stop();
 		fleet = undefined;
-		if (ctx.mode === "tui") {
+		if (native || ctx.mode === "tui") {
 			const owns = () => generation === myGen && ownsProjectDispatch();
-			const chat = deskChat(ctx.sessionManager, () => {
+			const chat = native ? undefined : deskChat(ctx.sessionManager, () => {
 				if (napInFlight || compacting || preNapCompacting || catchingUp || dreamRunning || !ctx.isIdle() ||
 					ctx.hasPendingMessages() || isReservedByAnotherWake(ctx)) return "Agent busy";
 				if (ctx.ui.getEditorText().trim()) return "Unsent input in Pi";
 			});
-			stopDesk = serveDesk(deskDir, owns, async () => ({
+			stopDesk = serveDesk(deskDir, () => owns() || (!!native && generation === myGen && !armed), async () => ({
 				name: epicConfig?.label ?? pi.getSessionName() ?? path.basename(projectRoot),
 				folder: projectRoot,
 				fleet: fleet?.read(),
-				coordinator: chat.view(),
+				coordinator: chat?.view(),
+				native: native ? { session: native.session, state: !armed ? "paused" : native.connected() ? "connected" : "waiting" } : undefined,
 				armedProjects: new Set(preNapPeer?.listLiveSessions().filter(s => s.armed).map(s => s.projectRoot)).size,
 				cards: await Promise.all(decisionRows(store, flowController.getActiveFlowViews()).map(async row =>
 					deskCard(row, decisionHint(row), row.flow ? await flowController.deskMenu(row.flow.flowId) : undefined))),
 			}), async request => {
-				if (napInFlight || preNapCompacting) throw new Error("Preparing for sleep");
+				if (!owns() || napInFlight || preNapCompacting) throw new Error("Runner not available");
 				lastShepherdActivityMs = Date.now();
 				if (request.action === "send") {
+					if (!chat) throw new Error("Use the native conversation");
 					const message = chat.take(request);
 					disarmIdleNapTimer();
 					getReservation(ctx).sentAt = Date.now();
@@ -1720,11 +1736,18 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				}
 				syncSessionPresence();
 				await flowController.submitDeskAction(request, () => owns() && !napInFlight && !preNapCompacting);
-			}, () => ({ folder: projectRoot, text: chat.handoff() }));
-			if (stopDesk && pi.events) fleet = deskFleet(pi.events);
-			sidebar.mount(ctx);
+			}, chat ? () => ({ folder: projectRoot, text: chat.handoff() }) : undefined);
+			if (!native) {
+				if (stopDesk && pi.events) fleet = deskFleet(pi.events);
+				sidebar.mount(ctx);
+			}
 		}
-		void flowController.onSessionStart(ctx).then(() => {
+		void flowController.onSessionStart(ctx).then(async () => {
+			if (native && !native.paused()) {
+				await flowController.setRunnerArmed(ctx, true);
+				armed = true;
+				renderUI(ctx);
+			}
 			syncSessionPresence();
 			maybeTickDream(activeCtx);
 			void scheduleIdleNapCheck(myGen);

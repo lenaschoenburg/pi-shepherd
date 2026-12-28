@@ -25,9 +25,11 @@ import {
 	StartConversation,
 	sessions,
 } from "./contract.ts";
+import { coordinate } from "./coordinator.ts";
 import { dir, library, pulse, savedProjects } from "./local.ts";
 
 export default defineFacet((host) => {
+	coordinate(host);
 	serveMarks(host, [primary]);
 	serveSelections(host, [codingProjects, sessions, primarySessions, allMainThreads]);
 	host.serve(

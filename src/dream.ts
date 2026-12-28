@@ -107,7 +107,7 @@ export interface DreamRunResult {
 }
 
 interface TranscriptCandidate {
-	source: "atuin" | "pi-jsonl";
+	source: "atuin" | "pi-jsonl" | "roam";
 	key: string;
 	sessionId: string | null;
 	fingerprint: Record<string, unknown>;
@@ -644,7 +644,7 @@ interface TranscriptMessage {
 	customType?: string;
 }
 
-interface IndexedMessage extends TranscriptMessage {
+export interface IndexedMessage extends TranscriptMessage {
 	position: number;
 }
 
@@ -1144,6 +1144,7 @@ export async function runDreamHarvest(params: {
 	config: DreamConfig;
 	force?: boolean;
 	activeSessionFile?: string | null;
+	coordinator?: { session: string; messages: (after: number) => Promise<IndexedMessage[]> };
 	sessionsRoot?: string;
 	provenanceDir?: string;
 	resolveOwnerRoot?: (cwd: string) => string;
@@ -1205,6 +1206,19 @@ export async function runDreamHarvest(params: {
 			stage = "reading transcripts";
 			let digestChars = 0;
 			let errors = 0;
+			if (native && params.coordinator) {
+				const { session, messages } = params.coordinator;
+				const key = "roam:" + session;
+				const previous = params.force ? undefined : cursor.processed[key];
+				const item: TranscriptCandidate = { source: "roam", key, sessionId: session, fingerprint: {} };
+				const result = digestMessages(item, await messages(Number(previous?.through ?? 0)), previous, `=== SESSION ${key} ===`);
+				if (result.kind === "ok") {
+					digestChars += result.digest.digest.length;
+					digests.push(result.digest);
+					considered.push(item);
+				}
+				source += " + roam";
+			}
 			for (const item of items.reverse()) {
 				signal?.throwIfAborted();
 				const previous = params.force ? undefined : cursor.processed[item.key];

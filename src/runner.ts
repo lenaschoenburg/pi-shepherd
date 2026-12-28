@@ -1,0 +1,195 @@
+/** Host one Shepherd extension, without a terminal, CLI conversation, or second model loop. */
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import {
+	createAgentSession,
+	DefaultResourceLoader,
+	getAgentDir,
+	SessionManager,
+} from "@earendil-works/pi-coding-agent";
+import { Check } from "typebox/value";
+import { route } from "../roam/route.ts";
+import type { IndexedMessage } from "./dream.ts";
+import shepherd from "./index.ts";
+import { PreNapCompactPeer } from "./sentinel/pre-nap-compact.ts";
+import { getStoreDir, loadStore, resolveProjectRoot } from "./store.ts";
+
+const dir = join(getStoreDir(), "desk");
+const stat = lstatSync(dir);
+const pin = route(dir);
+if (
+	!stat.isDirectory() ||
+	stat.uid !== process.getuid?.() ||
+	stat.mode & 0o077 ||
+	!pin ||
+	pin.folder !== process.cwd() ||
+	resolveProjectRoot(process.cwd()).root !== pin.folder
+) {
+	throw new Error("Expected a private Shepherd desk and a pin for this project");
+}
+const peer = new PreNapCompactPeer({ baseDir: getStoreDir(), onCompactRequest: async () => ({ status: "busy" }) });
+if (peer.listLiveSessions().some((s) => s.armed && s.projectRoot === pin.folder))
+	throw new Error("Disarm the existing project runner first");
+const name = join(dir, pin.session);
+const paused = `${name}.paused`;
+const outbox = `${name}.pending`;
+const socket = `${name}.runner`;
+type Wake = { requestId: string; text: string; itemId?: number };
+const pending: Wake[] = existsSync(outbox) ? JSON.parse(readFileSync(outbox, "utf8")) : [];
+function save() {
+	writeFileSync(`${outbox}.tmp`, JSON.stringify(pending), { mode: 0o600 });
+	renameSync(`${outbox}.tmp`, outbox);
+}
+// Fetch the incremental text projection only during a harvest. No local transcript mirror.
+let history: { id: string; after: number; resolve: (messages: IndexedMessage[]) => void } | undefined;
+function messages(after: number): Promise<IndexedMessage[]> {
+	return new Promise((resolve, reject) => {
+		const timeout = setTimeout(() => {
+			history = undefined;
+			reject(new Error("Roam history unavailable"));
+		}, 60_000);
+		history = {
+			id: randomUUID(),
+			after,
+			resolve: (rows) => {
+				clearTimeout(timeout);
+				history = undefined;
+				resolve(rows);
+			},
+		};
+	});
+}
+let working = true;
+let stopped = false;
+let seen = 0;
+let executing = false;
+const connected = () => seen > 0 && Date.now() - seen < 20_000;
+const loader = new DefaultResourceLoader({
+	cwd: pin.folder,
+	agentDir: getAgentDir(),
+	noExtensions: true,
+	noSkills: true,
+	noPromptTemplates: true,
+	noThemes: true,
+	noContextFiles: true,
+	extensionFactories: [
+		(pi) =>
+			shepherd(
+				{
+					...pi,
+					sendMessage(message) {
+						if (typeof message.content !== "string") throw new Error("Expected a text wake");
+						const { itemId, flowId, eventId, filePath } = message.details as {
+							itemId?: number;
+							flowId?: string;
+							eventId?: string;
+							filePath?: string;
+						};
+						const key = JSON.stringify([pin.session, message.customType, itemId, flowId, eventId, filePath]);
+						const requestId = `shepherd:${createHash("sha256").update(key).digest("hex")}`;
+						if (!pending.some((w) => w.requestId === requestId)) {
+							pending.push({ requestId, text: message.content, itemId });
+							save();
+						}
+					},
+				},
+				{
+					session: pin.session,
+					messages,
+					connected,
+					busy: () => working || executing || !!pending.length || !connected(),
+					paused: () => existsSync(paused),
+					setPaused: (value) =>
+						value ? writeFileSync(paused, "", { mode: 0o600 }) : rmSync(paused, { force: true }),
+				},
+			),
+	],
+});
+await loader.reload();
+const { session } = await createAgentSession({
+	resourceLoader: loader,
+	sessionManager: SessionManager.inMemory(),
+	noTools: "builtin",
+});
+const runner = session.extensionRunner;
+const tool = runner.getAllRegisteredTools().find((t) => t.definition.name === "shepherd")?.definition;
+if (!tool) throw new Error("Shepherd was not loaded");
+writeFileSync(`${name}.schema`, JSON.stringify(tool.parameters), { mode: 0o600 });
+await session.bindExtensions({ onError: (error) => console.error(error.error) });
+
+// Only the local Roam server calls this socket. Dashboard requests have their own narrow /act protocol.
+const server = createServer(async (req, res) => {
+	try {
+		if (req.method !== "POST") throw new Error();
+		let data = "";
+		req.setEncoding("utf8");
+		for await (const chunk of req) {
+			data += chunk;
+			if (data.length > (req.url === "/history" ? 2_000_000 : 256_000)) throw new Error();
+		}
+		const input = JSON.parse(data);
+		if (JSON.stringify(input.pin) !== JSON.stringify(pin) || JSON.stringify(route(dir)) !== JSON.stringify(pin))
+			throw new Error();
+		if (req.url === "/history" && history && input.id === history.id && Array.isArray(input.rows)) {
+			history.resolve(input.rows);
+			return res.end("ok");
+		}
+		if (req.url === "/tick" && typeof input.busy === "boolean") {
+			seen = Date.now();
+			const accepted = !!input.ack && pending[0]?.requestId === input.ack;
+			if (accepted) {
+				pending.shift();
+				save();
+				console.info("Roam accepted wake", input.ack);
+			}
+			const busy = input.busy || accepted;
+			const aborted = input.stopped === true && !stopped;
+			stopped = input.stopped === true;
+			if (busy !== working || aborted) {
+				working = busy;
+				await runner.emit(busy && !aborted ? { type: "agent_start" } : { type: "agent_settled", aborted });
+			}
+			if (history) return res.end(JSON.stringify({ history }));
+			const next = pending[0];
+			if (next?.itemId && !loadStore(pin.folder).items.some((i) => i.id === next.itemId && i.status === "open")) {
+				pending.shift();
+				save();
+				return res.end("null");
+			}
+			return res.end(JSON.stringify(!busy && !stopped && !executing && !existsSync(paused) ? (next ?? null) : null));
+		}
+		if (req.url !== "/tool" || executing || !Check(tool.parameters, input.args)) throw new Error();
+		executing = true;
+		try {
+			if (input.args.action === "reply" && (input.args.decision === "approve" || input.args.decision === "reply")) {
+				throw new Error("Confirm public actions in the Shepherd panel");
+			}
+			const id = randomUUID();
+			const result = await tool.execute(
+				id,
+				input.args,
+				undefined,
+				undefined,
+				runner.createToolContext(id, undefined),
+			);
+			console.info("Coordinator tool:", input.args.action);
+			res.end(JSON.stringify({ output: result.content }));
+		} catch (err) {
+			res.end(JSON.stringify({ isError: true, output: [{ type: "text", text: String(err) }] }));
+		} finally {
+			executing = false;
+		}
+	} catch {
+		res.writeHead(409).end();
+	}
+});
+rmSync(socket, { force: true });
+server.listen(socket, () => console.info("Shepherd runner ready"));
+process.once("SIGTERM", async () => {
+	await new Promise<void>((resolve) => server.close(() => resolve()));
+	await runner.emit({ type: "session_shutdown", reason: "quit" });
+	session.dispose();
+	process.exit(0);
+});

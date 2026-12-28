@@ -54,6 +54,7 @@ export interface Project {
 	folder?: string;
 	armedProjects?: number;
 	coordinator?: Coordinator;
+	native?: { session: string; state: "connected" | "waiting" | "paused" };
 	cards: Card[];
 }
 export interface Board {
