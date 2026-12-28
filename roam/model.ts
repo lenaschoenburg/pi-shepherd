@@ -1,3 +1,6 @@
+// Shared by the CLI exporter and the Roam preview, editor and worker.
+export const HISTORY_LIMIT = 128_000;
+
 // The only Shepherd data sent to the page. Never serialize a watch store, ledger or transcript.
 export interface Card {
 	id: string;

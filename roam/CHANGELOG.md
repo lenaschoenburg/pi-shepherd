@@ -1,3 +1,9 @@
+## [0.4.1]
+
+### Fixed
+
+- Preserve long CLI summaries when Pi also projects a system message. Show recent PR outcomes alongside completed exchanges in the manual import preview.
+
 ## [0.4.0]
 
 ### Added

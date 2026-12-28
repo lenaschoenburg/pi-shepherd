@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { handoffText, recentExchanges } from "../src/desk-chat.ts";
 import shepherdExtension from "../src/index.ts";
 import { call, snapshot } from "../roam/bridge.ts";
 import { resolveStoragePaths } from "../src/flow/config.ts";
@@ -50,6 +52,18 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 }
 
 const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+
+test("the Roam import preserves Pi's long recap after a system message without importing the system prompt or file inventories", () => {
+	const manager = SessionManager.inMemory();
+	manager.appendMessage({role: "system", content: "Private instructions", timestamp: Date.now()});
+	manager.appendCompaction("Old recap", null, 5000);
+	const narrative = `## Goal\nCoalesce Raft flushes\n${"benchmark results\n".repeat(3000)}## Key Decisions\nKeep the durability guarantee.\n## Next Steps\nReview #74010.`;
+	manager.appendCompaction(`${narrative}\n\n<read-files>\nprivate.log\n</read-files>\n\n<modified-files>\nscratch.md\n</modified-files>`, null, 60000);
+	const {entries} = manager.buildSessionProjection();
+	assert.deepEqual(entries[0]!.messages.map(m => m.role), ["system", "compactionSummary"]);
+	assert.equal(handoffText(entries), `Earlier CLI summary:\n${narrative}`);
+	assert.deepEqual(recentExchanges(entries), []);
+});
 
 test("the Roam composer wakes only the intended idle session and respects terminal input and pending wakes", async t => {
 	const pi = session(t, async () => ok(""), true);

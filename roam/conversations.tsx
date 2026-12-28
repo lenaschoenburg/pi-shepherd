@@ -242,9 +242,10 @@ function Start({
 				<>
 					<h2>Review imported history</h2>
 					<p>
-						Only the text below will be saved. The preview uses the active context’s summary and recent completed
-						exchanges, not the full transcript or tool logs. Remove sensitive details before continuing. This
-						material becomes model context on your next send.
+						Only the text below will be saved. A CLI preview includes the latest compaction summary when
+						available, completed exchanges and recent Shepherd PR outcomes. It omits file inventories, raw
+						triggers and tool logs. Remove sensitive details before continuing. The next message sends this
+						context to the model.
 					</p>
 					<textarea
 						className={styles.importText}

@@ -1,6 +1,7 @@
 import { bool, marked, method, obj, Server, Session, SessionId, str, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { ModelChoiceOrNull, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { HISTORY_LIMIT } from "./model.ts";
 import { deskPlugin } from "./plugin.ts";
 
 export const projectView = deskPlugin.view("project");
@@ -29,7 +30,7 @@ export const primarySessions = deskPlugin.selection("primary-sessions", {
 	sort: [{ by: "madeAt", dir: "asc" }],
 });
 export const historyEntry = deskPlugin.entry<string>("cli-history");
-export const HISTORY_LIMIT = 48000;
+export { HISTORY_LIMIT };
 const history = str({ max: HISTORY_LIMIT });
 export const StartConversation = deskPlugin.remote("start-conversation", {
 	version: 1,

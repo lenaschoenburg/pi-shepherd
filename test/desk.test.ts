@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { call, snapshot } from "../roam/bridge.ts";
-import type { DeskRequest } from "../roam/model.ts";
+import { HISTORY_LIMIT, type DeskRequest } from "../roam/model.ts";
 import { deskActivity, deskCard, deskGate, deskSelection, serveDesk } from "../src/desk.ts";
 import { deskChat, handoffText, recentExchanges } from "../src/desk-chat.ts";
 import { deskFleet } from "../src/desk-fleet.ts";
@@ -95,8 +95,19 @@ test("manual import keeps projected questions, final answers and the recap separ
 	] as unknown as Parameters<typeof handoffText>[0];
 	assert.deepEqual(recentExchanges(entries), []);
 	assert.equal(handoffText(entries), "Earlier CLI summary:\nEarlier decisions\n\nUser: Edited question\n\nAssistant: Answer one\n\nUser: Question two\n\nAssistant: Answer two");
-	const large = [turn("user", "older"), answer("a".repeat(50000)), ...entries.slice(7)] as unknown as typeof entries;
-	assert.equal(handoffText(large), "[1 earlier exchanges omitted]\n\nUser: Question two\n\nAssistant: Answer two");
+	const large = [turn("user", "older"), answer("a".repeat(HISTORY_LIMIT)), ...entries.slice(7)] as unknown as typeof entries;
+	assert.equal(handoffText(large), "[Omitted exchanges or updates: 1]\n\nUser: Question two\n\nAssistant: Answer two");
+	const oversized = handoffText([{sourceEntry:{type:"compaction"}, messages:[{role:"compactionSummary", summary:`Goals${"a".repeat(HISTORY_LIMIT)}Key decisions`}]}, ...entries.slice(7)] as unknown as typeof entries);
+	assert.ok(oversized.length <= HISTORY_LIMIT);
+	assert.match(oversized, /Goals.*Middle of CLI summary omitted.*Key decisions.*Question two.*Answer two/s);
+
+	const wake = { sourceEntry: {type:"custom_message", customType:"shepherd", display:true, details:{prNumber:12}},
+		messages: [{role:"custom", content:"private wake payload"}] };
+	const activity = [wake,turn("toolResult", "raw output"),answer("Fixed CI"),
+		{...wake,sourceEntry:{...wake.sourceEntry,display:false}},answer("hidden"),
+		{...wake,sourceEntry:{...wake.sourceEntry,customType:"intercom_message"}},answer("unrelated"),wake] as unknown as typeof entries;
+	assert.equal(handoffText(activity), "Shepherd update · PR #12:\nFixed CI");
+	assert.deepEqual(recentExchanges(activity), []);
 });
 
 test("the desk fetches only display metadata on fleet changes, coalesces events and unsubscribes on reload", () => {
