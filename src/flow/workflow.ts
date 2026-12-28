@@ -1358,11 +1358,11 @@ export function createPRDeliveryTask(params: {
 					const refreshed = parseRefreshDescriptionVerdict(answerText);
 					const headSha = await gateway.getHeadSha(task.input.worktree).catch(() => cp.watermark.lastSha ?? "");
 					let updatedDesc = cp.prDescription;
-					let descNote = "";
+					if (headSha !== cp.watermark.lastSha) throw new Error("PR head changed during description refresh");
 					if (refreshed.status === "UPDATED" && cp.prNumber !== undefined) {
 						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
 						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "bot_review_loop")) return;
-						if (current.headRefOid !== cp.watermark.lastSha || headSha !== current.headRefOid) throw new Error("PR head changed during description refresh");
+						if (current.headRefOid !== cp.watermark.lastSha) throw new Error("PR head changed during description refresh");
 						const noIssueLine = task.input.issueNumber ? undefined : detectNoIssueOptOutLine(task.input.worktree);
 						const fullBody = composePrBody(
 							refreshed.description,
@@ -1373,37 +1373,18 @@ export function createPRDeliveryTask(params: {
 						);
 						await gateway.updatePrBody(task.input.repo, cp.prNumber, fullBody);
 						updatedDesc = refreshed.description;
-						descNote = " (PR description refreshed)";
 					}
-					const effInput = effectiveInput(task.input, cp);
-					const diffStat = cp.lastDiffStat ?? (await gateway.getDiffStat(task.input.worktree, effInput.baseBranch));
-					await parkForAttention(
-						task.id,
-						effInput,
-						{
+					// New checks or feedback can arrive while the description is being
+					// reviewed. Reuse the normal Ready decision, including for UNCHANGED.
+					await runtime.commit(() => ({
+						status: "running",
+						checkpoint: stripUndefined<PRDeliveryCheckpoint>({
 							...baseNext,
+							phase: "bot_review_loop",
 							prDescription: updatedDesc,
-							...(headSha ? { describedSha: headSha } : {}),
-							lastDiffStat: diffStat,
-						},
-						runtime,
-						context,
-						{
-							targetPhase: "awaiting_ready_ack",
-							kind: "ready_for_human_gate",
-							statusLine: `Draft PR #${cp.prNumber ?? "?"} clean${descNote} — awaiting your Ready-for-Review gate`,
-							summary: `Draft PR #${cp.prNumber ?? "?"} (${cp.prUrl ?? ""}) is green${descNote}.`,
-							notificationText: [
-								`[shepherd:${task.input.flowId}] Draft PR #${cp.prNumber ?? "?"} is ready for your Ready-for-Human-Review gate${descNote}!`,
-								`URL: ${cp.prUrl ?? ""}`,
-								`Branch: ${task.input.branch} -> ${effInput.baseBranch}`,
-								`Diff stat:\n${diffStat}`,
-								"",
-								`Approve to mark Ready & assign reviewers: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "approve", reviewers: ["..."] })`,
-								`Or request tweaks first: shepherd({ action: "reply", flowId: "${task.input.flowId}", decision: "revise", message: "..." })`,
-							].join("\n"),
-						},
-					);
+							describedSha: headSha,
+						}),
+					}), context);
 					return;
 				}
 
@@ -1735,7 +1716,7 @@ export function createPRDeliveryTask(params: {
 					const diffStat = await gateway.getDiffStat(task.input.worktree, effInput.baseBranch);
 					const localSha = await gateway.getHeadSha(task.input.worktree).catch(() => snapshot.headRefOid);
 					const currentSha = localSha || snapshot.headRefOid;
-					if (task.input.native && currentSha !== snapshot.headRefOid) {
+					if ((task.input.native || cp.describedSha) && currentSha !== snapshot.headRefOid) {
 						return parkFailure(task, { ...activeCp, watermark: wm }, runtime, context, "bot_review_loop",
 							"Local HEAD differs from the checked PR revision; inspect before retrying");
 					}

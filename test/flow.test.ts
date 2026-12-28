@@ -1202,7 +1202,7 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 		}
 	});
 
-	it("runs one native PR session across restart, rejects stale reports, and gates publication", async () => {
+	for (const verdict of ["UPDATED", "UNCHANGED"]) it(`runs one native PR session across restart and rechecks CI after description verdict ${verdict}`, async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-session-"));
 		const db = path.join(dir, "flow.sqlite");
 		const native = { coordinator: "project", session: "child", workspace: "workspace", main: "1" };
@@ -1225,7 +1225,8 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 					issueComments: [{ id: "nit", databaseId: 51, author: "reviewer", actorKind: "human", body: "Fix spelling", createdAt: "" }],
 				});
 				if (!pushes || ++polls === 1) return baseSnapshot(); // pre-push green still visible
-				if (polls === 2) return baseSnapshot({ headRefOid: head, checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] });
+				// The revision initially goes green, then another job starts during description review.
+				if (polls === 2 || polls === 4) return baseSnapshot({ headRefOid: head, checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] });
 				return baseSnapshot({ headRefOid: head });
 			},
 			async updatePrBody() { refreshed++; },
@@ -1307,9 +1308,10 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			const refresh = await wait("describe_ready");
 			assert.equal(pushes, 1);
 			assert.ok(polls >= 3, "Do not refresh from the previous green checks");
-			await complete(refresh, "PR_DESCRIPTION_STATUS: UPDATED\n\nNew title and changes.");
+			await complete(refresh, verdict === "UPDATED" ? "PR_DESCRIPTION_STATUS: UPDATED\n\nNew title and changes." : "PR_DESCRIPTION_STATUS: UNCHANGED");
 			await waitForCondition(async () => (await flow()).phase === "awaiting_ready_ack");
-			assert.equal(refreshed, 1);
+			assert.ok(polls >= 5, "A description verdict alone cannot authorize a Ready prompt");
+			assert.equal(refreshed, verdict === "UPDATED" ? 1 : 0);
 			const revised = (await engine.inspectMenu(await flow()))!;
 			assert.equal(revised.headSha, head);
 			assert.equal(ready, 0);
