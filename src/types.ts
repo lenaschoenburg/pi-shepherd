@@ -118,6 +118,7 @@ export interface EtaEstimate {
 }
 
 export interface DurationStat {
+	recentMs?: number[];
 	emaMs: number;
 	highMs: number;
 	samples: number;

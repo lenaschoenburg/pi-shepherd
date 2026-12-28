@@ -138,8 +138,9 @@ function updateDurationStat(
 ): void {
 	if (!key || !Number.isFinite(sampleMs) || sampleMs < minMs || sampleMs > maxMs) return;
 	const prev = map[key];
+	const recentMs = [...(prev?.recentMs ?? []).slice(-7), sampleMs];
 	if (!prev || prev.samples <= 0) {
-		map[key] = { emaMs: sampleMs, highMs: sampleMs, samples: 1, updatedAt: now };
+		map[key] = { recentMs, emaMs: sampleMs, highMs: sampleMs, samples: 1, updatedAt: now };
 		return;
 	}
 	// Exact running average for first 4 samples for fast cold-start convergence, then EMA (alpha=0.25)
@@ -151,6 +152,7 @@ function updateDurationStat(
 	// Decaying high-water mark so overrun tail estimates stay grounded without locking onto one outlier
 	const highMs = Math.max(prev.highMs * 0.92, sampleMs);
 	map[key] = {
+		recentMs,
 		emaMs: Math.round(emaMs),
 		highMs: Math.round(highMs),
 		samples: nextSamples,
@@ -529,6 +531,15 @@ function lookupWorkflowDuration(stats: CiTimingStats, workflowName: string, scop
 	return stats.workflows[workflowName];
 }
 
+function recentDurations(stat?: DurationStat): string {
+	const samples = stat?.recentMs;
+	if (!samples || samples.length < 3) return "";
+	const minutes = (ms: number) => ms < 60_000 ? "<1m" : `${Math.round(ms / 60_000)}m`;
+	const low = minutes(Math.min(...samples));
+	const high = minutes(Math.max(...samples));
+	return low === high ? "" : ` (last ${samples.length} durations: ${low}–${high})`;
+}
+
 function estimateOverrunTailMs(expectedMs: number, highMs: number, elapsedMs: number): number {
 	const baseTail = Math.max(60_000, Math.min(Math.max(highMs - expectedMs, expectedMs * 0.2), expectedMs * 0.35));
 	const overrunMs = Math.max(0, elapsedMs - expectedMs);
@@ -615,6 +626,7 @@ export function estimateCiEta(
 	let waitingForRunner = false;
 	let observed = false;
 	let unknownSuite = false;
+	let bottleneckStat: DurationStat | undefined;
 	const pendingWorkflows = new Set<string>();
 
 	for (const c of pending) {
@@ -660,6 +672,7 @@ export function estimateCiEta(
 			bottleneck = c.workflowName ? `${c.workflowName} / ${c.name}` : c.name;
 			waitingForRunner = isQueued;
 			observed = dur.observed;
+			bottleneckStat = stats.jobs[jobKey];
 		}
 	}
 
@@ -686,10 +699,12 @@ export function estimateCiEta(
 			maxRemainingMs = wfRemainingMs;
 			bottleneck = scope === "mq" ? `${wfKey} merge_group` : `${wfKey} workflow`;
 			observed = true;
+			bottleneckStat = wfStat;
 			waitingForRunner = wfPending.length > 0 && wfPending.every(isCheckQueued);
 		}
 	}
 
+	if (bottleneck && scope === "pr" && !unknownSuite) bottleneck += recentDurations(bottleneckStat);
 	const scale = options.applyCalibration !== false && scope === "pr" ? calibrationScale(stats, "ci") : 1;
 	return {
 		etaAt: now + Math.max(15_000, Math.round(maxRemainingMs * scale)),

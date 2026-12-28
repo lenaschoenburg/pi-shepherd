@@ -555,6 +555,26 @@ describe("ci-eta — empirical CI & merge queue ETA estimator", () => {
 		startedAt: iso(T0, 10), completedAt: iso(T0, 610) };
 	const duration = (minutes: number) => ({ emaMs: minutes * 60_000, highMs: minutes * 60_000, samples: 5, updatedAt: T0 });
 
+	it("labels recent full durations separately from remaining time and ages out outliers", () => {
+		const stats = createEmptyCiTimingStats();
+		const running = { ...queued, status: "IN_PROGRESS", startedAt: iso(T0, 0), runCreatedAt: undefined };
+		const eta = () => estimateCiEta(stats, "live", [running], { now: T0 + 60_000 })!;
+		for (let i = 0; i < 9; i++) {
+			const minutes = i === 0 ? 26 : 2;
+			const check = { ...passed, startedAt: iso(T0, 0), completedAt: iso(T0, minutes * 60) };
+			recordCheckObservations(stats, String(i), [check], T0);
+			recordCheckObservations(stats, String(i), [check], T0);
+			if (i === 1) assert.equal(eta().bottleneck, "Build / Tests");
+			if (i === 2) {
+				assert.equal(eta().bottleneck, "Build / Tests (last 3 durations: 2m–26m)");
+				assert.equal(formatEta(eta(), T0 + 60_000), "~9m");
+				const suite = { ...queued, name: "(workflow queued)" };
+				assert.equal(estimateCiEta(stats, "live", [suite], { now: T0 })!.bottleneck, "build workflow (last 3 durations: 2m–26m)");
+			}
+		}
+		assert.equal(eta().bottleneck, "Build / Tests");
+	});
+
 	it("applies stacked prefix ignores to timing, PR and speculative peer learning alike", () => {
 		const stats = createEmptyCiTimingStats();
 		const ignored = { ...queued, name: "Optional / scan" };
