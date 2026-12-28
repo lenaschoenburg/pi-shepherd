@@ -17,7 +17,7 @@
  */
 
 import path from "node:path";
-import { route } from "../roam/route.ts";
+import { pins } from "../roam/route.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -314,6 +314,7 @@ const shepherdToolSchema = Type.Object({
 
 export default function shepherdExtension(pi: ExtensionAPI, native?: {
 	session: string;
+	name?: string;
 	busy: () => boolean;
 	connected: () => boolean;
 	paused: () => boolean;
@@ -321,7 +322,7 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 	messages: (after: number) => Promise<IndexedMessage[]>;
 }) {
 	// The service owns this project even when Roam is restarting or the operator paused wakes.
-	if (!native && route(path.join(getStoreDir(), "desk"))?.folder === resolveProjectRoot(process.cwd()).root) return;
+	if (!native && pins(path.join(getStoreDir(), "desk")).reserved.has(resolveProjectRoot(process.cwd()).root)) return;
 	const isReservedByAnotherWake = (ctx: ExtensionContext) => native?.busy() || hasPendingWake(ctx);
 	const exec: ExecFn = (cmd, args, opts) => pi.exec(cmd, args, opts);
 
@@ -1714,7 +1715,7 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 				if (ctx.ui.getEditorText().trim()) return "Unsent input in Pi";
 			});
 			stopDesk = serveDesk(deskDir, () => owns() || (!!native && generation === myGen && !armed), async () => ({
-				name: epicConfig?.label ?? pi.getSessionName() ?? path.basename(projectRoot),
+				name: epicConfig?.label ?? native?.name ?? pi.getSessionName() ?? path.basename(projectRoot),
 				folder: projectRoot,
 				fleet: fleet?.read(),
 				coordinator: chat?.view(),

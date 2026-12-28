@@ -1,3 +1,9 @@
+## [0.6.0]
+
+### Added
+
+- Run multiple private project coordinators on the same host with independent wake delivery, tools, and dream history. Existing single-project pins continue to work.
+
 ## [0.5.0]
 
 ### Added

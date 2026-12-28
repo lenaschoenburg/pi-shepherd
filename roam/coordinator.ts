@@ -24,7 +24,7 @@ import { AgentKind, SessionControl, SessionWorkspace } from "@earendil-works/pi-
 import { CoordinatorTool, DreamHistory } from "./contract.ts";
 import { dir, pulse } from "./local.ts";
 import { deskPlugin } from "./plugin.ts";
-import { type Route, route } from "./route.ts";
+import { forSession, pins, type Route } from "./route.ts";
 
 function call(pin: Route, path: "/tick" | "/tool" | "/history", body: object) {
 	return new Promise<string>((resolve, reject) => {
@@ -120,13 +120,8 @@ export function coordinate(host: FacetHost<PiRoamPrincipal>) {
 			return {
 				invoke: async ({ args, conversation }, ctx) =>
 					runtime.value.host.root(async (root) => {
-						const pin = route(dir);
-						if (
-							!pin ||
-							principal.kind !== "worker" ||
-							principal.session !== pin.session ||
-							(await target(pin, root)).main !== conversation
-						)
+						const pin = principal.kind === "worker" && forSession(dir, principal.session);
+						if (!pin || (await target(pin, root)).main !== conversation)
 							throw new Error("Not the project coordinator");
 						return call(pin, "/tool", { args: JSON.parse(args) });
 					}, ctx),
@@ -135,7 +130,7 @@ export function coordinate(host: FacetHost<PiRoamPrincipal>) {
 		{
 			admit: (_params, principal) =>
 				constant(
-					principal.kind === "worker" && principal.session === route(dir)?.session
+					principal.kind === "worker" && forSession(dir, principal.session)
 						? allow({})
 						: deny("Only the pinned worker"),
 				),
@@ -146,58 +141,70 @@ export function coordinate(host: FacetHost<PiRoamPrincipal>) {
 	contribute(host, deskPlugin.id("coordinator"), (self) => {
 		const runtime = self.registry(ServerRuntime);
 		self.onLive(async (ctx) => {
-			let timer: ReturnType<typeof setTimeout>;
-			let ack: string | undefined;
-			let warning = "";
-			const tick = async () => {
+			// Keep acknowledgements and in-flight requests separate. A blocked worker must
+			// neither acknowledge another project's wake nor hold up its heartbeat.
+			const states = new Map<string, { pending: boolean; ack?: string; warning?: string }>();
+			const tick = async (pin: Route) => {
+				const key = JSON.stringify(pin);
+				const state = states.get(key) ?? { pending: false };
+				if (state.pending) return;
+				state.pending = true;
+				states.set(key, state);
 				try {
-					const pin = route(dir);
-					if (pin)
-						await runtime.value.host.root(async (root) => {
-							const { session, main, owner, stopped, busy } = await target(pin, root);
-							const next = JSON.parse(await call(pin, "/tick", { busy, ack, stopped }));
-							ack = undefined;
-							if (!next) return;
-							if (next.history) {
-								const { id, after } = next.history;
-								const history = await root.get(DreamHistory, { session });
-								const rows = JSON.parse(await history.read({ owner, main, after }, root));
-								if ((await target(pin, root)).main !== main) throw new Error("Coordinator changed");
-								await call(pin, "/history", { id, rows });
-								return;
-							}
-							const control = await root.get(SessionControl, { session });
-							const live = await target(pin, root);
-							if (
-								live.main !== main ||
-								live.busy ||
-								live.stopped ||
-								JSON.stringify(route(dir)) !== JSON.stringify(pin)
-							)
-								return;
-							await pulse();
-							await control.send(
-								{
-									conversation: main,
-									author: { kind: "plugin", plugin: deskPlugin.name, name: "Shepherd" },
-									text: next.text,
-									requestId: next.requestId,
-									whenBusy: "followUp",
-								},
-								root,
-							);
-							ack = next.requestId;
-						}, ctx);
-					warning = "";
+					await runtime.value.host.root(async (root) => {
+						const { session, main, owner, stopped, busy } = await target(pin, root);
+						const next = JSON.parse(await call(pin, "/tick", { busy, ack: state.ack, stopped }));
+						state.ack = undefined;
+						if (!next) return;
+						if (next.history) {
+							const { id, after } = next.history;
+							const history = await root.get(DreamHistory, { session });
+							const rows = JSON.parse(await history.read({ owner, main, after }, root));
+							if ((await target(pin, root)).main !== main) throw new Error("Coordinator changed");
+							await call(pin, "/history", { id, rows });
+							return;
+						}
+						const control = await root.get(SessionControl, { session });
+						const live = await target(pin, root);
+						if (
+							live.main !== main ||
+							live.busy ||
+							live.stopped ||
+							JSON.stringify(forSession(dir, session)) !== key
+						)
+							return;
+						await pulse();
+						await control.send(
+							{
+								conversation: main,
+								author: { kind: "plugin", plugin: deskPlugin.name, name: "Shepherd" },
+								text: next.text,
+								requestId: next.requestId,
+								whenBusy: "followUp",
+							},
+							root,
+						);
+						state.ack = next.requestId;
+					}, ctx);
+					state.warning = undefined;
 				} catch (err) {
 					const reason = String(err).slice(0, 160);
-					if (reason !== warning) console.warn("Shepherd coordinator:", reason);
-					warning = reason;
+					if (reason !== state.warning) console.warn("Shepherd coordinator:", pin.session, reason);
+					state.warning = reason;
+				} finally {
+					state.pending = false;
 				}
-				if (!ctx.abortSignal?.aborted) timer = setTimeout(tick, 3500);
 			};
-			void tick();
-			await untilAborted(ctx).finally(() => clearTimeout(timer));
+			const refresh = () => {
+				try {
+					for (const pin of pins(dir).routes.values()) void tick(pin);
+				} catch {
+					// A temporarily inaccessible host directory is not permission to reuse old routes.
+				}
+			};
+			refresh();
+			const timer = setInterval(refresh, 3500);
+			await untilAborted(ctx).finally(() => clearInterval(timer));
 		});
 	});
 }

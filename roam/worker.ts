@@ -23,7 +23,7 @@ import { defineTool, HarnessPlugins, SessionHarness, SessionSettings } from "@ea
 import { CoordinatorTool, DreamHistory, historyEntry, SeedConversation } from "./contract.ts";
 import { dir, pulse } from "./local.ts";
 import { deskPlugin } from "./plugin.ts";
-import { route } from "./route.ts";
+import { forSession } from "./route.ts";
 
 export async function seedHistory(conversation: Conversation, text: string, ctx: Context) {
 	// A passive write places reference material, not a prompt to run. Never replay historical tool calls.
@@ -104,7 +104,7 @@ export default defineFacet((host) => {
 						!current?.known ||
 						current.ended ||
 						main !== current.main ||
-						route(dir)?.session !== session
+						forSession(dir, session)?.main !== main
 					)
 						throw new Error("Coordinator changed");
 					const conversation = await open.durable.conversation(conversationId(current.main), ctx);
@@ -141,8 +141,7 @@ export default defineFacet((host) => {
 	);
 	contribute(host, deskPlugin.id("tools"), (self) => {
 		const session = self.registry(WorkerRuntime).value.session;
-		const pin = route(dir);
-		if (session !== pin?.session) return;
+		if (!forSession(dir, session)) return;
 		const parameters = JSON.parse(readFileSync(join(dir, `${session}.schema`), "utf8"));
 		self.contribute(HarnessPlugins, [
 			defineExtension({

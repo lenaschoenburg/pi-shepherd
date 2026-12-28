@@ -10,7 +10,7 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { Check } from "typebox/value";
-import { route } from "../roam/route.ts";
+import { pins } from "../roam/route.ts";
 import type { IndexedMessage } from "./dream.ts";
 import shepherd from "./index.ts";
 import { PreNapCompactPeer } from "./sentinel/pre-nap-compact.ts";
@@ -18,7 +18,9 @@ import { getStoreDir, loadStore, resolveProjectRoot } from "./store.ts";
 
 const dir = join(getStoreDir(), "desk");
 const stat = lstatSync(dir);
-const pin = route(dir);
+const instance = process.argv[2] ?? "";
+const pin = pins(dir).routes.get(instance);
+if (instance && pin) process.chdir(pin.folder);
 if (
 	!stat.isDirectory() ||
 	stat.uid !== process.getuid?.() ||
@@ -97,6 +99,7 @@ const loader = new DefaultResourceLoader({
 				},
 				{
 					session: pin.session,
+					name: instance || undefined,
 					messages,
 					connected,
 					busy: () => working || executing || !!pending.length || !connected(),
@@ -130,7 +133,7 @@ const server = createServer(async (req, res) => {
 			if (data.length > (req.url === "/history" ? 2_000_000 : 256_000)) throw new Error();
 		}
 		const input = JSON.parse(data);
-		if (JSON.stringify(input.pin) !== JSON.stringify(pin) || JSON.stringify(route(dir)) !== JSON.stringify(pin))
+		if (JSON.stringify(input.pin) !== JSON.stringify(pin) || JSON.stringify(pins(dir).routes.get(instance)) !== JSON.stringify(pin))
 			throw new Error();
 		if (req.url === "/history" && history && input.id === history.id && Array.isArray(input.rows)) {
 			history.resolve(input.rows);
