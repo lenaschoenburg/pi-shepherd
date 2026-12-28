@@ -7,10 +7,8 @@ import {
 	contribute,
 	deny,
 	type FacetHost,
-	NO_THING,
 	type PiRoamPrincipal,
 	type SessionId,
-	ShareList,
 	until,
 	untilAborted,
 	Workspace,
@@ -71,7 +69,8 @@ export function activeAgents(rows: readonly ConversationInfo[], main: string) {
 	return { entries, omitted: active.length - entries.length };
 }
 
-// Re-read Roam's live ownership and location on both paths. A personal Main mark never grants authority.
+// Roam controls visibility and who can speak to the agent. The host pin, not
+// a private flag or a personal Main mark, binds automation to an exact session.
 async function target(pin: Route, root: Ctx<PiRoamPrincipal>) {
 	const session = pin.session as SessionId;
 	const workspace = pin.workspace as WorkspaceId;
@@ -80,13 +79,11 @@ async function target(pin: Route, root: Ctx<PiRoamPrincipal>) {
 	if (
 		!project.present ||
 		project.kind !== Project.name ||
-		!project.private ||
 		!child.present ||
 		child.kind !== SessionWorkspace.name ||
-		child.parent !== workspace ||
-		!child.private
+		child.parent !== workspace
 	)
-		throw new Error("Not a private project session");
+		throw new Error("Not a direct project session");
 	const defaults = (await nearestDefaults(workspace, root)).location;
 	const machine = (await root.get(OneThing, { kind: ThisDevice.name })).thing.value;
 	if (defaults?.kind !== "folder" || defaults.location.machine !== machine || defaults.location.folder !== pin.folder)
@@ -95,20 +92,6 @@ async function target(pin: Route, root: Ctx<PiRoamPrincipal>) {
 	const answer = await until(access.answer, (v) => v !== undefined, root);
 	if (!answer) throw new Error("No session access");
 	const owner = await (await root.get(Things, {})).owner({}, root);
-	for (const thing of [NO_THING, answer.agentThing] as const) {
-		const share = await root.get(ShareList, { workspace: session, thing });
-		const list = await until(share.list, () => true, root);
-		if (
-			list.rows.some(
-				({ party }) =>
-					!(
-						(party.kind === "person" && party.person === owner) ||
-						(party.kind === "agent" && party.session === session)
-					),
-			)
-		)
-			throw new Error("Shared coordinator");
-	}
 	const agent = await root.get(AgentKind.contract, { workspace: session, thing: answer.agentThing });
 	const main = await until(agent.main, (v) => v !== undefined, root);
 	const rows = (await until(agent.conversations, (v) => v !== undefined, root)).rows;

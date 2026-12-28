@@ -3,6 +3,7 @@ import { CodingApp, Project, ProjectView } from "@earendil-works/pi-roam/v1/codi
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import {
 	homePath,
+	PrivateChoice,
 	type RouteShape,
 	useAction,
 	useHeld,
@@ -87,6 +88,7 @@ function ProjectLink({
 
 export function Directory({ board, chat }: { board: Board; chat: (session: string) => void }) {
 	const root = useWorkspace(PI_WORKSPACE, ROOT);
+	const [isPrivate, setPrivate] = useState(false);
 	const list = useSelection(codingProjects, { workspace: PI_WORKSPACE });
 	const links = useLinks();
 	const action = useAction();
@@ -102,7 +104,7 @@ export function Directory({ board, chat }: { board: Board; chat: (session: strin
 	const create = async (p: Pick<Live, "name" | "folder">) => {
 		if (!make || !p.folder) return;
 		const made = await action.run((ctx) =>
-			make.makeWorkspace({ kind: Project.name, name: p.name, input: { folder: p.folder, private: true } }, ctx),
+			make.makeWorkspace({ kind: Project.name, name: p.name, input: { folder: p.folder, private: isPrivate } }, ctx),
 		);
 		if (made.kind === "done")
 			links.open({ kind: "workspace", workspace: made.value.workspace }, { kind: "view", view: projectView });
@@ -133,6 +135,7 @@ export function Directory({ board, chat }: { board: Board; chat: (session: strin
 			{ready && remaining.length > 0 && (
 				<section>
 					<h2>Connect a project</h2>
+					{make && <PrivateChoice checked={isPrivate} onChange={setPrivate} />}
 					{remaining.map((p) => (
 						<div className={styles.connect} key={p.session ?? p.folder ?? p.name}>
 							<div>
@@ -152,7 +155,7 @@ export function Directory({ board, chat }: { board: Board; chat: (session: strin
 										disabled={action.pending}
 										onClick={() => create(p)}
 									>
-										Create private project
+										{isPrivate ? "Create private project" : "Create project"}
 									</button>
 								)}
 							</div>

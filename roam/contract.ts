@@ -4,6 +4,7 @@ import {
 	marked,
 	method,
 	obj,
+	opt,
 	PersonId,
 	Server,
 	Session,
@@ -53,7 +54,7 @@ export const StartConversation = deskPlugin.remote("start-conversation", {
 	methods: {
 		preview: method(obj({ session: str({ max: 36 }) }), history),
 		create: method(
-			obj({ text: history, folder: str({ max: 4096 }), model: ModelChoiceOrNull }),
+			obj({ text: history, folder: str({ max: 4096 }), model: ModelChoiceOrNull, shared: opt(bool()) }),
 			obj({ session: SessionId, imported: bool() }),
 		),
 	},

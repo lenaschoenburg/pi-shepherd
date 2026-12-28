@@ -1,7 +1,7 @@
 import { MyMarks, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp, ProjectView } from "@earendil-works/pi-roam/v1/coding";
 import type { ModelChoice } from "@earendil-works/pi-roam/v1/harness";
-import { useAction, useHeld, useLinks, usePageSlot, useSelection } from "@earendil-works/pi-roam/v1/web";
+import { PrivateChoice, useAction, useHeld, useLinks, usePageSlot, useSelection } from "@earendil-works/pi-roam/v1/web";
 import { firstOffered, ModelPicker, useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
 import { useNearestDefaults } from "@earendil-works/pi-roam/v1/web/sessions";
 import { useState } from "react";
@@ -182,6 +182,8 @@ function Start({
 	const models = useSessionModels(workspace, "new");
 	const nearest = useNearestDefaults(workspace);
 	const [picked, setPicked] = useState<ModelChoice>();
+	const [privateChoice, setPrivate] = useState<boolean>();
+	const isPrivate = privateChoice ?? (nearest.kind !== "ready" || !nearest.defaults?.shared);
 	const rows = models.kind === "ready" ? models.rows : undefined;
 	const model = picked ?? (nearest.kind === "ready" ? nearest.defaults?.model : null) ?? firstOffered(rows);
 	const action = useAction();
@@ -200,15 +202,15 @@ function Start({
 	const create = async () => {
 		if (attempted) return;
 		setAttempted(true);
-		const result = await action.run((ctx) => start.held.plain.create({ folder, text: text ?? "", model }, ctx));
+		const result = await action.run((ctx) =>
+			start.held.plain.create({ folder, text: text ?? "", model, shared: !isPrivate }, ctx),
+		);
 		if (result.kind !== "done") {
 			setNotice("Creation unconfirmed. Check the session list before trying again.");
 			return;
 		}
 		if (!result.value.imported) {
-			setNotice(
-				"The private session was created, but the import was not confirmed. Inspect it below. Nothing was sent.",
-			);
+			setNotice("The session was created, but the import was not confirmed. Inspect it below. Nothing was sent.");
 			return;
 		}
 		await onMade(result.value.session);
@@ -219,7 +221,11 @@ function Start({
 			{models.kind === "ready" && !firstOffered(models.rows) && (
 				<p>Connect a model provider in Roam before sending your first message. No CLI credentials are copied.</p>
 			)}
-			<p>A new private session. No model call until you send a message. Nothing is removed from Pi.</p>
+			<PrivateChoice checked={isPrivate} onChange={setPrivate} />
+			{!isPrivate && (
+				<p>Anyone with access through the project can see the conversation, including imported history.</p>
+			)}
+			<p>No model call until you send a message. Nothing is removed from Pi.</p>
 			{!project?.coordinator?.canPreview ? (
 				<p>
 					To preview CLI history, run /reload in the project’s idle Pi session with Shepherd on. Or paste a handoff
@@ -287,7 +293,7 @@ function Start({
 							disabled={attempted || action.pending || !text.trim() || text.length > HISTORY_LIMIT}
 							onClick={create}
 						>
-							Import into new private session
+							{isPrivate ? "Import into new private session" : "Import with project access"}
 						</button>
 					</div>
 				</>

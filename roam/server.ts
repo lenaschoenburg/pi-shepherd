@@ -57,7 +57,8 @@ export default defineFacet((host) => {
 					await location(source.folder, ctx);
 					return source.text;
 				},
-				create: async ({ text, folder, model }, ctx) => {
+				// Old clients explicitly promised private imports.
+				create: async ({ text, folder, model, shared = false }, ctx) => {
 					if (principal.kind !== "person" || making) throw new Error("Cannot start a conversation now");
 					making = true;
 					try {
@@ -68,13 +69,13 @@ export default defineFacet((host) => {
 							{
 								workspace,
 								name: "Project conversation",
-								input: { shared: false, location: place, model },
+								input: { shared, location: place, model },
 								by: { kind: "person", person: principal.person },
 							},
 							ctx,
 						);
 						const session = sessionOf(made.workspace);
-						// A client never chooses the target of a history write. Only the private session just made can receive it.
+						// A client never chooses the target of a history write. Only the session just made can receive it.
 						if (text) {
 							try {
 								await runtime.value.host.root(

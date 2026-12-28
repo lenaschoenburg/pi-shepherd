@@ -1,3 +1,9 @@
+## [0.8.0]
+
+### Changed
+
+- Follow native Roam sharing choices instead of forcing private projects and sessions. The import form shows who inherits access. Existing pins stay bound to the same project, conversation, machine and folder when sharing changes.
+
 ## [0.7.0]
 
 ### Added
