@@ -17,6 +17,8 @@
 	overflow-wrap: anywhere;
 }
 .shell header,
+.actions,
+.notice,
 .filters,
 .shell nav,
 .entry summary {
@@ -98,8 +100,90 @@
 	box-sizing: border-box;
 	margin: 1rem 0 0.5rem;
 }
-.entry {
+.entry,
+.exchange {
 	border-block-start: 1px solid var(--line);
+}
+.exchange {
+	padding-block: 1rem;
+}
+.detail {
+	white-space: pre-wrap;
+	line-height: 1.6;
+}
+.exchange .detail {
+	background: var(--wash);
+	padding: 1rem;
+	border-radius: 0.8rem;
+}
+.notice {
+	justify-content: space-between;
+	background: Canvas;
+	color: CanvasText;
+	border: 1px solid var(--line);
+	box-shadow: 0 3px 12px #0001;
+	border-radius: 0.8rem;
+	padding: 0.75rem;
+	margin-bottom: 1rem;
+	position: sticky;
+	top: 0.5rem;
+	z-index: 1;
+}
+.notice output,
+.actions small {
+	flex: 1;
+	min-width: 10rem;
+}
+.shell button.primary {
+	background: light-dark(#184b43, #98dbc8);
+	color: light-dark(white, #143729);
+	border-color: transparent;
+	font-weight: 550;
+}
+.shell button.primary:enabled:hover {
+	filter: brightness(1.13);
+}
+.decisions {
+	margin-block: 1.2rem;
+}
+.decisionHint {
+	display: block;
+}
+.confirm {
+	box-sizing: border-box;
+	width: min(92vw, 42rem);
+	max-height: 85dvh;
+	overflow: auto;
+	padding: 1.5rem;
+	border-radius: 1rem;
+	border: 1px solid var(--line);
+	background: Canvas;
+	color: CanvasText;
+}
+.confirm::backdrop {
+	background: rgb(0 0 0 / 55%);
+}
+.shell .confirm h2 {
+	margin-top: 0;
+}
+.confirm pre {
+	font:
+		0.92rem / 1.5 ui-monospace,
+		monospace;
+	white-space: break-spaces;
+	overflow-wrap: anywhere;
+	user-select: text;
+	background: var(--wash);
+	padding: 1rem;
+	border-radius: 0.5rem;
+}
+.confirm .actions {
+	justify-content: end;
+}
+.shell button:focus-visible,
+.entry summary:focus-visible {
+	outline: 2px solid currentColor;
+	outline-offset: 2px;
 }
 .entry summary {
 	justify-content: space-between;
@@ -140,10 +224,6 @@
 }
 .inspect a {
 	text-decoration: underline;
-}
-.detail {
-	white-space: pre-wrap;
-	line-height: 1.6;
 }
 .branch {
 	border-inline-start: 2px solid var(--line);

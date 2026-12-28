@@ -11,18 +11,19 @@ export const Pulse = deskPlugin.remote("pulse", {
 	state: {},
 	methods: { input: method() },
 });
-export const Desk = deskPlugin.remote("board", {
+export const Desk = deskPlugin.remote("workspace", {
 	version: 1,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({}),
 	state: { board: str() },
 	methods: {
-		guide: method(
+		act: method(
 			obj({
 				session: str({ max: 36 }),
 				id: str({ max: 512 }),
 				token: str({ max: 64 }),
+				action: str({ max: 16 }),
 				message: str({ max: 8000 }),
 			}),
 			str(),

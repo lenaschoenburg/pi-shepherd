@@ -1267,6 +1267,11 @@ export class PrFlowEngine {
 		await this.harness.commit(tx => deliverAction(tx, menu, selection, () => !this.#closed && ownsRunner()), BACKGROUND_CONTEXT);
 	}
 
+	async inspectMenu(flow: FlowSummaryRecord): Promise<ActionMenu | undefined> {
+		const read = (id: TaskId) => this.harness.getTask(id, BACKGROUND_CONTEXT);
+		return actionMenu(flow, await read(flow.taskId as TaskId), read);
+	}
+
 	async inspectProgress(flow: FlowSummaryRecord, ownsRunner = false): Promise<{ progress: string[]; menu?: ActionMenu }> {
 		const task = await this.harness.getTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
 		if (!task || task.state.status === "terminal" || task.state.status === "completing") return { progress: [] };

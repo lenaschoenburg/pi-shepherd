@@ -37,13 +37,14 @@ export default defineFacet((host) => {
 			});
 			return {
 				board: self.derive([board], ([value]) => value),
-				guide: async ({ session, ...args }) => {
+				act: async ({ session, ...args }) => {
 					try {
-						if ((await call(dir, session, args)) === "ok") return "Delivered";
+						const result = await call(dir, session, args);
+						if (result === "ok" || result === "changed") return result;
 					} catch {
 						/* A timeout is not permission to retry. */
 					}
-					return "Delivery unconfirmed. Check the current gate in Pi before trying again.";
+					return "unknown";
 				},
 				library: async () => {
 					catalog = await library();

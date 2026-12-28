@@ -41,7 +41,8 @@ import {
 } from "./config.ts";
 import { chooseAction } from "./action-ui.ts";
 import type { ActionMenu } from "./actions.ts";
-import { privateGate } from "../desk.ts";
+import { deskSelection } from "../desk.ts";
+import type { DeskRequest } from "../../roam/model.ts";
 import { formatGitHubReply } from "./github.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
@@ -684,16 +685,15 @@ export class FlowController {
 	async deskMenu(id: string): Promise<ActionMenu | undefined> {
 		const eng = this.#engine;
 		if (!eng || !this.ownsRunner) return;
-		const flow = (await eng.snapshotLedger()).flows[id];
-		if (flow) return (await eng.inspectProgress(flow, true)).menu;
+		const flow = this.#ledger.flows[id];
+		if (flow) return eng.inspectMenu(flow);
 	}
 
-	async guide(id: string, token: string, message: string, current: () => boolean): Promise<void> {
+	async submitDeskAction(request: DeskRequest, current: () => boolean): Promise<void> {
 		const eng = this.#engine;
-		const menu = await this.deskMenu(id);
-		const gate = privateGate(menu);
-		if (!eng || !menu || !gate || gate.token !== token) throw new Error("Gate changed");
-		await eng.submitAction(menu, { action: gate.action, message }, () => current() && this.ownsRunner && eng === this.#engine);
+		const menu = await this.deskMenu(request.id);
+		if (!eng || !menu) throw new Error("Gate changed");
+		await eng.submitAction(menu, deskSelection(menu, request), () => current() && this.ownsRunner && eng === this.#engine);
 	}
 
 	get managedElsewhere(): boolean {

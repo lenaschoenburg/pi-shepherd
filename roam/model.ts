@@ -16,11 +16,33 @@ export interface Card {
 	review?: string;
 	detail?: string;
 	draft?: string;
-	gate?: { flowId: string; action: "answer" | "revise"; token: string };
+	gate?: { flowId: string; token: string; choices: Choice[] };
+}
+export interface Choice {
+	action: "answer" | "revise" | "retry" | "pause" | "resume" | "ignore" | "approve" | "reply";
+	label: string;
+	preview: string;
+}
+export interface DeskRequest {
+	id: string;
+	token: string;
+	action: string;
+	message: string;
+}
+export interface Exchange {
+	question: string;
+	answer?: string;
+	at: number;
+}
+export interface Coordinator {
+	token: string;
+	blocked?: string;
+	recent: Exchange[];
 }
 export interface Project {
 	name: string;
 	armedProjects?: number;
+	coordinator?: Coordinator;
 	cards: Card[];
 }
 export interface Board {

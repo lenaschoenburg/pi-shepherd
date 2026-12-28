@@ -1,22 +1,18 @@
 import { readdir } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
-import type { Board, Project } from "./model.ts";
+import type { Board, DeskRequest, Project } from "./model.ts";
 
 const sessionId = /^[0-9a-f-]{36}$/;
-export function call(
-	dir: string,
-	session: string,
-	guide?: { id: string; token: string; message: string },
-): Promise<string> {
+export function call(dir: string, session: string, command?: DeskRequest): Promise<string> {
 	return new Promise((resolve, reject) => {
 		if (!sessionId.test(session)) throw new Error("Invalid session");
 		const req = request(
 			{
 				socketPath: join(dir, `${session}.sock`),
 				agent: false,
-				method: guide ? "POST" : "GET",
-				path: guide ? "/guide" : "/",
+				method: command ? "POST" : "GET",
+				path: command ? "/act" : "/",
 				signal: AbortSignal.timeout(4000),
 			},
 			(res) => {
@@ -26,15 +22,15 @@ export function call(
 					result += chunk;
 				});
 				res.on("error", reject);
-				res.on("end", () =>
-					res.statusCode === 200 || res.statusCode === 204
-						? resolve(result)
-						: reject(new Error("Session changed")),
-				);
+				res.on("end", () => {
+					if (command && (res.statusCode === 204 || res.statusCode === 409)) resolve("changed");
+					else if (res.statusCode === 200 || res.statusCode === 204) resolve(result);
+					else reject(new Error("Session unavailable"));
+				});
 			},
 		);
 		req.on("error", reject);
-		req.end(guide && JSON.stringify(guide));
+		req.end(command && JSON.stringify(command));
 	});
 }
 

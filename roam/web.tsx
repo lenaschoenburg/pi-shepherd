@@ -15,13 +15,14 @@ import { type HomeTileProps, homePart } from "@earendil-works/pi-roam/v1/web/hom
 import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { app, Desk, messages, Pulse } from "./contract.ts";
 import styles from "./desk.module.css";
+import { type Controls, Decisions, Projects, useControls } from "./interact.tsx";
 import type { Board, Card } from "./model.ts";
 import { deskPlugin } from "./plugin.ts";
 import { Reports } from "./reports.tsx";
 
 const route: RouteShape<string> = {
 	parse: (parts) =>
-		parts.length === 0 || ["stacks", "reports"].includes(parts[0])
+		parts.length === 0 || ["stacks", "reports", "projects"].includes(parts[0])
 			? { value: parts.join("/"), inner: [] }
 			: undefined,
 	format: (value) => (value ? value.split("/") : []),
@@ -50,7 +51,7 @@ function Tile({ onTile }: HomeTileProps) {
 			onTile(
 				owner
 					? {
-							title: count ? `Shepherd · ${count} need you` : "Shepherd",
+							title: count ? `Shepherd · ${count} pending` : "Shepherd",
 							path: homePath([], app),
 							glyph: {
 								columns: 5,
@@ -112,7 +113,19 @@ function Workspace({ route }: AppProps<string>) {
 						: "Shepherd is available to the owner."}
 			</p>
 		);
-	const tab = route.value.split("/")[0];
+	return <Connected held={hold.held} route={route} />;
+}
+
+function Connected({ held, route }: { held: Connection; route: AppProps<string>["route"] }) {
+	const [tab, session] = route.value.split("/");
+	const [drafts, setDrafts] = useState<Record<string, string>>({});
+	const edit = (key: string, value: string) => setDrafts((old) => ({ ...old, [key]: value }));
+	const open = (key?: string) => route.go(key ? `projects/${key}` : "projects");
+	const { controls, status } = useControls(held, (project, card) => {
+		if (!drafts[project.session] && card.number) edit(project.session, `For ${card.repo}#${card.number}: `);
+		open(project.session);
+	});
+	const board = useMemo(() => (held.data.board ? (JSON.parse(held.data.board) as Board) : null), [held.data.board]);
 	return (
 		<div className={styles.shell}>
 			<div className={styles.content}>
@@ -122,6 +135,7 @@ function Workspace({ route }: AppProps<string>) {
 						{[
 							["", "Inbox"],
 							["stacks", "Stacks"],
+							["projects", "Projects"],
 							["reports", "Reports"],
 						].map(([value, label]) => (
 							<button key={label} type="button" aria-pressed={tab === value} onClick={() => route.go(value)}>
@@ -130,14 +144,19 @@ function Workspace({ route }: AppProps<string>) {
 						))}
 					</nav>
 				</header>
+				{status}
 				{tab === "reports" ? (
 					<Reports
-						held={hold.held}
+						held={held}
 						path={route.value.slice(8)}
 						go={(path) => route.go(path ? `reports/${path}` : "reports")}
 					/>
+				) : !board ? (
+					<p>Reading sessions…</p>
+				) : tab === "projects" ? (
+					<Projects board={board} controls={controls} session={session} open={open} drafts={drafts} edit={edit} />
 				) : (
-					<Inbox held={hold.held} stacks={tab === "stacks"} />
+					<Inbox board={board} controls={controls} stacks={tab === "stacks"} />
 				)}
 			</div>
 		</div>
@@ -145,11 +164,9 @@ function Workspace({ route }: AppProps<string>) {
 }
 
 const groups = ["Needs you", "Merge candidates", "In progress", "Awaiting review"];
-function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
+function Inbox({ board, controls, stacks }: { board: Board; controls: Controls; stacks: boolean }) {
 	const [filter, setFilter] = useState("");
 	const [query, setQuery] = useState("");
-	const board = useMemo(() => (held.data.board ? (JSON.parse(held.data.board) as Board) : null), [held.data.board]);
-	if (!board) return <p>Reading sessions…</p>;
 	const { projects, unavailable } = board;
 	const expected = Math.max(projects.length, ...projects.map((p) => p.armedProjects ?? 0));
 	const active = projects.some((p) => p.session === filter) ? filter : "";
@@ -209,7 +226,7 @@ function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
 											className={styles.branch}
 											style={{ marginInlineStart: `${Math.min(depth, 6)}em` }}
 										>
-											<Entry held={held} project={p} card={card} stack />
+											<Entry controls={controls} project={p} card={card} stack />
 										</div>
 									))}
 								</section>
@@ -228,7 +245,7 @@ function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
 											{title} <small>{rows.length}</small>
 										</h2>
 										{rows.map(({ p, card }) => (
-											<Entry key={`${p.session}:${card.id}`} held={held} project={p} card={card} />
+											<Entry key={`${p.session}:${card.id}`} controls={controls} project={p} card={card} />
 										))}
 									</section>
 								) : null;
@@ -257,12 +274,12 @@ function stackOrder(cards: Card[]) {
 }
 
 function Entry({
-	held,
+	controls,
 	project,
 	card: c,
 	stack,
 }: {
-	held: Connection;
+	controls: Controls;
 	project: Board["projects"][number];
 	card: Card;
 	stack?: boolean;
@@ -270,7 +287,6 @@ function Entry({
 	const base = project.cards.find(
 		(p) => p.repo === c.repo && p.head && p.head === c.base && !p.id.startsWith("item:"),
 	);
-	const [notice, setNotice] = useState("");
 	return (
 		<details className={styles.entry} data-tier={c.tier}>
 			<summary>
@@ -282,6 +298,9 @@ function Entry({
 				</div>
 				<div>
 					<b>{c.label}</b>
+					{c.gate?.choices?.some((option) => option.action !== "pause") && (
+						<small className={styles.decisionHint}>Action available</small>
+					)}
 					<small>{c.hint}</small>
 				</div>
 			</summary>
@@ -309,61 +328,13 @@ function Entry({
 						Draft · not posted<p className={styles.detail}>{c.draft}</p>
 					</blockquote>
 				)}
-				{c.gate && (
-					<Guide
-						key={c.gate.token}
-						held={held}
-						session={project.session}
-						id={c.gate.flowId}
-						gate={c.gate}
-						notify={setNotice}
-					/>
+				{c.gate?.choices && <Decisions key={c.gate.token} controls={controls} project={project} card={c} />}
+				{project.coordinator && (
+					<button type="button" onClick={() => controls.discuss(project, c)}>
+						Discuss with {project.name} →
+					</button>
 				)}
-				{!c.tier && <small>Review public actions in the project’s Pi session.</small>}
-				{notice && <output>{notice}</output>}
 			</div>
 		</details>
-	);
-}
-
-function Guide({
-	held,
-	session,
-	id,
-	gate,
-	notify,
-}: {
-	held: Connection;
-	session: string;
-	id: string;
-	gate: NonNullable<Card["gate"]>;
-	notify: (message: string) => void;
-}) {
-	const [message, setMessage] = useState("");
-	const [sent, setSent] = useState(false);
-	const action = useAction(held);
-	const submit = async () => {
-		const result = await action.run((ctx) => held.plain.guide({ session, id, message, token: gate.token }, ctx));
-		if (result.kind === "done") {
-			notify(result.value);
-			setSent(true);
-		}
-	};
-	return (
-		<div>
-			<textarea
-				disabled={action.pending || sent}
-				aria-label="Private guidance"
-				placeholder="Private guidance to the agent"
-				value={message}
-				maxLength={8000}
-				onChange={(e) => setMessage(e.target.value)}
-			/>
-			<button type="button" disabled={!message.trim() || action.pending || sent} onClick={submit}>
-				{gate.action === "answer" ? "Send private answer" : "Request revision"}
-			</button>
-			<p>The agent will resume and may push changes. This message is not a GitHub reply.</p>
-			{action.error && <p role="alert">{action.error}</p>}
-		</div>
 	);
 }

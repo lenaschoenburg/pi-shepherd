@@ -1,22 +1,11 @@
 import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { matchesKey, sliceByColumn, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import type { Action, ActionMenu, Selection } from "./actions.ts";
+import { replyPreview, unsafePreview } from "./action-preview.ts";
+export { replyPreview };
 
 const guidance = "Private guidance to agent — not posted to GitHub";
 const answer = "Private answer to sub-agent — not posted to GitHub";
-
-export function replyPreview(menu: ActionMenu): string {
-	if (!menu.reply || !menu.prNumber) throw new Error("No single draft available. Re-inspect the flow.");
-	const { target, body } = menu.reply;
-	if ([menu.repo, target.author, target.path].some(field => field?.includes("\n"))) {
-		throw new Error("Cannot display the destination safely. Review manually.");
-	}
-	const location = target.path ? ` at ${target.path}${target.line != null ? `:${target.line}` : ""}` : "";
-	const destination = target.kind === "review_thread"
-		? `Review comment #${target.commentId} by @${target.author}${location}`
-		: `PR conversation comment (in response to @${target.author})`;
-	return `${menu.repo} · PR #${menu.prNumber}\n${destination}\n\nExact public text:\n${body}`;
-}
 
 /** Hard-wrap without trimming spaces or blank lines. Never interpret a draft as terminal markup. */
 function previewLines(text: string, width: number): string[] {
@@ -33,7 +22,7 @@ function previewLines(text: string, width: number): string[] {
 }
 
 export function confirmation(tui: TUI, theme: Theme, title: string, text: string, confirm: string, done: (ok: boolean) => void) {
-	if (/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(text.replaceAll("\n", ""))) {
+	if (unsafePreview(text)) {
 		throw new Error("Preview contains control characters. No action taken; review manually.");
 	}
 	let top = 0, max = 0, height = 0, lastWidth = 0;

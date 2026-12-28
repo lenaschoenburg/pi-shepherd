@@ -7,7 +7,7 @@ import { classifyChecks, summarizeCheckState, toCheckSnapshot } from "../checks.
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Context } from "@earendil-works/chord/context";
 import { AssistantEntry, SubmissionSettled, UsageDoc, configure, defineTask, type ConversationId, type Extension, type TaskId, type TaskRuntime } from "@earendil-works/pi-durable";
-import { acknowledge, admitStep, draftPlan, readyPlan, ciWait, copilotAction, gateDecision, lifecycle, recoveryPhase, retryWatermark, validateControl } from "./policy.ts";
+import { acknowledge, admitStep, checkPublicGate, draftPlan, readyPlan, ciWait, copilotAction, gateDecision, lifecycle, recoveryPhase, retryWatermark, validateControl } from "./policy.ts";
 import {
 	createEmptyCiTimingStats,
 	estimateCiEta,
@@ -1890,6 +1890,7 @@ export function createPRDeliveryTask(params: {
 
 				const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
 				if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "bot_review_loop")) return;
+				checkPublicGate(current, cp, task.input);
 				if (task.input.hooks.beforeReady) {
 					await gateway.runHook(task.input.hooks.beforeReady, task.input.worktree, {
 						PR_FLOW_ID: task.input.flowId,
@@ -1903,6 +1904,7 @@ export function createPRDeliveryTask(params: {
 					? { ...task.input.prConfig, reviewers: cp.reviewersOverride }
 					: task.input.prConfig;
 				const readyRes = await gateway.markPrReady({
+					expected: current,
 					repo: task.input.repo,
 					prNumber: cp.prNumber,
 					issueNumber: task.input.issueNumber,
@@ -2128,6 +2130,7 @@ export function createPRDeliveryTask(params: {
 				if (decision.decision === "reply" && cp.prNumber !== undefined) {
 					const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
 					if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "human_review_loop")) return;
+					checkPublicGate(current, cp, task.input);
 					const primary = feedback[0]!;
 					const body = cp.pendingDraftReply!;
 					await reserveMutation(runtime, context, cp.seq);

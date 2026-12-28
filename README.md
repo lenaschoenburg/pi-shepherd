@@ -138,7 +138,7 @@ Running Pi on a GCE build VM? See [docs/sentinel.md](docs/sentinel.md) to suspen
 
 ## Optional Pi Roam app
 
-[Shepherd for Roam](roam/README.md) brings the decision inbox, PR stacks and committed experiment reports across projects into one browser view. It connects to armed CLI sessions on the same machine. Roam is not required to run Shepherd or deliver PRs.
+[Shepherd for Roam](roam/README.md) lets you message existing project agents, act on live delivery gates, explore PR stacks and compare committed experiment reports from a browser. It connects to armed CLI sessions on the same machine. Roam is not required to run Shepherd or deliver PRs.
 
 ## Development
 

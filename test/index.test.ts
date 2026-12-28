@@ -5,6 +5,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 import shepherdExtension from "../src/index.ts";
+import { call, snapshot } from "../roam/bridge.ts";
 import { resolveStoragePaths } from "../src/flow/config.ts";
 import { buildActiveFlowViews, FlowController } from "../src/flow/controller.ts";
 import { createEmptyStore, loadStore, saveStore } from "../src/store.ts";
@@ -37,7 +38,7 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 		registerTool(value: Tool) { tool = value; },
 		appendEntry(type: string) { entries.push(type); },
 		sendMessage(msg: unknown) { sent.push(msg); },
-		registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
+		getSessionName: () => "test", registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
 	};
 	shepherdExtension(pi as unknown as Parameters<typeof shepherdExtension>[0]);
 	const emit = (name: string) => events.get(name)!({ reason: "reload" }, ctx);
@@ -49,6 +50,27 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 }
 
 const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+
+test("the Roam composer wakes only the intended idle session and respects terminal input and pending wakes", async t => {
+	const pi = session(t, async () => ok(""), true);
+	const dir = path.join(pi.paths.dir, "desk");
+	fs.mkdirSync(dir, { mode: 0o700 });
+	let editor = "";
+	Object.assign(pi.ctx, { mode: "tui", ui: { setWidget() {}, getEditorText: () => editor } });
+	Object.assign(pi.ctx.sessionManager!, { getLeafId: () => "one", buildSessionProjection: () => ({ entries: [] }) });
+	pi.emit("session_start");
+	await flush();
+	const project = (await snapshot(dir)).projects[0]!;
+	const req = { action: "send", id: "", message: "Explain the tradeoff", token: project.coordinator!.token };
+	editor = "unfinished";
+	assert.equal(await call(dir, project.session, req), "changed");
+	assert.equal(pi.sent.length, 0);
+	editor = "";
+	assert.equal(await call(dir, project.session, req), "ok");
+	assert.equal(await call(dir, project.session, req), "changed");
+	assert.equal(pi.sent.length, 1);
+	assert.match(JSON.stringify(pi.sent[0]), /Explain the tradeoff/);
+});
 
 test("collapsed tool failures never display a success check", t => {
 	const pi = session(t, async () => ok(""));

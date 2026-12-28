@@ -1,6 +1,6 @@
 import { classifyPrChecks } from "../checks.ts";
 import { collectNewBotFeedback, collectNewHumanAndSelfFeedback, markAllSnapshotNoiseSeen, markItemsSeen } from "../feedback.ts";
-import type { PrSnapshot } from "./github.ts";
+import { assertPrRevision, type PrSnapshot } from "./github.ts";
 import type { BotWatermark, GateDecisionValue, IgnoreCheckRule, JumpablePhase, PRDeliveryCheckpoint as Checkpoint, PRDeliveryInput, QueuedAgentStep } from "./types.ts";
 
 export function lifecycle(snapshot: PrSnapshot) {
@@ -82,6 +82,20 @@ export function validateControl(phase: string, command: string, target?: string)
 
 export function isHumanGate(cp: Checkpoint): boolean {
 	return cp.gateKind === "human_feedback" || (!cp.gateKind && !cp.pendingError && !!cp.pendingFeedback?.length);
+}
+
+/** The checkpoint can still be current locally while GitHub has moved on. */
+export function checkPublicGate(snapshot: PrSnapshot, cp: Checkpoint, input: PRDeliveryInput) {
+	if (cp.watermark.lastSha) assertPrRevision(snapshot, {
+		headRefOid: cp.watermark.lastSha, headRefName: input.branch, baseRefName: cp.baseBranch || input.baseBranch,
+	});
+	if (cp.phase !== "awaiting_human_decision") return;
+	const target = cp.pendingFeedback![0]!;
+	const { human } = collectNewHumanAndSelfFeedback(snapshot, cp.watermark);
+	if (!human.some(item => item.kind === target.kind && item.id === target.id && item.commentId === target.commentId &&
+		item.threadId === target.threadId && item.author === target.author && item.body === target.body)) {
+		throw new Error("Reply target changed or is no longer pending. Re-inspect before posting.");
+	}
 }
 
 export function gateDecision(cp: Checkpoint, value: Partial<GateDecisionValue>): GateDecisionValue {

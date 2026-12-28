@@ -1,6 +1,12 @@
 # Shepherd
 
-Open Shepherd from Home or the app switcher. The inbox brings decisions across armed Pi sessions together; Stacks follows base branches. Expand a row for checks, feedback and a link to GitHub. Private answers and revision requests resume the real flow and may lead to pushes. Ready, approval and public reply actions remain in Pi. Reports reads committed project notes and PNGs from the local `~/Projects` Git repository, not working copies or raw exports.
+Open Shepherd from Home or the app switcher.
+
+- **Inbox and Stacks** — expand a PR to see its feedback, checks and available actions. Answer a question, request a revision, retry, pause/resume or mark feedback seen. A failure override is distinct from marking a draft ready. For Ready, review the revision, configured reviewers and any trimming. For a reply, review the exact destination and public text. Roam cannot edit the reply or change reviewers. An acknowledgement means the runner received the decision, not that GitHub has applied it.
+- **Projects** — send a question or task to the original CLI agent. **Discuss with…** on a PR starts a message with the PR reference. This is a real agent turn with the project's tools and permissions, not a read-only chat. A busy agent or unsent terminal input blocks sending; messages aren't queued. The last five Roam requests and their final text answers come from Pi's current context, not a second chat database. Compaction may drop earlier exchanges. Use the decision buttons, not chat, for approvals.
+- **Reports** — read and compare committed project notes and PNGs from the local `~/Projects` Git repository, not working copies or raw exports.
+
+Update the plugin and CLI together. Reload a stale page or session rather than repeating an unconfirmed action. A changed gate, session or revision must be reviewed again.
 
 Run Pi Roam 1.12 and the CLI as the same trusted user on Linux. Create `~/.pi/agent/shepherd/desk` with mode 0700, install this directory as a local plugin and apply it. Reload the Shepherd extension in each idle project and arm it. Only the dispatch owner serves a project. Only Roam owners are admitted. This is not an isolation boundary against other processes or plugins running as you.
 

@@ -116,6 +116,12 @@ export interface PrSnapshot {
 	issueComments: PrIssueComment[];
 }
 
+export function assertPrRevision(current: PrSnapshot, expected: Pick<PrSnapshot, "headRefName" | "headRefOid" | "baseRefName">) {
+	if (current.headRefOid !== expected.headRefOid || current.headRefName !== expected.headRefName || current.baseRefName !== expected.baseRefName) {
+		throw new Error("PR revision or base changed since review. Re-inspect before acting.");
+	}
+}
+
 export interface OpenDraftParams {
 	repo: string;
 	worktree: string;
@@ -148,6 +154,7 @@ export interface GitHubGateway {
 	pollPrSnapshot(repo: string, prNumber: number, options?: { knownGreenSha?: string }): Promise<PrSnapshot>;
 	requestCopilotReview(prNodeId: string, effort: Exclude<CopilotEffort, false>): Promise<void>;
 	markPrReady(params: {
+		expected?: Pick<PrSnapshot, "headRefName" | "headRefOid" | "baseRefName">;
 		repo: string;
 		prNumber: number;
 		issueNumber?: number;
@@ -804,6 +811,7 @@ export function createGitHubGateway(
 			const notes: string[] = [];
 			const snap = await this.pollPrSnapshot(params.repo, params.prNumber);
 			if (snap.state !== "OPEN" || !snap.isDraft) return { notes };
+			if (params.expected) assertPrRevision(snap, params.expected);
 			await runOrThrow(exec, "gh", ["pr", "ready", String(params.prNumber), "--repo", params.repo]);
 			notes.push(`Marked PR #${params.prNumber} ready for review`);
 

@@ -18,6 +18,9 @@ export interface ActionMenu {
 	taskId: number;
 	repo: string;
 	prNumber?: number;
+	headSha?: string;
+	branch?: string;
+	baseBranch?: string;
 	phase: PRDeliveryCheckpoint["phase"];
 	key: string;
 	choices: Action[];
@@ -44,7 +47,8 @@ export async function actionMenu(flow: FlowSummaryRecord, task: Task, readTask: 
 	const input = task.input as PRDeliveryInput;
 	const phase = cp.phase === "wait_agent" ? cp.waitStep : cp.phase;
 	if (input.flowId !== flow.flowId || input.repo !== flow.repo || phase !== flow.phase) return;
-	const base = { flowId: input.flowId, taskId: flow.taskId, repo: input.repo, prNumber: cp.prNumber, phase: cp.phase };
+	const base = { flowId: input.flowId, taskId: flow.taskId, repo: input.repo, prNumber: cp.prNumber, phase: cp.phase,
+		headSha: cp.watermark?.lastSha, branch: input.branch, baseBranch: cp.baseBranch || input.baseBranch };
 	const choices: Action[] = [];
 	const attention = flow.pendingAttention;
 	if (attention?.kind === "ask_coordinator") {

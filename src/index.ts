@@ -131,6 +131,7 @@ import {
 import { pickDecision, type InboxSelection } from "./inbox.ts";
 import { compactWidget, decisionHint, decisionRows } from "./decisions.ts";
 import { deskActivity, deskCard, serveDesk } from "./desk.ts";
+import { deskChat } from "./desk-chat.ts";
 import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
 const STATUS_KEY = "shepherd";
@@ -1689,15 +1690,30 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		stopDesk?.();
 		if (ctx.mode === "tui") {
 			const owns = () => generation === myGen && ownsProjectDispatch();
+			const chat = deskChat(ctx.sessionManager, () => {
+				if (napInFlight || compacting || preNapCompacting || catchingUp || dreamRunning || !ctx.isIdle() ||
+					ctx.hasPendingMessages() || isReservedByAnotherWake(ctx)) return "Agent busy";
+				if (ctx.ui.getEditorText().trim()) return "Unsent input in Pi";
+			});
 			stopDesk = serveDesk(deskDir, owns, async () => ({
 				name: epicConfig?.label ?? pi.getSessionName() ?? path.basename(projectRoot),
+				coordinator: chat.view(),
 				armedProjects: new Set(preNapPeer?.listLiveSessions().filter(s => s.armed).map(s => s.projectRoot)).size,
 				cards: await Promise.all(decisionRows(store, flowController.getActiveFlowViews()).map(async row =>
-					deskCard(row, decisionHint(row), row.flow?.state === "attention" ? await flowController.deskMenu(row.flow.flowId) : undefined))),
-			}), async (id, token, message) => {
+					deskCard(row, decisionHint(row), row.flow ? await flowController.deskMenu(row.flow.flowId) : undefined))),
+			}), async request => {
+				if (napInFlight || preNapCompacting) throw new Error("Preparing for sleep");
 				lastShepherdActivityMs = Date.now();
+				if (request.action === "send") {
+					const message = chat.take(request);
+					disarmIdleNapTimer();
+					getReservation(ctx).sentAt = Date.now();
+					syncSessionPresence();
+					pi.sendMessage(message, { triggerTurn: true, deliverAs: "followUp" });
+					return;
+				}
 				syncSessionPresence();
-				await flowController.guide(id, token, message, owns);
+				await flowController.submitDeskAction(request, () => owns() && !napInFlight && !preNapCompacting);
 			});
 			sidebar.mount(ctx);
 		}

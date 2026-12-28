@@ -54,7 +54,8 @@ import {
 	parseTriageVerdict,
 	sanitizePrDescription,
 } from "../src/flow/verdicts.ts";
-import { ciWait, copilotAction, draftPlan, gateDecision, readyPlan, recoveryPhase } from "../src/flow/policy.ts";
+import { checkPublicGate, ciWait, copilotAction, draftPlan, gateDecision, readyPlan, recoveryPhase } from "../src/flow/policy.ts";
+import { deskSelection, deskGate } from "../src/desk.ts";
 import { createEmptyWatermark, FlowLedgerDoc, parseModelSpec, type PRDeliveryCheckpoint, type PRDeliveryInput } from "../src/flow/types.ts";
 import {
 	PrFlowEngine,
@@ -159,6 +160,23 @@ async function waitForCondition(fn: () => Promise<boolean>, timeoutMs = 8_000): 
 
 describe("delivery safety policy", () => {
 	const cp: PRDeliveryCheckpoint = { phase: "human_review_loop", seq: 0, reviewRound: 0, botFixRound: 0, watermark: createEmptyWatermark() };
+
+	it("rejects a stale public decision when GitHub moves independently of the local gate", () => {
+		const comment = { id: "n", databaseId: 12, author: "sam", actorKind: "human" as const, body: "Why?", createdAt: "now" };
+		const thread = { id: "thread", path: "src/a", isResolved: false, isOutdated: false, comments: [comment] };
+		const current = baseSnapshot({ threads: [thread] });
+		const gate: PRDeliveryCheckpoint = { ...cp, phase: "awaiting_human_decision", watermark: { ...cp.watermark, lastSha: current.headRefOid },
+			pendingFeedback: [{ kind: "review_thread", id: "n", author: "sam", body: "Why?", threadId: "thread", commentId: 12 }] };
+		const input = makeInput("/tmp");
+		checkPublicGate(current, gate, input);
+		for (const patch of [{ headRefOid: "new" }, { baseRefName: "next" }, { headRefName: "other" }]) {
+			assert.throws(() => checkPublicGate({ ...current, ...patch }, { ...gate, phase: "ready_for_human" }, input), /revision/);
+		}
+		for (const patch of [{ isResolved: true }, { isOutdated: true }, { comments: [{ ...comment, body: "edited" }] },
+			{ comments: [comment, { ...comment, id: "n2", databaseId: 13 }] }]) {
+			assert.throws(() => checkPublicGate({ ...current, threads: [{ ...thread, ...patch }] }, gate, input), /target changed/);
+		}
+	});
 	const input = makeInput("/tmp/wt");
 
 	it("#73684/#73926: bot traffic and self replies cannot contribute Ready work on any root", () => {
@@ -1002,8 +1020,9 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			]) await assert.rejects(eng3.submitAction(stale, { action: "reply" }, () => true), /Re-inspect/);
 			await assert.rejects(eng3.submitAction(current, { action: "reply" }, () => false), /no longer owned/);
 			assert.equal(calls.reviewReplies.length, 0);
-			await eng3.submitAction(current, { action: "reply" }, () => true);
-			await assert.rejects(eng3.submitAction(current, { action: "reply" }, () => true), /Re-inspect/);
+			const selection = deskSelection(current, { id: current.flowId, token: deskGate(current)!.token, action: "reply", message: "" });
+			await eng3.submitAction(current, selection, () => true);
+			await assert.rejects(eng3.submitAction(current, selection, () => true), /Re-inspect/);
 
 			await waitForCondition(async () => {
 				const flow = (await eng3.snapshotLedger()).flows["flow-42"]!;
