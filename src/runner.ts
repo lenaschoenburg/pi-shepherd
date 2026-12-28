@@ -2,7 +2,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import type { Fleet } from "../roam/model.ts";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -63,6 +64,11 @@ function messages(after: number): Promise<IndexedMessage[]> {
 		};
 	});
 }
+const release = basename(dirname(import.meta.dirname));
+const activity: { fleet?: Fleet; failed?: boolean; unconfirmed?: boolean; release?: string } = {
+	release: /^[0-9a-f]{7,40}$/.test(release) ? release : undefined,
+};
+let offered: string | undefined;
 let working = true;
 let stopped = false;
 let seen = 0;
@@ -100,6 +106,7 @@ const loader = new DefaultResourceLoader({
 				{
 					session: pin.session,
 					name: instance || undefined,
+					activity,
 					messages,
 					connected,
 					busy: () => working || executing || !!pending.length || !connected(),
@@ -158,12 +165,17 @@ const server = createServer(async (req, res) => {
 		}
 		if (req.url === "/tick" && typeof input.busy === "boolean") {
 			seen = Date.now();
+			activity.failed = input.failed === true;
+			activity.fleet = input.fleet;
 			const accepted = !!input.ack && pending[0]?.requestId === input.ack;
 			if (accepted) {
 				pending.shift();
 				save();
 				console.info("Roam accepted wake", input.ack);
 			}
+			// A second heartbeat without the matching ack means the previous send was
+			// not confirmed. Retry the same request ID; do not report a completed turn.
+			activity.unconfirmed = !!offered && pending[0]?.requestId === offered;
 			const busy = input.busy || accepted || executing;
 			const aborted = input.stopped === true && !stopped;
 			stopped = input.stopped === true;
@@ -172,10 +184,13 @@ const server = createServer(async (req, res) => {
 			const next = pending[0];
 			if (next?.itemId && !loadStore(pin.folder).items.some((i) => i.id === next.itemId && i.status === "open")) {
 				pending.shift();
+				activity.unconfirmed = false;
 				save();
 				return res.end("null");
 			}
-			return res.end(JSON.stringify(!busy && !stopped && !executing && !existsSync(paused) ? (next ?? null) : null));
+			if (busy || stopped || executing || existsSync(paused)) return res.end("null");
+			offered = next?.requestId;
+			return res.end(JSON.stringify(next ?? null));
 		}
 		if (req.url !== "/tool" || executing || !Check(tool.parameters, input.args)) throw new Error();
 		executing = true;

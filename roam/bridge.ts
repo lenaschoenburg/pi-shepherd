@@ -1,7 +1,8 @@
 import { readdir } from "node:fs/promises";
 import { request } from "node:http";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Board, DeskRequest, Project } from "./model.ts";
+import { pins } from "./route.ts";
 
 const sessionId = /^[0-9a-f-]{36}$/;
 export function call(dir: string, session: string, command?: DeskRequest | "handoff"): Promise<string> {
@@ -51,5 +52,9 @@ export async function snapshot(dir: string): Promise<Board> {
 		} else if (!["ECONNREFUSED", "ENOENT"].includes(result.reason?.code)) board.unavailable++;
 	}
 	board.projects.sort((a, b) => a.name.localeCompare(b.name));
+	const missing = [...pins(dir).routes].filter(
+		([, pin]) => !board.projects.some((p) => p.folder === pin.folder && p.native?.session === pin.session),
+	);
+	if (missing.length) board.missing = missing.map(([name, pin]) => name || basename(pin.folder));
 	return board;
 }

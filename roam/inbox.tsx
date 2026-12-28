@@ -1,7 +1,7 @@
 import { useState } from "react";
 import styles from "./desk.module.css";
 import { type Controls, Decisions } from "./interact.tsx";
-import type { Board, Card } from "./model.ts";
+import { type Board, type Card, coordinatorWarning } from "./model.ts";
 
 const groups = ["Needs you", "Merge candidates", "In progress", "Awaiting review"];
 export function Inbox({
@@ -31,8 +31,18 @@ export function Inbox({
 				.includes(query.trim().toLowerCase()),
 		);
 	const count = entries.filter((e) => !e.card.tier).length;
+	const warnings = projects
+		.filter((p) => !active || p.session === active)
+		.map((p) => ({ p, warning: coordinatorWarning(p) }))
+		.filter((row) => row.warning);
 	return (
 		<>
+			{warnings.map(({ p, warning }) => (
+				<p key={p.session} role="alert">
+					{p.name}: {warning}
+				</p>
+			))}
+			{board.missing?.length ? <p role="alert">Runner unavailable: {board.missing.join(", ")}.</p> : null}
 			{!!unavailable && <p role="alert">Some sessions could not be read. Check Pi on the build host.</p>}
 			{expected > projects.length && (
 				<p role="alert">
@@ -40,7 +50,7 @@ export function Inbox({
 				</p>
 			)}
 			{!projects.length ? (
-				<p>No armed sessions connected. Open a project in Pi and turn Shepherd on.</p>
+				<p>No project runners connected.</p>
 			) : (
 				<>
 					<div className={styles.filters}>
@@ -86,9 +96,11 @@ export function Inbox({
 						})
 					) : (
 						<>
-							{!count && !unavailable && expected === projects.length && (
-								<p>No decisions pending in this view.</p>
-							)}
+							{!count &&
+								!warnings.length &&
+								!board.missing?.length &&
+								!unavailable &&
+								expected === projects.length && <p>No decisions pending in this view.</p>}
 							{groups.map((title, tier) => {
 								const rows = entries.filter((e) => e.card.tier === tier);
 								return rows.length ? (

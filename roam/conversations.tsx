@@ -7,7 +7,7 @@ import { useNearestDefaults } from "@earendil-works/pi-roam/v1/web/sessions";
 import { useState } from "react";
 import { HISTORY_LIMIT, primary, primarySessions, StartConversation, sessions } from "./contract.ts";
 import styles from "./desk.module.css";
-import type { Board } from "./model.ts";
+import { type Board, coordinatorWarning } from "./model.ts";
 import { Topic } from "./transcript.tsx";
 
 const NONE = [] as const;
@@ -56,16 +56,13 @@ export function Conversations({
 	const mark = (row: WorkspaceId, value: boolean) =>
 		action.run((ctx) => marks.held.plain.set({ workspace: row, row, mark: primary.name, value }, ctx));
 	const selected = chosen.rows.length > 0;
+	const warning = project && coordinatorWarning(project);
 	return (
 		<>
 			<h2>Project conversation</h2>
 			{project?.native && (
-				<p>
-					{project.native.state === "connected"
-						? "Shepherd sends PR events here even when the browser is closed."
-						: project.native.state === "paused"
-							? "Shepherd is paused. Ask this conversation to resume watching."
-							: "Waiting for the native coordinator."}
+				<p role={warning ? "alert" : undefined}>
+					{warning ?? "Shepherd sends PR events here even when the browser is closed."}
 				</p>
 			)}
 			{project?.native && project.native.session !== main?.row ? (

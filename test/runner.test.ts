@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { forSession, pins } from "../roam/route.ts";
 import { snapshot } from "../roam/bridge.ts";
+import { coordinatorWarning } from "../roam/model.ts";
 import { createEmptyStore, loadStore, saveStore } from "../src/store.ts";
 
 test("named pins isolate sessions, reject ambiguous ownership and coexist with the original coordinator", (t) => {
@@ -118,6 +119,7 @@ test(
 		fs.writeFileSync(path.join(other.folder, ".shepherd.json"), '{"repo":"other/project"}');
 		fs.writeFileSync(path.join(desk, "coordinator.other.json"), JSON.stringify(other), { mode: 0o600 });
 		const call = await start(t, home, pin);
+		assert.deepEqual((await snapshot(desk)).missing, ["other"]);
 		const sibling = await start(t, home, other, "other");
 		t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 		await assert.rejects(sibling("/tick", { pin, busy: false }), /409/);
@@ -150,15 +152,30 @@ test(
 		assert.match(wake.text, /Event #1/);
 		assert.equal(await sibling("/tick", { busy: false, ack: wake.requestId }), null);
 		assert.deepEqual(await tick(false, "wrong"), wake);
+		assert.deepEqual(await tick(), wake);
+		assert.match(
+			coordinatorWarning((await snapshot(desk)).projects.find((p) => p.folder === folder)!)!,
+			/delivery is unconfirmed/,
+		);
 		assert.equal(await tick(true), null);
 		assert.equal(await tick(false, wake.requestId), null);
 		assert.equal(await tick(), null);
-		const { projects } = await snapshot(desk);
+		await call("/tick", { busy: false, failed: true });
+		const { projects, missing } = await snapshot(desk);
+		assert.equal(missing, undefined);
 		assert.equal(projects.length, 2);
 		assert.equal(projects.find((p) => p.folder === other.folder)?.native?.session, other.session);
 		const project = projects.find((p) => p.folder === folder);
 		assert.equal(project!.native?.session, pin.session);
 		assert.equal(project!.coordinator, undefined);
+		assert.equal(project!.native?.failed, true);
+		assert.deepEqual(project!.native?.unresolved, [1]);
+		assert.equal(project!.native?.unconfirmed, false);
+		assert.match(coordinatorWarning(project!)!, /turn failed.*event IDs 1/);
+		const fleet = { entries: [{ key: "0", agent: "review", model: "fixture", startedAt: 123 }], omitted: 0 };
+		await call("/tick", { busy: true, fleet });
+		assert.deepEqual((await snapshot(desk)).projects.find((p) => p.folder === folder)?.fleet, fleet);
+		assert.equal(await tick(), null);
 		assert.match(
 			(await call("/tool", { args: { action: "reply", decision: "approve" } })).output[0].text,
 			/Shepherd panel/,
@@ -170,5 +187,7 @@ test(
 		fs.writeFileSync(file, JSON.stringify(pin));
 		await call("/tool", park);
 		assert.equal(loadStore(folder, null, storeDir).items[0]!.status, "needs_you");
+		await tick();
+		assert.equal(coordinatorWarning((await snapshot(desk)).projects.find((p) => p.folder === folder)!), undefined);
 	},
 );

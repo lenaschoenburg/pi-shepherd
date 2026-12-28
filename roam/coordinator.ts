@@ -20,7 +20,12 @@ import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
 import { callerKey, OneThing, ServerRuntime, SessionAccess, Things } from "@earendil-works/pi-roam/v1/server";
 import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
-import { AgentKind, SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import {
+	AgentKind,
+	type ConversationInfo,
+	SessionControl,
+	SessionWorkspace,
+} from "@earendil-works/pi-roam/v1/sessions";
 import { CoordinatorTool, DreamHistory } from "./contract.ts";
 import { dir, pulse } from "./local.ts";
 import { deskPlugin } from "./plugin.ts";
@@ -51,6 +56,19 @@ function call(pin: Route, path: "/tick" | "/tool" | "/history", body: object) {
 		req.on("error", reject);
 		req.end(JSON.stringify({ pin, ...body }));
 	});
+}
+
+// Use the same small display projection as the CLI. Never forward messages, tool names,
+// failure details or Durable conversation IDs to the desk.
+export function activeAgents(rows: readonly ConversationInfo[], main: string) {
+	const active = rows.filter((row) => row.conversation !== main && row.run.kind === "busy");
+	const entries = active.slice(0, 12).map((row, i) => ({
+		key: String(i),
+		agent: row.name || "Subagent",
+		model: row.model?.model,
+		startedAt: row.run.kind === "busy" ? (row.run.work?.startedAt ?? 0) : 0,
+	}));
+	return { entries, omitted: active.length - entries.length };
 }
 
 // Re-read Roam's live ownership and location on both paths. A personal Main mark never grants authority.
@@ -108,6 +126,8 @@ async function target(pin: Route, root: Ctx<PiRoamPrincipal>) {
 		main,
 		owner,
 		stopped: current.run.kind === "stopped",
+		failed: current.run.kind === "failed",
+		fleet: activeAgents(rows, main),
 		busy: rows.some((row) => row.run.kind === "busy"),
 	};
 }
@@ -152,8 +172,8 @@ export function coordinate(host: FacetHost<PiRoamPrincipal>) {
 				states.set(key, state);
 				try {
 					await runtime.value.host.root(async (root) => {
-						const { session, main, owner, stopped, busy } = await target(pin, root);
-						const next = JSON.parse(await call(pin, "/tick", { busy, ack: state.ack, stopped }));
+						const { session, main, owner, stopped, busy, failed, fleet } = await target(pin, root);
+						const next = JSON.parse(await call(pin, "/tick", { busy, ack: state.ack, stopped, failed, fleet }));
 						state.ack = undefined;
 						if (!next) return;
 						if (next.history) {

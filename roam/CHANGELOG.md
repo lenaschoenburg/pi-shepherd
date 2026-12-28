@@ -1,3 +1,10 @@
+## [0.7.0]
+
+### Added
+
+- Show busy native subagents on the project overview. Warn when a coordinator is missing, paused, disconnected, failed, or idle with unresolved events. Never replay a possible public action just because a turn ended.
+- Report the release label in local health snapshots for revision-named installs.
+
 ## [0.6.1]
 
 ### Fixed

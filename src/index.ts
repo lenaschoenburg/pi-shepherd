@@ -18,6 +18,7 @@
 
 import path from "node:path";
 import { pins } from "../roam/route.ts";
+import type { Fleet } from "../roam/model.ts";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -315,6 +316,7 @@ const shepherdToolSchema = Type.Object({
 export default function shepherdExtension(pi: ExtensionAPI, native?: {
 	session: string;
 	name?: string;
+	activity?: { fleet?: Fleet; failed?: boolean; unconfirmed?: boolean; release?: string };
 	busy: () => boolean;
 	connected: () => boolean;
 	paused: () => boolean;
@@ -1717,9 +1719,17 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 			stopDesk = serveDesk(deskDir, () => owns() || (!!native && generation === myGen && !armed), async () => ({
 				name: epicConfig?.label ?? native?.name ?? pi.getSessionName() ?? path.basename(projectRoot),
 				folder: projectRoot,
-				fleet: fleet?.read(),
+				fleet: native?.connected() ? native.activity?.fleet : fleet?.read(),
 				coordinator: chat?.view(),
-				native: native ? { session: native.session, state: !armed ? "paused" : native.connected() ? "connected" : "waiting" } : undefined,
+				native: native ? {
+					session: native.session,
+					release: native.activity?.release,
+					state: !armed ? "paused" : native.connected() ? "connected" : "waiting",
+					failed: native.activity?.failed,
+					unconfirmed: native.activity?.unconfirmed,
+					// Acknowledgement is not resolution. Never silently replay a possibly completed public action.
+					unresolved: native.busy() ? [] : store.items.filter(i => i.status === "open" && dispatchedIds.has(i.id)).map(i => i.id),
+				} : undefined,
 				armedProjects: new Set(preNapPeer?.listLiveSessions().filter(s => s.armed).map(s => s.projectRoot)).size,
 				cards: await Promise.all(decisionRows(store, flowController.getActiveFlowViews()).map(async row =>
 					deskCard(row, decisionHint(row), row.flow ? await flowController.deskMenu(row.flow.flowId) : undefined))),

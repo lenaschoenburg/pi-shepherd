@@ -352,7 +352,9 @@ function ProjectBody({
 												{[
 													child.role && child.agent,
 													child.model,
-													`Started ${new Date(child.startedAt).toLocaleTimeString()}`,
+													child.startedAt
+														? `Started ${new Date(child.startedAt).toLocaleTimeString()}`
+														: undefined,
 												]
 													.filter(Boolean)
 													.join(" · ")}
@@ -378,7 +380,7 @@ function WorkSummary({ project, controls, open }: { project?: Live; controls: Co
 		return (
 			<>
 				<h2>Project library</h2>
-				<p>Saved plans and reports are available without the CLI.</p>
+				<p>Saved plans and reports are available without a connected runner.</p>
 			</>
 		);
 	if (!project.cards.length)

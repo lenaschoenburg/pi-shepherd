@@ -54,10 +54,31 @@ export interface Project {
 	folder?: string;
 	armedProjects?: number;
 	coordinator?: Coordinator;
-	native?: { session: string; state: "connected" | "waiting" | "paused" };
+	native?: {
+		session: string;
+		state: "connected" | "waiting" | "paused";
+		release?: string;
+		failed?: boolean;
+		unconfirmed?: boolean;
+		unresolved?: number[];
+	};
 	cards: Card[];
 }
+export function coordinatorWarning({ native }: Project): string | undefined {
+	if (!native) return;
+	if (native.state === "paused") return "Shepherd is paused. Ask the coordinator to resume watching.";
+	if (native.state === "waiting")
+		return "Waiting for the native coordinator. Check the runner and session permissions.";
+	if (native.unconfirmed)
+		return "Wake delivery is unconfirmed. Shepherd will retry the same request; don't send a duplicate.";
+	if (native.unresolved?.length)
+		return `${native.failed ? "The last coordinator turn failed." : "The coordinator is idle."} Still open: event IDs ${native.unresolved.join(", ")}. Check what was done before asking it to continue.`;
+	if (native.failed)
+		return "The last coordinator turn failed. Check its conversation and open backlog before retrying.";
+}
+
 export interface Board {
+	missing?: string[];
 	folders?: string[];
 	projects: (Project & { session: string })[];
 	unavailable: number;

@@ -4,7 +4,24 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/pi-roam/v1";
 import { INPUT_ENTRY } from "@earendil-works/pi-roam/v1/harness";
 import type { Conversation, SubmissionDraft } from "@earendil-works/pi-roam/v1/worker";
 import { historyEntry } from "../contract.ts";
+import { activeAgents } from "../coordinator.ts";
 import { dreamMessages, seedHistory } from "../worker.ts";
+
+test("the native fleet only projects active children, without IDs or tool details", () => {
+	const rows = ["main", "worker", "idle"].map((name, i) => ({
+		name,
+		conversation: String(i + 1),
+		model: { model: "fixture" },
+		run:
+			i === 2
+				? { kind: "idle" }
+				: { kind: "busy", work: { startedAt: 13, step: { kind: "tools", names: ["private"] } } },
+	}));
+	assert.deepEqual(activeAgents(rows as unknown as Parameters<typeof activeAgents>[0], "1"), {
+		entries: [{ key: "0", agent: "worker", model: "fixture", startedAt: 13 }],
+		omitted: 0,
+	});
+});
 
 test("native dreams use only the owner’s words and final text across pages", async () => {
 	const text = (text: string) => ({ type: "text", text });
