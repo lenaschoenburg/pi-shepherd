@@ -122,6 +122,18 @@ test(
 		t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 		await assert.rejects(sibling("/tick", { pin, busy: false }), /409/);
 		assert.equal(await sibling("/tick", { busy: false }), null);
+		// A whole status call may fit between two idle heartbeats, especially with no watches.
+		const siblingPresence = () => {
+			const sessions = path.join(storeDir, "sessions");
+			return fs
+				.readdirSync(sessions)
+				.map((f) => JSON.parse(fs.readFileSync(path.join(sessions, f), "utf8")))
+				.find((s) => s.projectRoot === other.folder);
+		};
+		await sibling("/tool", { args: { action: "status", poll: true } });
+		assert.equal(siblingPresence().busy, true);
+		await sibling("/tick", { busy: false });
+		assert.equal(siblingPresence().busy, false);
 		const tick = (busy = false, ack?: string) => call("/tick", { busy, ack });
 		assert.equal(await tick(true), null);
 		const ready = new Promise<void>((resolve) => {

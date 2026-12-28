@@ -122,6 +122,12 @@ if (!tool) throw new Error("Shepherd was not loaded");
 writeFileSync(`${name}.schema`, JSON.stringify(tool.parameters), { mode: 0o600 });
 await session.bindExtensions({ onError: (error) => console.error(error.error) });
 
+async function reportActivity(busy: boolean, aborted = false) {
+	if (busy === working && !aborted) return;
+	working = busy;
+	await runner.emit(busy && !aborted ? { type: "agent_start" } : { type: "agent_settled", aborted });
+}
+
 // Only the local Roam server calls this socket. Dashboard requests have their own narrow /act protocol.
 const server = createServer(async (req, res) => {
 	try {
@@ -133,7 +139,10 @@ const server = createServer(async (req, res) => {
 			if (data.length > (req.url === "/history" ? 2_000_000 : 256_000)) throw new Error();
 		}
 		const input = JSON.parse(data);
-		if (JSON.stringify(input.pin) !== JSON.stringify(pin) || JSON.stringify(pins(dir).routes.get(instance)) !== JSON.stringify(pin))
+		if (
+			JSON.stringify(input.pin) !== JSON.stringify(pin) ||
+			JSON.stringify(pins(dir).routes.get(instance)) !== JSON.stringify(pin)
+		)
 			throw new Error();
 		if (req.url === "/history" && history && input.id === history.id && Array.isArray(input.rows)) {
 			history.resolve(input.rows);
@@ -147,13 +156,10 @@ const server = createServer(async (req, res) => {
 				save();
 				console.info("Roam accepted wake", input.ack);
 			}
-			const busy = input.busy || accepted;
+			const busy = input.busy || accepted || executing;
 			const aborted = input.stopped === true && !stopped;
 			stopped = input.stopped === true;
-			if (busy !== working || aborted) {
-				working = busy;
-				await runner.emit(busy && !aborted ? { type: "agent_start" } : { type: "agent_settled", aborted });
-			}
+			await reportActivity(busy, aborted);
 			if (history) return res.end(JSON.stringify({ history }));
 			const next = pending[0];
 			if (next?.itemId && !loadStore(pin.folder).items.some((i) => i.id === next.itemId && i.status === "open")) {
@@ -166,6 +172,8 @@ const server = createServer(async (req, res) => {
 		if (req.url !== "/tool" || executing || !Check(tool.parameters, input.args)) throw new Error();
 		executing = true;
 		try {
+			// Tools can run entirely between heartbeats. Pair this start with the next idle tick.
+			await reportActivity(true);
 			if (input.args.action === "reply" && (input.args.decision === "approve" || input.args.decision === "reply")) {
 				throw new Error("Confirm public actions in the Shepherd panel");
 			}
