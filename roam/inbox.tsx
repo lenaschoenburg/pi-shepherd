@@ -191,6 +191,14 @@ export function Entry({
 							: ""}
 					</p>
 				)}
+				{c.replacementRuns?.map((id) => (
+					<p key={id}>
+						Cancelled run superseded ·{" "}
+						<a target="_blank" rel="noreferrer" href={`https://github.com/${c.repo}/actions/runs/${id}`}>
+							Open replacement run ↗
+						</a>
+					</p>
+				))}
 				{c.failed?.map((f) => (
 					<p key={f}>{f}</p>
 				))}

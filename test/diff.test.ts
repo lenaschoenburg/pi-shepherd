@@ -11,6 +11,7 @@ import {
 	resolveWorktreeForBranch,
 	syncWatermarkOnDone,
 } from "../src/diff.ts";
+import { classifyPrChecks, markReplacements, parseCheckContextNodes, parseContextNodes } from "../src/checks.ts";
 import { parseWorktreePorcelain } from "../src/github.ts";
 import { parseEpicTopology, selectEpicWatchPrNumbers, sortPrsInStackOrder } from "../src/epic.ts";
 import {
@@ -770,6 +771,67 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 });
 
 describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", () => {
+	it("defers a cancelled workflow's failed summary only while a matching duplicate is live", () => {
+		const store = createEmptyStore("/tmp/proj", "acme/app");
+		const watch = addWatched(store, baseSnapshot(), { onGreen: true });
+		const pr = { ...baseSnapshot(), baseRefOid: "parent" };
+		const suite = (id: number, status: string, conclusion: string | null) => ({
+			status, conclusion, matchingPullRequests: { nodes: [pr] },
+			workflowRun: { databaseId: id, event: "pull_request", workflow: { id: "CI-id", name: "CI" } },
+		});
+		const cancelled = suite(22, "COMPLETED", "CANCELLED");
+		const active = suite(21, "IN_PROGRESS", null);
+		const nodes = [
+			{ name: "summary", status: "COMPLETED", conclusion: "FAILURE", checkSuite: cancelled },
+			{ name: "setup", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: active },
+		];
+		const checks = parseContextNodes(nodes);
+		const snap = baseSnapshot({ checks, rollupState: "FAILURE" });
+		markReplacements(checks, [active, cancelled], pr);
+		const flowChecks = parseCheckContextNodes(nodes);
+		markReplacements(flowChecks, [active, cancelled], pr);
+		assert.equal(classifyPrChecks(flowChecks, false, [], snap).state, "pending");
+		assert.equal(classifyChecks(checks, { ...snap, checksTruncated: true }).failures.length, 1);
+		for (const now of [10_000, 60_000]) {
+			assert.deepEqual(applyPollSnapshots(store, [snap], { now, viewerLogin: null }).newItems, []);
+			assert.equal(watch.checkState, "pending");
+			assert.match(prDetails(watch).join(" "), /superseded: https:\/\/github.com\/acme\/app\/actions\/runs\/21/);
+		}
+		for (const other of [
+			{ ...active, matchingPullRequests: { nodes: [{ ...pr, headRefOid: "other" }] } },
+			{ ...active, matchingPullRequests: { nodes: [{ ...pr, baseRefOid: "other" }] } },
+			{ ...active, matchingPullRequests: { nodes: [pr, pr] } },
+			{ ...active, workflowRun: { ...active.workflowRun, workflow: { id: "other", name: "CI" } } },
+			{ ...active, workflowRun: { ...active.workflowRun, event: "push" } },
+			suite(21, "COMPLETED", "SUCCESS"),
+		]) {
+			const raw = parseContextNodes(nodes);
+			markReplacements(raw, [cancelled, other], pr);
+			assert.equal(classifyChecks(raw).failures.length, 1);
+		}
+		const failed = { ...checks[0]!, runId: 21, replacementRunId: undefined, detailsUrl: "real" };
+		for (const both of [[...checks, failed], [failed, ...checks]]) {
+			assert.equal(classifyChecks(both).failures[0]?.detailsUrl, "real");
+		}
+		const done = { ...snap, checks: [...checks, { ...failed, conclusion: "SUCCESS", completedAt: "2026-12-28T10:18:00Z" }] };
+		assert.equal(applyPollSnapshots(store, [done], { now: 90_000, viewerLogin: null }).newItems[0]?.kind, "ci_passed");
+		assert.equal(watch.replacementRuns, undefined);
+	});
+
+	it("does not flush superseded failures alongside a different current failure", () => {
+		const store = createEmptyStore("/tmp/proj", "acme/app");
+		addWatched(store, baseSnapshot());
+		const snap = baseSnapshot({ checks: [
+			{ kind: "check_run", name: "summary", status: "COMPLETED", conclusion: "FAILURE" },
+			{ kind: "check_run", name: "lint", status: "COMPLETED", conclusion: "FAILURE" },
+			{ kind: "check_run", name: "test", status: "IN_PROGRESS", conclusion: null },
+		] });
+		applyPollSnapshots(store, [snap], { now: 1_000, viewerLogin: null });
+		snap.checks[0]!.replacementRunId = 3;
+		const diff = applyPollSnapshots(store, [snap], { now: 60_000, viewerLogin: null });
+		assert.deepEqual(diff.newItems[0]?.details.failedChecks?.map(c => c.name), ["lint"]);
+	});
+
 	it("debounces failures while checks are pending, coalesces them, and auto-closes when SHA moves or rerun passes", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
 		addWatched(store, baseSnapshot(), { onGreen: "request review", onGreenArmedAt: 1000 });

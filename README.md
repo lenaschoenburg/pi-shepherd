@@ -117,6 +117,8 @@ Optional. Machine-specific limits and environment variables that don't belong in
 
 **PR details:** Open a PR from the inbox to see its queue position, ETA, failing entries ahead, checks, reviews and branch. A delivery flow adds its live activity, costs, diff and gates to the same view. Flow polling refreshes the shared PR record without subscribing you to extra watch events. Older sessions fill in additional details on their next poll.
 
+**Cancelled duplicates:** A failed job in a cancelled pull-request workflow stays pending while another run of the same workflow is active for the same PR, head and base. Open the replacement from the PR details. This never grants green on its own; an unmatched failure is actionable again when the replacement stops.
+
 **CI estimates:** The countdown predicts time remaining. When the limiting job or workflow has at least three observations, its label also shows the range of its last eight full durations (or fewer if still learning). Identical rounded times are omitted. This is history, not a deadline.
 
 **Inspector actions:** Only the session running the flow can act. Open a flow from the inbox or watch, then press `Enter` to review its current choices. Ready approval previews the effective reviewers. Answers and revision/retry notes are private. Finished flows are read-only.

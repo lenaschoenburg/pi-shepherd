@@ -16,6 +16,7 @@ export interface Card {
 	sha?: string;
 	checks?: string;
 	failed?: string[];
+	replacementRuns?: number[];
 	review?: string;
 	detail?: string;
 	draft?: string;

@@ -52,6 +52,7 @@ export function prFacts(snapshot: PrSnapshot | FlowSnapshot, checks: ClassifiedC
 		headRefOid: snapshot.headRefOid, mergeable: snapshot.mergeable,
 		approvers, unresolvedHumanThreads, requestedReviewers: snapshot.requestedReviewers,
 		passedCount: checks.passedCount, pendingCount: checks.pendingCount,
+		replacementRuns: checks.replacementRuns.length ? checks.replacementRuns : undefined,
 		failedCheckNames: checks.failures.map(checkDisplayName), pendingCheck: pending && checkDisplayName(pending),
 		checksPartial: snapshot.checksPartial || snapshot.checksTruncated,
 		mergeQueueState: mq?.state,
@@ -121,6 +122,7 @@ export function prDetails(pr: PrSummary, legacyStatus?: string): string[] {
 	const eta = pr.ciEta && formatEta(pr.ciEta);
 	const state = pr.checkState === "pending" && eta ? eta : pr.checkState;
 	lines.push([`CI ${state}`, eta !== state && eta, pr.ciEta?.bottleneck, counts].filter(Boolean).join(" · "));
+	for (const id of pr.replacementRuns ?? []) lines.push(`Cancelled run superseded: https://github.com/${pr.repo}/actions/runs/${id}`);
 	if (failed.length) lines.push(`Failing: ${failed.join(" · ")}`);
 	if (pr.pendingCheck && !pr.ciEta?.bottleneck) lines.push(`Pending: ${pr.pendingCheck}`);
 	const people = (names: string[]) => names.map(n => `@${n}`).join(", ");

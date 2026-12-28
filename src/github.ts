@@ -1,4 +1,4 @@
-import { appendPendingSuiteChecks, isCheckPending, isCheckRealFailure, parseContextNodes, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
+import { markReplacements, appendPendingSuiteChecks, isCheckPending, isCheckRealFailure, parseContextNodes, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
 import { threadComments } from "./feedback.ts";
 /**
  * Thin GitHub (`gh`) and local `git worktree` I/O layer.
@@ -34,6 +34,16 @@ export type ExecFn = (
 const BATCH_SIZE = 8;
 const MAX_PAGINATION_PAGES = 10;
 
+export const PR_CHECK_SUITES = `
+        checkSuites(last: 40) {
+          nodes {
+            status
+            conclusion
+            workflowRun { databaseId event createdAt workflow { id name } }
+            matchingPullRequests(first: 2) { nodes { number headRefOid baseRefName baseRefOid } }
+          }
+        }`;
+
 export const CHECK_CONTEXT_NODES_FRAGMENT = `
                 __typename
                 ... on CheckRun {
@@ -45,7 +55,7 @@ export const CHECK_CONTEXT_NODES_FRAGMENT = `
                   completedAt
                   checkSuite {
                     createdAt
-                    workflowRun { createdAt workflow { name } }
+                    workflowRun { databaseId createdAt workflow { name } }
                   }
                 }
                 ... on StatusContext {
@@ -99,6 +109,7 @@ fragment PrFields on PullRequest {
   isDraft
   headRefName
   baseRefName
+  baseRefOid
   headRefOid
   mergeStateStatus
   reviewDecision
@@ -155,16 +166,7 @@ fragment PrFields on PullRequest {
     nodes {
       commit {
         oid
-        checkSuites(last: 40) {
-          nodes {
-            status
-            conclusion
-            workflowRun {
-              createdAt
-              workflow { name }
-            }
-          }
-        }
+        ${PR_CHECK_SUITES}
         statusCheckRollup {
           state
           contexts(first: 100) {
@@ -284,6 +286,7 @@ interface RawPrNode {
 	isDraft?: boolean;
 	headRefName?: string;
 	baseRefName?: string;
+	baseRefOid?: string;
 	headRefOid?: string;
 	mergeStateStatus?: string;
 	reviewDecision?: string | null;
@@ -650,6 +653,8 @@ ${PR_FIELDS_FRAGMENT}`;
 				}
 				appendPendingSuiteChecks(checks, commitNode?.checkSuites?.nodes);
 			}
+
+			markReplacements(checks, commitNode?.checkSuites?.nodes, raw);
 
 			const state =
 				raw.state === "MERGED" ? "MERGED" : raw.state === "CLOSED" ? "CLOSED" : "OPEN";

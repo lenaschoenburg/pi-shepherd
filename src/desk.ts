@@ -70,7 +70,7 @@ export function deskCard(row: DecisionRow, hint: string, menu?: ActionMenu): Car
 		head: pr?.headRefName ?? item?.headRefName ?? flow?.branch, base: pr?.baseRefName ?? item?.baseRefName ?? flow?.baseBranch,
 		sha: pr?.headRefOid?.slice(0, 8) ?? item?.headSha.slice(0, 8),
 		checks: pr && [pr.checkState, pr.passedCount != null && `${pr.passedCount} passed`, pr.pendingCount && `${pr.pendingCount} pending`, pr.checksPartial && "partial"].filter(Boolean).join(" · "),
-		failed: pr?.failedCheckNames, review: pr?.reviewDecision?.toLowerCase().replaceAll("_", " "),
+		failed: pr?.failedCheckNames, replacementRuns: pr?.replacementRuns, review: pr?.reviewDecision?.toLowerCase().replaceAll("_", " "),
 		draft: menu?.reply?.body ?? item?.draftReply, gate: deskGate(menu),
 	};
 }

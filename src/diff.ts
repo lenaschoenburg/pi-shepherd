@@ -805,24 +805,12 @@ export function applyPollSnapshots(
 			const seenFailSet = new Set(wm.seenFailedCheckNames);
 			const unseenFailures = classified.failures.filter((f) => !seenFailSet.has(checkDisplayName(f)));
 
-			if (unseenFailures.length > 0) {
-				if (!wm.pendingCiFailure || wm.pendingCiFailure.sha !== snap.headRefOid) {
-					wm.pendingCiFailure = {
-						sha: snap.headRefOid,
-						firstDetectedAt: now,
-						checks: [...unseenFailures],
-					};
-				} else {
-					const existingNames = new Set(wm.pendingCiFailure.checks.map(checkDisplayName));
-					for (const f of unseenFailures) {
-						const dn = checkDisplayName(f);
-						if (!existingNames.has(dn)) {
-							wm.pendingCiFailure.checks.push(f);
-							existingNames.add(dn);
-						}
-					}
-				}
-			}
+			// Keep the settle clock, not failures already superseded during that window.
+			wm.pendingCiFailure = unseenFailures.length ? {
+				sha: snap.headRefOid,
+				firstDetectedAt: wm.pendingCiFailure?.firstDetectedAt ?? now,
+				checks: unseenFailures,
+			} : undefined;
 
 			// Flush buffered failures if no checks are pending OR settle window has elapsed
 			if (wm.pendingCiFailure) {

@@ -75,6 +75,8 @@ export interface IssueCommentSnapshot {
 }
 
 export interface CheckItemSnapshot {
+	runId?: number;
+	replacementRunId?: number;
 	kind: "check_run" | "status_context";
 	name: string;
 	workflowName?: string;
@@ -249,6 +251,7 @@ export interface PrSummary {
 	passedCount?: number;
 	pendingCount?: number;
 	failedCheckNames?: string[];
+	replacementRuns?: number[];
 	pendingCheck?: string;
 	checksPartial?: boolean;
 	mergeQueueState?: string;

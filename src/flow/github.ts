@@ -1,8 +1,8 @@
-import { appendPendingWorkflowSuites, parseCheckContextNodes, toCheckSnapshot, type PrCheckItem } from "../checks.ts";
+import { markReplacements, appendPendingWorkflowSuites, parseCheckContextNodes, toCheckSnapshot, type PrCheckItem } from "../checks.ts";
 export { appendPendingWorkflowSuites, classifyPrChecks, countActiveSiblingsInFailedWorkflows, extractWorkflowRunId, type PrCheckItem, type CheckSummary } from "../checks.ts";
 import { classifyActorKind, threadComments } from "../feedback.ts";
 export { classifyActorKind, isCopilotLogin } from "../feedback.ts";
-import { CHECK_CONTEXT_NODES_FRAGMENT, isPage1CleanGreen, MERGE_QUEUE_ENTRY_DETAIL_FIELDS, parseMergeQueueEntry } from "../github.ts";
+import { PR_CHECK_SUITES, CHECK_CONTEXT_NODES_FRAGMENT, isPage1CleanGreen, MERGE_QUEUE_ENTRY_DETAIL_FIELDS, parseMergeQueueEntry } from "../github.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -285,6 +285,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       isDraft
       headRefName
       baseRefName
+      baseRefOid
       headRefOid
       mergeable
       reviewDecision
@@ -306,16 +307,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       commits(last: 1) {
         nodes {
           commit {
-            checkSuites(last: 40) {
-              nodes {
-                status
-                conclusion
-                workflowRun {
-                  createdAt
-                  workflow { name }
-                }
-              }
-            }
+            ${PR_CHECK_SUITES}
             statusCheckRollup {
               state
               contexts(first: 100) {
@@ -718,6 +710,8 @@ export function createGitHubGateway(
 			if (!page1CleanGreen) {
 				appendPendingWorkflowSuites(checks, commitNode?.checkSuites?.nodes);
 			}
+
+			markReplacements(checks, commitNode?.checkSuites?.nodes, pr);
 
 			const reviews: PrReviewItem[] = (pr.reviews?.nodes ?? []).map((r: any) => ({
 				id: String(r.id),

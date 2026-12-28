@@ -1,6 +1,8 @@
 import type { CheckItemSnapshot, FailedCheckInfo, IgnoreCheckRule } from "./types.ts";
 
 export interface PrCheckItem {
+	runId?: number;
+	replacementRunId?: number;
 	kind?: CheckItemSnapshot["kind"];
 	name: string;
 	workflow?: string;
@@ -31,7 +33,7 @@ export interface RawContextNode {
 	completedAt?: string;
 	checkSuite?: {
 		createdAt?: string;
-		workflowRun?: { createdAt?: string; workflow?: { name?: string } | null } | null;
+		workflowRun?: RawCheckSuiteNode["workflowRun"];
 	} | null;
 	context?: string;
 	state?: string;
@@ -42,7 +44,8 @@ export interface RawContextNode {
 export interface RawCheckSuiteNode {
 	status?: string;
 	conclusion?: string | null;
-	workflowRun?: { createdAt?: string; workflow?: { name?: string } | null } | null;
+	workflowRun?: { databaseId?: number; event?: string; createdAt?: string; workflow?: { id?: string; name?: string } | null } | null;
+	matchingPullRequests?: { nodes?: Array<{ number: number; headRefOid: string; baseRefName: string; baseRefOid: string }> };
 }
 
 export const PENDING_SUITE_STATUSES = new Set(["QUEUED", "IN_PROGRESS", "REQUESTED", "WAITING", "PENDING"]);
@@ -54,6 +57,7 @@ export function parseContextNodes(nodes: readonly RawContextNode[] | undefined):
 			out.push({
 				kind: "check_run",
 				name: n.name,
+				runId: n.checkSuite?.workflowRun?.databaseId,
 				workflowName: n.checkSuite?.workflowRun?.workflow?.name ?? undefined,
 				status: n.status ?? "COMPLETED",
 				conclusion: n.conclusion ?? null,
@@ -75,6 +79,35 @@ export function parseContextNodes(nodes: readonly RawContextNode[] | undefined):
 		}
 	}
 	return out;
+}
+
+// A cancelled suite can still finish with a failed summary job before its
+// parallel replacement has created that job. The survivor need not be newer.
+export function markReplacements(
+	checks: Pick<CheckItemSnapshot, "runId" | "conclusion" | "replacementRunId">[],
+	suites: readonly RawCheckSuiteNode[] | undefined,
+	pr: { number?: number; headRefOid?: string; baseRefName?: string; baseRefOid?: string },
+): void {
+	if (!suites || !pr.number || !pr.headRefOid || !pr.baseRefName || !pr.baseRefOid) return;
+	const active = new Map<string, number>();
+	const cancelled = new Map<number, string>();
+	for (const suite of suites) {
+		const run = suite?.workflowRun;
+		const workflow = run?.workflow?.id;
+		const matches = suite?.matchingPullRequests?.nodes;
+		const match = matches?.length === 1 && matches[0];
+		if (!match || match.number !== pr.number || match.headRefOid !== pr.headRefOid ||
+			match.baseRefName !== pr.baseRefName || match.baseRefOid !== pr.baseRefOid ||
+			!workflow || run?.event !== "pull_request" || !run.databaseId) continue;
+		if (suite.conclusion === "CANCELLED") cancelled.set(run.databaseId, workflow);
+		else if (!suite.conclusion && PENDING_SUITE_STATUSES.has(suite.status ?? "")) active.set(workflow, run.databaseId);
+	}
+	for (const check of checks) {
+		if (check.conclusion !== "FAILURE" || !check.runId) continue;
+		const workflow = cancelled.get(check.runId);
+		const replacement = workflow && active.get(workflow);
+		if (replacement && replacement !== check.runId) check.replacementRunId = replacement;
+	}
 }
 
 export function appendPendingSuiteChecks(
@@ -131,6 +164,7 @@ export interface ClassifiedChecks {
 	failures: FailedCheckInfo[];
 	activeSiblings: number;
 	pendingCount: number;
+	replacementRuns: number[];
 	passedCount: number;
 	cancelledOnly: boolean;
 	allGreen: boolean;
@@ -224,6 +258,12 @@ export function deduplicateChecks(checks: CheckItemSnapshot[]): CheckItemSnapsho
 		if (prevPending && !nextPending) {
 			continue;
 		}
+		// Never let a later cancelled summary mask a failure of the surviving run.
+		if (isCheckRealFailure(existing) && isCheckRealFailure(c) &&
+			Boolean(existing.replacementRunId) !== Boolean(c.replacementRunId)) {
+			if (existing.replacementRunId) byKey.set(key, c);
+			continue;
+		}
 		const prevTs = checkTimestamp(existing);
 		const nextTs = checkTimestamp(c);
 		if (nextTs > prevTs) {
@@ -262,6 +302,7 @@ export function classifyChecks(
 	let pendingCount = 0;
 	let passedCount = 0;
 	let cancelledCount = 0;
+	const replacementRuns = new Set<number>();
 
 	for (const c of deduped) {
 		if (isCheckPending(c)) {
@@ -270,6 +311,10 @@ export function classifyChecks(
 		}
 		if (c.conclusion === "CANCELLED" || c.conclusion === "STALE") {
 			cancelledCount++;
+			continue;
+		}
+		if (c.conclusion === "FAILURE" && c.replacementRunId && !options.checksTruncated) {
+			replacementRuns.add(c.replacementRunId);
 			continue;
 		}
 		if (isCheckRealFailure(c)) {
@@ -314,7 +359,7 @@ export function classifyChecks(
 
 	// Even ignored siblings can keep a failed Actions run open and prevent rerunning it.
 	const activeSiblings = countSiblings(allDeduped, failures, options);
-	pendingCount = Math.max(pendingCount, activeSiblings);
+	pendingCount = Math.max(pendingCount, activeSiblings, replacementRuns.size);
 	const cancelledOnly = failures.length === 0 && pendingCount === 0 && cancelledCount > 0 && passedCount === 0;
 	const allGreen = failures.length === 0 && pendingCount === 0 && passedCount > 0;
 
@@ -325,6 +370,7 @@ export function classifyChecks(
 		pendingCount,
 		passedCount,
 		cancelledOnly,
+		replacementRuns: [...replacementRuns],
 		allGreen,
 	};
 }
@@ -347,6 +393,7 @@ export function extractWorkflowRunId(url: string | undefined): string | undefine
 export function toCheckSnapshot(c: PrCheckItem): CheckItemSnapshot {
 	return {
 		kind: c.kind ?? "check_run", name: c.name, workflowName: c.workflow,
+		runId: c.runId, replacementRunId: c.replacementRunId,
 		status: c.status.toUpperCase(), conclusion: c.conclusion.toUpperCase() || null,
 		detailsUrl: c.url, startedAt: c.startedAt ?? c.timestamp, completedAt: c.completedAt, runCreatedAt: c.runCreatedAt,
 	};
@@ -356,6 +403,7 @@ function toPrCheck(c: CheckItemSnapshot): PrCheckItem {
 	const pending = isCheckPending(c);
 	return {
 		kind: c.kind, name: c.name, workflow: c.workflowName,
+		runId: c.runId, replacementRunId: c.replacementRunId,
 		status: pending && c.kind === "status_context" ? "PENDING" : c.status,
 		conclusion: pending ? "" : c.conclusion ?? "", url: c.detailsUrl,
 		timestamp: c.completedAt ?? c.startedAt, startedAt: c.startedAt, completedAt: c.completedAt, runCreatedAt: c.runCreatedAt,
