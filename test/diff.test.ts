@@ -854,9 +854,59 @@ describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", 
 		for (const both of [[...checks, failed], [failed, ...checks]]) {
 			assert.equal(classifyChecks(both).failures[0]?.detailsUrl, "real");
 		}
-		const done = { ...snap, checks: [...checks, { ...failed, conclusion: "SUCCESS", completedAt: "2026-12-28T10:18:00Z" }] };
+		const done = { ...snap, checks: [...parseContextNodes(nodes), { ...failed, conclusion: "SUCCESS", completedAt: "2026-12-28T10:18:00Z" }] };
 		assert.equal(applyPollSnapshots(store, [done], { now: 90_000, viewerLogin: null }).newItems[0]?.kind, "ci_passed");
 		assert.equal(watch.replacementRuns, undefined);
+	});
+
+	it("cannot deduplicate away the active replacement behind a success or ignored job", () => {
+		const summary = { name: "summary", status: "COMPLETED", conclusion: "FAILURE" };
+		const old = { ...summary, completedAt: "2026-12-28T09:40:00Z" };
+		const success = { ...summary, conclusion: "SUCCESS", completedAt: "2026-12-28T09:45:00Z" };
+		const cancelled = { ...summary, replacementRunId: 2, completedAt: "2026-12-28T09:50:00Z" };
+		const ignored = { name: "optional", status: "IN_PROGRESS", conclusion: "" };
+		const ignoreChecks = [{ name: "optional" }];
+		for (const order of [[old, success, cancelled], [success, cancelled, old], [cancelled, old, success]]) {
+			for (const checks of [[...order, ignored], [ignored, ...order.toReversed()]]) {
+				const options = { rollupState: "FAILURE", ignoreChecks };
+				assert.equal(classifyPrChecks(checks, false, ignoreChecks, options).state, "pending");
+				const result = classifyChecks(checks.map(c => ({ kind: "check_run", ...c })), options);
+				assert.equal(result.allGreen, false);
+				assert.equal(result.pendingCount, 1);
+			}
+		}
+	});
+
+	it("retires only queued superseded jobs and re-arms their names for the replacement", () => {
+		for (const scenario of ["alone", "mixed", "dispatched"]) {
+			const store = createEmptyStore("/tmp/proj", "acme/app");
+			addWatched(store, baseSnapshot());
+			const summary = { kind: "check_run" as const, name: "summary", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "run1" };
+			const other = scenario === "mixed" ? [{ ...summary, name: "lint", detailsUrl: "lint" }] : [];
+			const poll = (snap: PrSnapshot, dispatchedIds?: Set<number>) =>
+				applyPollSnapshots(store, [snap], { now: 2_000, viewerLogin: null, dispatchedIds });
+			const item = poll(baseSnapshot({ checks: [summary, ...other] })).newItems[0]!;
+			const active = baseSnapshot({ checks: [{ ...summary, replacementRunId: 2 }, ...other] });
+			const result = poll(active, scenario === "dispatched" ? new Set([item.id]) : undefined);
+			if (scenario === "dispatched") {
+				assert.equal(item.status, "open");
+				assert.equal(item.details.failedChecks?.[0]?.name, "summary");
+				item.status = "done";
+				syncWatermarkOnDone(store.watchedPrs[prKey(active.repo, active.number)]!, item, active, null);
+			} else if (scenario === "mixed") {
+				assert.deepEqual(item.details.failedChecks?.map(c => c.name), ["lint"]);
+				assert.equal(item.status, "open");
+			} else {
+				assert.deepEqual(result.autoClosedItemIds, [item.id]);
+				assert.equal(item.status, "done");
+			}
+			const failed = baseSnapshot({ checks: [{ ...summary, detailsUrl: "run2" }, ...other] });
+			poll(failed);
+			const replacement = store.items.find(i => i.status === "open")!;
+			assert.equal(replacement.details.failedChecks?.at(-1)?.detailsUrl, "run2");
+			replacement.status = "done";
+			assert.deepEqual(poll(failed).newItems, []);
+		}
 	});
 
 	it("does not flush superseded failures alongside a different current failure", () => {

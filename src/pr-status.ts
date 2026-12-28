@@ -52,7 +52,7 @@ export function prFacts(snapshot: PrSnapshot | FlowSnapshot, checks: ClassifiedC
 		headRefOid: snapshot.headRefOid, mergeable: snapshot.mergeable,
 		approvers, unresolvedHumanThreads, requestedReviewers: snapshot.requestedReviewers,
 		passedCount: checks.passedCount, pendingCount: checks.pendingCount,
-		replacementRuns: checks.replacementRuns.length ? checks.replacementRuns : undefined,
+		replacementRuns: checks.superseded.length ? [...new Set(checks.superseded.map(c => c.replacementRunId!))] : undefined,
 		failedCheckNames: checks.failures.map(checkDisplayName), pendingCheck: pending && checkDisplayName(pending),
 		checksPartial: snapshot.checksPartial || snapshot.checksTruncated,
 		mergeQueueState: mq?.state,

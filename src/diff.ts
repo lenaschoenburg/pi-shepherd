@@ -782,25 +782,39 @@ export function applyPollSnapshots(
 			wm.pendingCiFailure = undefined;
 		}
 
-		// If all failures cleared on re-run, auto-close open `ci_failed` items for this SHA
-		if (classified.failures.length === 0) {
-			wm.pendingCiFailure = undefined;
-			if (classified.pendingCount === 0 && classified.passedCount > 0) {
-				for (const item of store.items) {
-					if (
-						item.repo === snap.repo &&
-						item.prNumber === snap.number &&
-						item.kind === "ci_failed" &&
-						item.headSha === snap.headRefOid &&
-						item.status === "open"
-					) {
-						item.status = "done";
+		// A wake may already be queued or dispatched when GitHub reports cancellation.
+		if (classified.allGreen || classified.superseded.length) {
+			// Re-arm the name, but never repeatedly wake for a live replacement failure.
+			const retired = new Set(classified.superseded.map(checkDisplayName));
+			for (const failure of classified.failures) retired.delete(checkDisplayName(failure));
+			for (const item of store.items) {
+				if (item.repo !== snap.repo || item.prNumber !== snap.number || item.kind !== "ci_failed" ||
+					item.headSha !== snap.headRefOid || item.status !== "open") continue;
+				if (!classified.allGreen) {
+					const previous = item.details.failedChecks;
+					if (!previous?.length || options.dispatchedIds?.has(item.id)) continue;
+					const keep = previous.filter(f => !classified.superseded.some(c =>
+						c.detailsUrl === f.detailsUrl && checkDisplayName(c) === checkDisplayName(f)));
+					if (keep.length === previous.length) continue;
+					// The replacement may already have failed by the time we see the cancellation.
+					for (const f of previous) if (!keep.includes(f)) retired.add(checkDisplayName(f));
+					if (keep.length) {
+						item.details.failedChecks = keep;
+						item.summary = formatCiFailureSummary(keep);
 						item.updatedAt = now;
-						item.resolutionNote = "Checks passed on rerun";
-						result.autoClosedItemIds.push(item.id);
+						result.updatedItemIds.push(item.id);
+						continue;
 					}
 				}
+				item.status = "done";
+				item.updatedAt = now;
+				item.resolutionNote = classified.allGreen ? "Checks passed on rerun" : "Cancelled run superseded";
+				result.autoClosedItemIds.push(item.id);
 			}
+			if (retired.size) wm.seenFailedCheckNames = wm.seenFailedCheckNames.filter(name => !retired.has(name));
+		}
+		if (classified.failures.length === 0) {
+			wm.pendingCiFailure = undefined;
 		} else {
 			const seenFailSet = new Set(wm.seenFailedCheckNames);
 			const unseenFailures = classified.failures.filter((f) => !seenFailSet.has(checkDisplayName(f)));

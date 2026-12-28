@@ -164,7 +164,7 @@ export interface ClassifiedChecks {
 	failures: FailedCheckInfo[];
 	activeSiblings: number;
 	pendingCount: number;
-	replacementRuns: number[];
+	superseded: CheckItemSnapshot[];
 	passedCount: number;
 	cancelledOnly: boolean;
 	allGreen: boolean;
@@ -258,12 +258,6 @@ export function deduplicateChecks(checks: CheckItemSnapshot[]): CheckItemSnapsho
 		if (prevPending && !nextPending) {
 			continue;
 		}
-		// Never let a later cancelled summary mask a failure of the surviving run.
-		if (isCheckRealFailure(existing) && isCheckRealFailure(c) &&
-			Boolean(existing.replacementRunId) !== Boolean(c.replacementRunId)) {
-			if (existing.replacementRunId) byKey.set(key, c);
-			continue;
-		}
 		const prevTs = checkTimestamp(existing);
 		const nextTs = checkTimestamp(c);
 		if (nextTs > prevTs) {
@@ -288,7 +282,12 @@ export function classifyChecks(
 	const hadRawFailureOrCancelled = checks.some(
 		(c) => !isCheckPending(c) && (isCheckRealFailure(c) || c.conclusion === "CANCELLED" || c.conclusion === "STALE")
 	);
-	const allDeduped = deduplicateChecks(checks);
+	// The replacement can still be running even if a third run has a newer
+	// successful job. Keep that pending signal independent of job deduplication.
+	const superseded = options.checksTruncated ? [] : checks.filter(c =>
+		c.replacementRunId && c.conclusion === "FAILURE" &&
+		!matchesIgnoreCheckRule(c, options.baseRefName, options.ignoreChecks, options.isStacked));
+	const allDeduped = deduplicateChecks(superseded.length ? checks.filter(c => !c.replacementRunId) : checks);
 	let ignoredPendingCount = 0;
 	const deduped: CheckItemSnapshot[] = [];
 	for (const c of allDeduped) {
@@ -302,7 +301,6 @@ export function classifyChecks(
 	let pendingCount = 0;
 	let passedCount = 0;
 	let cancelledCount = 0;
-	const replacementRuns = new Set<number>();
 
 	for (const c of deduped) {
 		if (isCheckPending(c)) {
@@ -311,10 +309,6 @@ export function classifyChecks(
 		}
 		if (c.conclusion === "CANCELLED" || c.conclusion === "STALE") {
 			cancelledCount++;
-			continue;
-		}
-		if (c.conclusion === "FAILURE" && c.replacementRunId && !options.checksTruncated) {
-			replacementRuns.add(c.replacementRunId);
 			continue;
 		}
 		if (isCheckRealFailure(c)) {
@@ -359,7 +353,7 @@ export function classifyChecks(
 
 	// Even ignored siblings can keep a failed Actions run open and prevent rerunning it.
 	const activeSiblings = countSiblings(allDeduped, failures, options);
-	pendingCount = Math.max(pendingCount, activeSiblings, replacementRuns.size);
+	pendingCount = Math.max(pendingCount, activeSiblings, superseded.length ? 1 : 0);
 	const cancelledOnly = failures.length === 0 && pendingCount === 0 && cancelledCount > 0 && passedCount === 0;
 	const allGreen = failures.length === 0 && pendingCount === 0 && passedCount > 0;
 
@@ -370,7 +364,7 @@ export function classifyChecks(
 		pendingCount,
 		passedCount,
 		cancelledOnly,
-		replacementRuns: [...replacementRuns],
+		superseded,
 		allGreen,
 	};
 }
