@@ -198,6 +198,7 @@ export interface PrSnapshot {
 	reviews: ReviewSnapshot[];
 	reviewThreads: ReviewThreadSnapshot[];
 	issueComments: IssueCommentSnapshot[];
+	retryNote?: string;
 	/** GitHub's aggregate statusCheckRollup state (SUCCESS | PENDING | EXPECTED | FAILURE | ERROR). */
 	rollupState?: string;
 	/** True when check pagination hit its page cap before exhausting all contexts. */

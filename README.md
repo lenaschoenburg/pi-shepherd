@@ -131,6 +131,8 @@ Optional. Machine-specific limits and environment variables that don't belong in
 
 An active delivery flow owns passive automation for its repository and PR number, including while paused. Watching still updates status and ETAs, and explicit `onGreen` requests still fire.
 
+For an explicit `onGreen` request, Shepherd also looks for `Found flaky tests!` warnings from successful checks on that commit, including earlier attempts. This best-effort note lists up to five test names (first eight annotations of up to 100 annotated checks from the first 400 checks). No artifacts are downloaded. A missing note does not guarantee a retry-free run, and warnings never change CI state.
+
 ## Sidebar legend
 
 - **Issues:** `○` backlog/todo (gray) · `◐` in progress (yellow) · `◕` in review (blue) · `✓` done (purple)

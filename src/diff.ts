@@ -873,9 +873,7 @@ export function applyPollSnapshots(
 			const item = allocateItem(store, options.ownedPrs, snap, now, {
 				kind: "ci_passed",
 				actorKind: "ci",
-				summary: note
-					? `CI passed (${classified.passedCount} checks) — ${note}`
-					: `CI passed (${classified.passedCount} checks)`,
+				summary: [`CI passed (${classified.passedCount} checks)`, note, snap.retryNote].filter(Boolean).join(" — "),
 				details: {
 					onGreenNote: note,
 				},

@@ -1,4 +1,4 @@
-import { markReplacements, appendPendingSuiteChecks, isCheckPending, isCheckRealFailure, parseContextNodes, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
+import { classifyChecks, markReplacements, appendPendingSuiteChecks, isCheckPending, isCheckRealFailure, parseContextNodes, type RawContextNode, type RawCheckSuiteNode } from "./checks.ts";
 import { threadComments } from "./feedback.ts";
 /**
  * Thin GitHub (`gh`) and local `git worktree` I/O layer.
@@ -9,6 +9,7 @@ import path from "node:path";
 import type {
 	CheckItemSnapshot,
 	GraphqlRateLimit,
+	IgnoreCheckRule,
 	IssueCommentSnapshot,
 	MergeQueueEntrySnapshot,
 	MergeQueuePeerSnapshot,
@@ -524,12 +525,47 @@ async function fetchMergeQueueDetails(
 		?.repository?.pullRequest?.mergeQueueEntry ?? undefined;
 }
 
+// The rollup only shows the latest attempt. Look at annotated successes on
+// this exact commit, including earlier attempts, only for one-shot green reports.
+async function greenRetryNote(exec: ExecFn, repo: string, sha: string, signal?: AbortSignal): Promise<string | undefined> {
+	if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[a-f\d]{40}$/i.test(sha)) return;
+	const deadline = AbortSignal.timeout(12_000);
+	const options = { signal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+	try {
+		const ids: string[] = [];
+		for (let page = 1; page <= 4 && ids.length < 100; page++) {
+			const runs = await exec("gh", ["api", `repos/${repo}/commits/${sha}/check-runs?filter=all&per_page=100&page=${page}`,
+				"--jq", '[.total_count, [.check_runs[] | select(.conclusion == "success" and .output.annotations_count > 0) | .node_id]]'], options);
+			if (runs.code || options.signal.aborted) return;
+			const [total, annotated] = JSON.parse(runs.stdout) as [number, string[]];
+			ids.push(...annotated.slice(0, 100 - ids.length));
+			if (page * 100 >= total) break;
+		}
+		if (!ids.length) return;
+		const query = `query { nodes(ids: ${JSON.stringify(ids)}) {
+			... on CheckRun { annotations(first: 8) { nodes { annotationLevel message } } }
+		} }`;
+		const warnings = await exec("gh", ["api", "graphql", "-f", `query=${query}`, "--jq",
+			'.data.nodes[]?.annotations.nodes[]? | select(.annotationLevel == "WARNING" and (.message | startswith("Found flaky tests!"))) | .message'], options);
+		if (warnings.code) return;
+		const tests = new Set<string>();
+		for (const line of warnings.stdout.replaceAll("\\n", "\n").split(/\r?\n/)) {
+			const name = line.trim().split(/[\s[(]/, 1)[0]!;
+			if (name.length <= 200 && /^(?:[\w$]+\.)+[\w$]+$/.test(name)) tests.add(name);
+			if (tests.size === 5) break;
+		}
+		if (tests.size) return `Flaky tests reported on this commit: ${[...tests].join(", ")}`;
+	} catch {
+		// Optional annotation access must never block a green notification.
+	}
+}
+
 export async function fetchPrSnapshots(
 	exec: ExecFn,
 	repo: string,
 	prNumbers: number[],
 	signal?: AbortSignal,
-	options?: { knownGreenShas?: ReadonlyMap<number, string> }
+	options?: { knownGreenShas?: ReadonlyMap<number, string>; onGreen?: ReadonlySet<number>; ignoreChecks?: readonly IgnoreCheckRule[] }
 ): Promise<{
 	viewerLogin: string | null;
 	snapshots: PrSnapshot[];
@@ -670,6 +706,9 @@ ${PR_FIELDS_FRAGMENT}`;
 				}
 			}
 			const mergeQueueEntry = parseMergeQueueEntry(mqRaw);
+			const retryNote = state === "OPEN" && options?.onGreen?.has(prNum) && classifyChecks(checks, {
+				baseRefName: raw.baseRefName, ignoreChecks: options.ignoreChecks, rollupState, checksTruncated,
+			}).allGreen ? await greenRetryNote(exec, repo, headOid, signal) : undefined;
 
 			snapshots.push({
 				repo,
@@ -692,6 +731,7 @@ ${PR_FIELDS_FRAGMENT}`;
 				reviews,
 				reviewThreads: threads,
 				issueComments,
+				...(retryNote ? { retryNote } : {}),
 				...(rollupState ? { rollupState } : {}),
 				...(checksTruncated ? { checksTruncated: true } : {}),
 				checks,

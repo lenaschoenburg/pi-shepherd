@@ -1366,11 +1366,13 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 					}
 				}
 
+				const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 				const [worktrees, ...repoResults] = await Promise.all([
 					discoverWorktrees(exec, projectRoot),
 					...Array.from(byRepo.entries()).map(([repo, nums]) =>
 						fetchPrSnapshots(exec, repo, nums, controller.signal, {
-							knownGreenShas: knownGreenByRepo.get(repo),
+							knownGreenShas: knownGreenByRepo.get(repo), ignoreChecks,
+							onGreen: new Set(nums.filter(n => store.watchedPrs[prKey(repo, n)]?.onGreen)),
 						})
 					),
 				]);
@@ -1391,7 +1393,6 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 					allSnapshots.push(...res.snapshots);
 				}
 
-				const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 				const pollNowMs = Date.now();
 				const diff = applyPollSnapshots(store, allSnapshots, {
 					ownedPrs: flowController.getOwnedPrKeys(),
@@ -1472,23 +1473,24 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 	): Promise<{
 		added: number[];
 		updated: number[];
-		alreadyGreen: number[];
+		alreadyGreen: Map<number, string | undefined>;
 		missing: number[];
 		backfilledCount: number;
 	}> {
 		const unique = Array.from(new Set(prNumbers.filter((n) => Number.isInteger(n) && n > 0)));
 		const added: number[] = [];
 		const updated: number[] = [];
-		const alreadyGreen: number[] = [];
+		const alreadyGreen = new Map<number, string | undefined>();
 		let backfilledCount = 0;
 
 		if (unique.length === 0) {
 			return { added, updated, alreadyGreen, missing: [], backfilledCount };
 		}
 
+		const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 		const [worktrees, fetched] = await Promise.all([
 			discoverWorktrees(exec, projectRoot),
-			fetchPrSnapshots(exec, repo, unique, options.signal),
+			fetchPrSnapshots(exec, repo, unique, options.signal, { ignoreChecks, onGreen: options.onGreen ? new Set(unique) : undefined }),
 		]);
 		cachedWorktrees = worktrees;
 		store = reloadStoreFromDisk(store);
@@ -1496,7 +1498,6 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 		if (!store.defaultRepo) store.defaultRepo = repo;
 
 		const now = Date.now();
-		const ignoreChecks = loadProjectIgnoreChecks(projectRoot);
 		const botLogins = loadBotLogins(projectRoot);
 		const backfillSnapshots = [];
 		const ciStats = ensureCiTimingStats(store.ciStats);
@@ -1588,7 +1589,7 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 			Object.assign(store.watchedPrs[key]!, prFacts(snap, classified, { viewerLogin: store.viewerLogin, botLogins, ignoreChecks }));
 			if (options.onGreen) {
 				if (classified.allGreen) {
-					alreadyGreen.push(snap.number);
+					alreadyGreen.set(snap.number, snap.retryNote);
 				} else {
 					const entry = store.watchedPrs[key]!;
 					entry.onGreen = options.onGreen;
@@ -2091,14 +2092,14 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 							messages.push(`Already watching: ${sub.updated.map((n) => `#${n}`).join(", ")}.`);
 						}
 						if (onGreen) {
-							const armedFor = [...sub.added, ...sub.updated].filter((n) => !sub.alreadyGreen.includes(n));
+							const armedFor = [...sub.added, ...sub.updated].filter((n) => !sub.alreadyGreen.has(n));
 							if (armedFor.length > 0) {
 								const label = typeof onGreen === "string" ? ` (${onGreen})` : "";
 								messages.push(`Armed one-shot onGreen${label} for ${armedFor.map((n) => `#${n}`).join(", ")}.`);
 							}
-							if (sub.alreadyGreen.length > 0) {
+							if (sub.alreadyGreen.size > 0) {
 								messages.push(
-									`Already green right now (no need to wait): ${sub.alreadyGreen.map((n) => `#${n}`).join(", ")}.`
+									`Already green right now (no need to wait): ${[...sub.alreadyGreen].map(([n, note]) => note ? `#${n} (${note})` : `#${n}`).join(", ")}.`
 								);
 							}
 						}

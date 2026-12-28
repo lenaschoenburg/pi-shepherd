@@ -12,7 +12,7 @@ import {
 	syncWatermarkOnDone,
 } from "../src/diff.ts";
 import { classifyPrChecks, markReplacements, parseCheckContextNodes, parseContextNodes } from "../src/checks.ts";
-import { parseWorktreePorcelain } from "../src/github.ts";
+import { fetchPrSnapshots, parseWorktreePorcelain, type ExecFn } from "../src/github.ts";
 import { parseEpicTopology, selectEpicWatchPrNumbers, sortPrsInStackOrder } from "../src/epic.ts";
 import {
 	createEmptyStore,
@@ -771,6 +771,47 @@ describe("self-authorship vs. Pi reply self-echo", () => {
 });
 
 describe("CI failure coalescing, SHA superseding, rerun recovery, and onGreen", () => {
+	it("reports bounded flaky-test warnings only for green subscriptions, without gating green", async () => {
+		const headRefOid = "a".repeat(40);
+		let retryRequests = 0;
+		let status = "IN_PROGRESS";
+		let unavailable = false;
+		const exec: ExecFn = async (_cmd, args) => {
+			const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+			if (args[1]?.includes("/check-runs?")) {
+				retryRequests++;
+				assert.ok(args[1].startsWith(`repos/acme/app/commits/${headRefOid}/check-runs?filter=all&per_page=100&page=`));
+				if (unavailable) throw new Error("annotation access unavailable");
+				return ok(JSON.stringify([1_000, retryRequests === 4 ? ["run-id"] : []]));
+			}
+			if (args.includes("--jq")) {
+				assert.ok(args.some(a => a.includes('nodes(ids: ["run-id"])')));
+				return ok("Found flaky tests!\\n  pkg.BackupTest.retried[case]\npkg.BackupTest.retried\nnot an instruction\nother.IT.works()");
+			}
+			const nodes = [{ name: "Tests", status, conclusion: status === "COMPLETED" ? "SUCCESS" : null }];
+			const commit = { statusCheckRollup: { contexts: { nodes } } };
+			const pr = { number: 101, headRefOid, state: "OPEN", commits: { nodes: [{ commit }] } };
+			return ok(JSON.stringify({ data: { repository: { pr_101: pr } } }));
+		};
+		const fetch = async (notify: boolean) => (await fetchPrSnapshots(exec, "acme/app", [101], undefined,
+			{ onGreen: new Set(notify ? [101] : []) })).snapshots[0]!;
+		await fetch(true);
+		status = "COMPLETED";
+		await fetch(false);
+		assert.equal(retryRequests, 0);
+		const store = createEmptyStore("/tmp/proj", "acme/app");
+		addWatched(store, baseSnapshot({ headRefOid }), { onGreen: "notify me" });
+		const snap = await fetch(true);
+		const item = applyPollSnapshots(store, [snap], { now: 2_000, viewerLogin: null }).newItems[0]!;
+		assert.equal(item.kind, "ci_passed");
+		assert.equal(item.summary, "CI passed (1 checks) — notify me — Flaky tests reported on this commit: pkg.BackupTest.retried, other.IT.works");
+		unavailable = true;
+		const failed = await fetch(true);
+		assert.equal(failed.retryNote, undefined);
+		assert.ok(classifyChecks(failed.checks).allGreen);
+		assert.equal(retryRequests, 5);
+	});
+
 	it("defers a cancelled workflow's failed summary only while a matching duplicate is live", () => {
 		const store = createEmptyStore("/tmp/proj", "acme/app");
 		const watch = addWatched(store, baseSnapshot(), { onGreen: true });
