@@ -1,11 +1,97 @@
-import { defineFacet, untilAborted } from "@earendil-works/pi-roam/v1";
-import { admitOwner, serveSelections } from "@earendil-works/pi-roam/v1/server";
+import { type Ctx, defineFacet, type PiRoamPrincipal, sessionOf, untilAborted } from "@earendil-works/pi-roam/v1";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
+import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
+import {
+	admitOwner,
+	makeWorkspace,
+	OneThing,
+	ServerRuntime,
+	serveMarks,
+	serveSelections,
+	Things,
+	WorkspaceKindOf,
+} from "@earendil-works/pi-roam/v1/server";
+import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
+import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { call, snapshot } from "./bridge.ts";
-import { codingProjects, Desk, Pulse, sessions } from "./contract.ts";
+import {
+	allMainThreads,
+	codingProjects,
+	Desk,
+	Pulse,
+	primary,
+	primarySessions,
+	SeedConversation,
+	StartConversation,
+	sessions,
+} from "./contract.ts";
 import { dir, library, pulse, savedProjects } from "./local.ts";
 
 export default defineFacet((host) => {
-	serveSelections(host, [codingProjects, sessions]);
+	serveMarks(host, [primary]);
+	serveSelections(host, [codingProjects, sessions, primarySessions, allMainThreads]);
+	host.serve(
+		StartConversation,
+		({ workspace }, principal, _admitted, self) => {
+			const runtime = self.registry(ServerRuntime);
+			const project = self.get(WorkspaceKindOf, { workspace });
+			const device = self.get(OneThing, { kind: ThisDevice.name });
+			const location = async (folder: string, ctx: Ctx<PiRoamPrincipal>) => {
+				const defaults = await nearestDefaults(workspace, ctx);
+				const choice = defaults.location;
+				if (
+					project.kind.value !== Project.name ||
+					choice?.kind !== "folder" ||
+					choice.location.machine !== device.thing.value ||
+					choice.location.folder !== folder
+				)
+					throw new Error("Project location changed");
+				return choice;
+			};
+			let making = false;
+			return {
+				preview: async ({ session }, ctx) => {
+					const source = JSON.parse(await call(dir, session, "handoff"));
+					await location(source.folder, ctx);
+					return source.text;
+				},
+				create: async ({ text, folder, model }, ctx) => {
+					if (principal.kind !== "person" || making) throw new Error("Cannot start a conversation now");
+					making = true;
+					try {
+						const place = await location(folder, ctx);
+						const made = await makeWorkspace(
+							await ctx.get(Things, {}),
+							SessionWorkspace,
+							{
+								workspace,
+								name: "Project conversation",
+								input: { shared: false, location: place, model },
+								by: { kind: "person", person: principal.person },
+							},
+							ctx,
+						);
+						const session = sessionOf(made.workspace);
+						// A client never chooses the target of a history write. Only the private session just made can receive it.
+						if (text) {
+							try {
+								await runtime.value.host.root(
+									async (root) => (await root.get(SeedConversation, { session })).seed({ text }, root),
+									ctx,
+								);
+							} catch {
+								return { session, imported: false };
+							}
+						}
+						return { session, imported: true };
+					} finally {
+						making = false;
+					}
+				},
+			};
+		},
+		{ admit: admitOwner },
+	);
 	host.serve(
 		Pulse,
 		() => ({

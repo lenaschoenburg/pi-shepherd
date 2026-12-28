@@ -37,6 +37,7 @@ export interface Exchange {
 }
 export interface Coordinator {
 	token: string;
+	canPreview?: boolean;
 	blocked?: string;
 	recent: Exchange[];
 }

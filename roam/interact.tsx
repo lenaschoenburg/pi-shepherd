@@ -11,12 +11,18 @@ export type Controls = {
 	pending: boolean;
 	submit: (project: Session, request: DeskRequest, label: string) => Promise<boolean>;
 	discuss: (project: Session, card: Card) => void;
+	destination: (project: Session) => string;
 };
 
-export function useControls(held: Connection, discuss: Controls["discuss"]) {
+export function useControls(
+	held: Connection | undefined,
+	discuss: Controls["discuss"],
+	destination: Controls["destination"],
+) {
 	const action = useAction(held);
 	const [notice, setNotice] = useState("");
 	const submit: Controls["submit"] = async (project, request, label) => {
+		if (!held) return false;
 		const result = await action.run((ctx) => held.plain.act({ session: project.session, ...request }, ctx));
 		if (result.kind === "busy") return false;
 		if (result.kind === "done" && result.value === "ok") {
@@ -31,7 +37,7 @@ export function useControls(held: Connection, discuss: Controls["discuss"]) {
 		return false;
 	};
 	return {
-		controls: { pending: action.pending, submit, discuss },
+		controls: { pending: action.pending, submit, discuss, destination },
 		status: notice && (
 			<div className={styles.notice}>
 				<output>{notice}</output>

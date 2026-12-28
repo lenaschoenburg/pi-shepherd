@@ -6,29 +6,63 @@ type Manager = ExtensionContext["sessionManager"];
 const REQUEST = "shepherd-roam-request";
 const PREFIX = "Private request from the Roam owner (not a flow approval or public reply):\n\n";
 
-/** Only show Roam-initiated exchanges, never a nearby terminal, wake, tool or thinking message. */
-export function recentExchanges(entries: ReturnType<Manager["buildSessionProjection"]>["entries"]): Exchange[] {
-	const recent: Exchange[] = [];
+type Entries = ReturnType<Manager["buildSessionProjection"]>["entries"];
+
+// The normal board must never include a terminal exchange. Only the explicit import preview opts into it.
+function exchanges(entries: Entries, scope: "roam" | "handoff"): Exchange[] {
+	const turns: Exchange[] = [];
 	let pending: Exchange | undefined;
 	for (const { sourceEntry, messages } of entries) {
+		const msg = messages[0];
 		if (sourceEntry.type === "custom_message" || (sourceEntry.type === "message" && sourceEntry.message.role === "user")) {
-			pending = undefined;
-			if (sourceEntry.type !== "custom_message" || sourceEntry.customType !== REQUEST) continue;
-			const prompt = messages[0]?.role === "custom" ? messages[0].content : undefined;
-			if (typeof prompt !== "string" || !prompt.startsWith(PREFIX)) continue;
-			pending = { at: Date.parse(sourceEntry.timestamp), question: prompt.slice(PREFIX.length) };
-			recent.push(pending);
+			pending = undefined; // Even an omitted input or unrelated wake ends the previous exchange.
+			let question: string | undefined;
+			if (sourceEntry.type === "custom_message" && sourceEntry.customType === REQUEST && msg?.role === "custom" &&
+				typeof msg.content === "string" && msg.content.startsWith(PREFIX)) {
+				question = msg.content.slice(PREFIX.length);
+			} else if (scope === "handoff" && msg?.role === "user") {
+				question = typeof msg.content === "string" ? msg.content : msg.content.flatMap(p => p.type === "text" ? [p.text] : []).join("\n");
+			}
+			if (question) {
+				pending = { at: Date.parse(sourceEntry.timestamp), question };
+				turns.push(pending);
+			}
 			continue;
 		}
-		if (!pending || sourceEntry.type !== "message") continue;
-		const message = messages[0];
-		if (message?.role !== "assistant" || message.stopReason !== "stop" || message.endTurn === false ||
-			message.content.some(c => c.type === "toolCall")) continue;
-		const text = message.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n");
-		pending.answer = text.length > 12000 ? `${text.slice(0, 12000)}… (continued in Pi)` : text;
+		if (!pending || sourceEntry.type !== "message" || msg?.role !== "assistant") continue;
+		if (msg.stopReason !== "stop" || msg.endTurn === false || msg.content.some(c => c.type === "toolCall")) continue;
+		const text = msg.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n");
+		pending.answer = scope === "roam" && text.length > 12000 ? `${text.slice(0, 12000)}… (continued in Pi)` : text;
 		pending = undefined;
 	}
-	return recent.slice(-5).reverse();
+	return turns;
+}
+
+export function recentExchanges(entries: Entries): Exchange[] {
+	return exchanges(entries, "roam").slice(-5).reverse();
+}
+
+/** Active projection only, not raw JSONL, abandoned branches or messages removed by context edits. */
+export function handoffText(entries: Entries): string {
+	const summary = entries.findLast(e => e.messages[0]?.role === "compactionSummary")?.messages[0];
+	const sections: string[] = [];
+	if (summary?.role === "compactionSummary" && summary.summary) {
+		const recap = summary.summary.length > 16000 ? summary.summary.slice(0, 15900) + "\n[Summary shortened]" : summary.summary;
+		sections.push(`Earlier CLI summary:\n${recap}`);
+	}
+	// Fit whole exchanges newest first, leaving room for the omission notice and the next user request.
+	const turns = exchanges(entries, "handoff").filter(t => t.answer);
+	let room = 47800 - (sections[0]?.length ?? 0);
+	const selected: string[] = [];
+	for (const { question, answer } of turns.reverse()) {
+		const turn = `User: ${question}\n\nAssistant: ${answer}`;
+		if (turn.length + 2 > room) break;
+		selected.push(turn);
+		room -= turn.length + 2;
+	}
+	if (!sections.length && !selected.length) return "";
+	if (selected.length < turns.length) sections.push(`[${turns.length - selected.length} earlier exchanges omitted]`);
+	return sections.concat(selected.reverse()).join("\n\n");
 }
 
 /** A send is for this session and this idle turn only. No deferred delivery or automatic retries. */
@@ -44,10 +78,14 @@ export function deskChat(manager: Manager, blocked: () => string | undefined) {
 			recent = recentExchanges(manager.buildSessionProjection().entries);
 			leaf = current;
 		}
-		return { token, blocked: reason, recent };
+		return { token, canPreview: true, blocked: reason, recent };
 	}
 	return {
 		view,
+		handoff() {
+			if (blocked()) throw new Error("Wait until Pi is idle before exporting");
+			return handoffText(manager.buildSessionProjection().entries);
+		},
 		take(request: DeskRequest) {
 			const now = view();
 			if (now.blocked || now.token !== request.token || request.id || !request.message.trim()) throw new Error("Session changed");

@@ -1,6 +1,6 @@
-import { method, obj, Server, str } from "@earendil-works/pi-roam/v1";
+import { bool, marked, method, obj, Server, Session, SessionId, str, WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
-import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
+import { ModelChoiceOrNull, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { deskPlugin } from "./plugin.ts";
 
 export const projectView = deskPlugin.view("project");
@@ -13,6 +13,45 @@ export const sessions = deskPlugin.selection("sessions", {
 	kinds: [SessionWorkspace],
 	depth: "here",
 	sort: [{ by: "touchedAt", dir: "desc" }],
+});
+
+export const primary = deskPlugin.mark("primary", bool(), false);
+export const allMainThreads = deskPlugin.selection("all-main-threads", {
+	kinds: [SessionWorkspace],
+	depth: "everything",
+	where: marked(primary, true),
+	sort: [{ by: "madeAt", dir: "asc" }],
+});
+export const primarySessions = deskPlugin.selection("primary-sessions", {
+	kinds: [SessionWorkspace],
+	depth: "here",
+	where: marked(primary, true),
+	sort: [{ by: "madeAt", dir: "asc" }],
+});
+export const historyEntry = deskPlugin.entry<string>("cli-history");
+export const HISTORY_LIMIT = 48000;
+const history = str({ max: HISTORY_LIMIT });
+export const StartConversation = deskPlugin.remote("start-conversation", {
+	version: 1,
+	params: { workspace: WorkspaceId },
+	hostAddress: () => Server(),
+	admission: obj({}),
+	state: {},
+	methods: {
+		preview: method(obj({ session: str({ max: 36 }) }), history),
+		create: method(
+			obj({ text: history, folder: str({ max: 4096 }), model: ModelChoiceOrNull }),
+			obj({ session: SessionId, imported: bool() }),
+		),
+	},
+});
+export const SeedConversation = deskPlugin.remote("seed-conversation", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: ({ session }) => Session({ session }),
+	admission: obj({}),
+	state: {},
+	methods: { seed: method(obj({ text: history })) },
 });
 
 export const app = deskPlugin.app("desk");

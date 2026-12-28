@@ -1720,7 +1720,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				}
 				syncSessionPresence();
 				await flowController.submitDeskAction(request, () => owns() && !napInFlight && !preNapCompacting);
-			});
+			}, () => ({ folder: projectRoot, text: chat.handoff() }));
 			if (stopDesk && pi.events) fleet = deskFleet(pi.events);
 			sidebar.mount(ctx);
 		}

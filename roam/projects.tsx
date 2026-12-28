@@ -1,4 +1,3 @@
-import { Markdown } from "@earendil-works/elanor-markdown/react";
 import { mayMake, PI_WORKSPACE, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp, Project, ProjectView } from "@earendil-works/pi-roam/v1/coding";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
@@ -17,12 +16,13 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { useNearestDefaults } from "@earendil-works/pi-roam/v1/web/sessions";
 import { useCallback, useLayoutEffect, useMemo, useState } from "react";
-import { app, codingProjects, Desk, projectView, sessions } from "./contract.ts";
+import { app, codingProjects, Desk, projectView } from "./contract.ts";
+import { Conversations, useMainThread } from "./conversations.tsx";
 import styles from "./desk.module.css";
 import { Entry, Inbox } from "./inbox.tsx";
 import { type Controls, Conversation, useControls } from "./interact.tsx";
 import type { Board } from "./model.ts";
-import { Reports, safeUrl } from "./reports.tsx";
+import { Reports } from "./reports.tsx";
 import type { Connection } from "./web.tsx";
 
 type Live = Board["projects"][number];
@@ -31,14 +31,14 @@ const READ = ["board"] as const;
 const ROOT = ["makes"] as const;
 export const projectRoute: RouteShape<string> = {
 	parse: (parts) =>
-		!parts.length || ["prs", "stacks", "agent", "library"].includes(parts[0])
+		!parts.length || ["prs", "stacks", "agent", "conversations", "library"].includes(parts[0])
 			? { value: parts.join("/"), inner: [] }
 			: undefined,
 	format: (value) => (value ? value.split("/") : []),
 };
 
 // A display name can change, and the same path on an SSH machine is not this folder.
-function useLocalFolder(workspace: WorkspaceId) {
+export function useLocalFolder(workspace: WorkspaceId) {
 	const defaults = useNearestDefaults(workspace);
 	const devices = useThings(PI_WORKSPACE, { kind: ThisDevice });
 	if (defaults.kind === "loading" || devices.kind === "loading") return undefined;
@@ -142,7 +142,7 @@ export function Directory({ board, chat }: { board: Board; chat: (session: strin
 							<div className={styles.actions}>
 								{p.session && (
 									<button type="button" onClick={() => chat(p.session!)}>
-										Message agent
+										Open CLI chat
 									</button>
 								)}
 								{p.folder && make && (
@@ -191,7 +191,7 @@ function ProjectDesk({ workspace, held, route }: Props) {
 						Show in Coding
 					</a>
 					<a href={links.href({ kind: "workspace", workspace }, { kind: "view", view: ProjectView })}>
-						New Roam session
+						New side conversation
 					</a>
 					{rename && !info.opensWith && (
 						<button
@@ -217,7 +217,7 @@ function ProjectDesk({ workspace, held, route }: Props) {
 					<nav>
 						{[
 							["", "Overview"],
-							["agent", "Agent"],
+							["conversations", "Conversations"],
 							["prs", "Pull requests"],
 							["stacks", "Stacks"],
 							["library", "Library"],
@@ -258,11 +258,18 @@ function ProjectBody({
 	const project = matches.length === 1 ? matches[0] : undefined;
 	const [drafts, setDrafts] = useState<Record<string, string>>({});
 	const edit = (p: Live, text: string) => setDrafts((old) => ({ ...old, [p.session]: text }));
-	const discuss = (p: Live, topic: string) => {
+	const thread = useMainThread(workspace, folder);
+	const discuss = (p: Live | undefined, topic: string) => {
+		if (thread.main) return thread.discuss(topic);
+		if (!p?.coordinator) return;
 		if (!drafts[p.session]) edit(p, topic);
 		route.go("agent");
 	};
-	const { controls, status } = useControls(held, (p, c) => discuss(p, c.number ? `For ${c.repo}#${c.number}: ` : ""));
+	const { controls, status } = useControls(
+		held,
+		(p, c) => discuss(p, c.number ? `For ${c.repo}#${c.number}: ` : `For branch ${c.head}: `),
+		() => (thread.main ? "Discuss in Roam" : "Discuss in CLI"),
+	);
 	const conversation = project?.coordinator ? (
 		<Conversation
 			key={project.session}
@@ -272,7 +279,17 @@ function ProjectBody({
 			edit={(text) => edit(project, text)}
 		/>
 	) : null;
-	const last = project?.coordinator?.recent[0];
+	const threads = (
+		<Conversations
+			workspace={workspace}
+			folder={folder}
+			project={project}
+			thread={thread}
+			full={route.value === "conversations"}
+			manage={() => route.go("conversations")}
+			legacy={() => route.go("agent")}
+		/>
+	);
 	const tab = route.value.split("/")[0];
 	const library = (
 		<Reports
@@ -280,7 +297,11 @@ function ProjectBody({
 			folder={folder}
 			path={route.value.slice(8)}
 			go={(path) => route.go(path ? `library/${path}` : "library")}
-			discuss={project?.coordinator ? (path) => discuss(project, `Regarding ~/Projects/${path}: `) : undefined}
+			discuss={
+				thread.main || project?.coordinator
+					? (path) => discuss(project, `Regarding ~/Projects/${path}: `)
+					: undefined
+			}
 		/>
 	);
 	return (
@@ -290,13 +311,22 @@ function ProjectBody({
 				<p>
 					{matches.length
 						? "Multiple sessions claim this folder. Choose one owner in Pi."
-						: "CLI disconnected. Arm Shepherd in this folder to see its live work."}
+						: "CLI disconnected. Native conversations are still available; live delivery needs an armed CLI session."}
 				</p>
 			)}
 			{tab === "library" ? (
 				library
+			) : tab === "conversations" ? (
+				threads
 			) : tab === "agent" ? (
-				conversation
+				<section>
+					<h2>Original CLI session</h2>
+					<button type="button" onClick={() => route.go("conversations")}>
+						All conversations
+					</button>
+					<p>This chat is separate from your native Roam conversations.</p>
+					{conversation}
+				</section>
 			) : tab === "prs" || tab === "stacks" ? (
 				project && (
 					<Inbox
@@ -310,22 +340,7 @@ function ProjectBody({
 				<>
 					<div className={styles.overview}>
 						<section>
-							<h2>Project agent</h2>
-							<p>{project?.coordinator?.blocked ?? (project ? "Available" : "Offline")}</p>
-							{conversation && (
-								<button type="button" className={styles.primary} onClick={() => route.go("agent")}>
-									Message {project?.name}
-								</button>
-							)}
-							{last && (
-								<div className={styles.excerpt}>
-									{last.answer ? (
-										<Markdown text={last.answer} urlTransform={safeUrl} />
-									) : (
-										<p>{last.question}</p>
-									)}
-								</div>
-							)}
+							{threads}
 							{project?.fleet && (project.fleet.entries.length > 0 || project.fleet.omitted > 0) && (
 								<>
 									<h2>Active agents</h2>
@@ -347,7 +362,6 @@ function ProjectBody({
 									{project.fleet.omitted > 0 && <small>+ {project.fleet.omitted} more in Pi</small>}
 								</>
 							)}
-							<Sessions workspace={workspace} />
 						</section>
 						<section>
 							<WorkSummary project={project} controls={controls} open={() => route.go("prs")} />
@@ -402,31 +416,6 @@ function WorkSummary({ project, controls, open }: { project?: Live; controls: Co
 			<button type="button" onClick={open}>
 				All work · {project.cards.length} →
 			</button>
-		</>
-	);
-}
-
-function Sessions({ workspace }: { workspace: WorkspaceId }) {
-	const list = useSelection(sessions, { workspace });
-	const links = useLinks();
-	const action = useAction();
-	if (list.kind !== "ready" || !list.rows.length) return null;
-	return (
-		<>
-			<h2>Roam sessions</h2>
-			{list.rows.map((row) => (
-				<p key={row.row}>
-					<a href={links.href({ kind: "workspace", workspace: row.row }, { kind: "app", app: CodingApp })}>
-						{row.name}
-					</a>{" "}
-					· {row.attention === "none" ? "idle" : row.attention}
-				</p>
-			))}
-			{list.moreAfter && (
-				<button type="button" disabled={action.pending} onClick={() => action.run((ctx) => list.more(ctx))}>
-					More sessions
-				</button>
-			)}
 		</>
 	);
 }

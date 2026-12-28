@@ -4,15 +4,15 @@ import { join } from "node:path";
 import type { Board, DeskRequest, Project } from "./model.ts";
 
 const sessionId = /^[0-9a-f-]{36}$/;
-export function call(dir: string, session: string, command?: DeskRequest): Promise<string> {
+export function call(dir: string, session: string, command?: DeskRequest | "handoff"): Promise<string> {
 	return new Promise((resolve, reject) => {
 		if (!sessionId.test(session)) throw new Error("Invalid session");
 		const req = request(
 			{
 				socketPath: join(dir, `${session}.sock`),
 				agent: false,
-				method: command ? "POST" : "GET",
-				path: command ? "/act" : "/",
+				method: typeof command === "object" ? "POST" : "GET",
+				path: command === "handoff" ? "/handoff" : command ? "/act" : "/",
 				signal: AbortSignal.timeout(4000),
 			},
 			(res) => {
@@ -23,14 +23,15 @@ export function call(dir: string, session: string, command?: DeskRequest): Promi
 				});
 				res.on("error", reject);
 				res.on("end", () => {
-					if (command && (res.statusCode === 204 || res.statusCode === 409)) resolve("changed");
+					if (typeof command === "object" && (res.statusCode === 204 || res.statusCode === 409))
+						resolve("changed");
 					else if (res.statusCode === 200 || res.statusCode === 204) resolve(result);
 					else reject(new Error("Session unavailable"));
 				});
 			},
 		);
 		req.on("error", reject);
-		req.end(command && JSON.stringify(command));
+		req.end(typeof command === "object" ? JSON.stringify(command) : undefined);
 	});
 }
 

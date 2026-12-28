@@ -1,6 +1,6 @@
 {
 	"name": "shepherd-desk",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"description": "PR decisions, stacks and experiment reports from your running Shepherd sessions.",
 	"keywords": [
 		"pi-roam-plugin"

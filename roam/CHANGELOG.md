@@ -1,3 +1,11 @@
+## [0.4.0]
+
+### Added
+
+- Choose a main native conversation per project and keep separate side conversations.
+- Review, edit and import CLI context once into a new private session, without replaying requests.
+- Open the Shepherd inbox beside a native transcript and insert PR or document references in the composer.
+
 ## [0.3.0]
 
 ### Added

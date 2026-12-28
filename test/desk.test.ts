@@ -6,7 +6,7 @@ import test from "node:test";
 import { call, snapshot } from "../roam/bridge.ts";
 import type { DeskRequest } from "../roam/model.ts";
 import { deskActivity, deskCard, deskGate, deskSelection, serveDesk } from "../src/desk.ts";
-import { deskChat, recentExchanges } from "../src/desk-chat.ts";
+import { deskChat, handoffText, recentExchanges } from "../src/desk-chat.ts";
 import { deskFleet } from "../src/desk-fleet.ts";
 import type { ActionMenu } from "../src/flow/actions.ts";
 
@@ -77,6 +77,26 @@ test("the project composer consumes an idle turn once and only shows replies to 
 		entry("assistant","Answer"),prompt,entry("user","next"),entry("assistant","unrelated"),prompt,
 		{sourceEntry:{type:"custom_message",customType:"wake"},messages:[]},entry("assistant","wake answer")] as unknown as Parameters<typeof recentExchanges>[0]);
 	assert.deepEqual(recent.map(e => [e.question,e.answer]), [["Question",undefined],["Question",undefined],["Question","Answer"]]);
+});
+
+test("manual import keeps projected questions, final answers and the recap separate from ordinary desk snapshots", () => {
+	const turn = (role: string, content: unknown, stopReason = "stop") => ({
+		sourceEntry: { type: "message", message: { role, content: "original before edit" } },
+		messages: [{ role, content, stopReason }],
+	});
+	const answer = (text: string) => turn("assistant", [{ type: "thinking", thinking: "secret" }, { type: "text", text }]);
+	const entries = [
+		{ sourceEntry: { type: "compaction" }, messages: [{role: "compactionSummary", summary: "Earlier decisions"}] },
+		turn("user", [{type: "image", data: "image data"}, {type: "text", text: "Edited question"}]),
+		turn("assistant", [{type: "text", text: "Running"}, {type: "toolCall"}], "toolUse"),
+		turn("toolResult", "tool log"), answer("Answer one"),
+		{sourceEntry: { type: "custom_message", customType: "wake" }, messages: []}, answer("wake response"),
+		turn("user", "Question two"), answer("Answer two"), turn("user", "Unfinished"),
+	] as unknown as Parameters<typeof handoffText>[0];
+	assert.deepEqual(recentExchanges(entries), []);
+	assert.equal(handoffText(entries), "Earlier CLI summary:\nEarlier decisions\n\nUser: Edited question\n\nAssistant: Answer one\n\nUser: Question two\n\nAssistant: Answer two");
+	const large = [turn("user", "older"), answer("a".repeat(50000)), ...entries.slice(7)] as unknown as typeof entries;
+	assert.equal(handoffText(large), "[1 earlier exchanges omitted]\n\nUser: Question two\n\nAssistant: Answer two");
 });
 
 test("the desk fetches only display metadata on fleet changes, coalesces events and unsubscribes on reload", () => {

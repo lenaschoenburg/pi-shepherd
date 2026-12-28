@@ -62,8 +62,10 @@ test("the Roam composer wakes only the intended idle session and respects termin
 	await flush();
 	const project = (await snapshot(dir)).projects[0]!;
 	assert.equal(project.folder, pi.cwd);
+	assert.deepEqual(JSON.parse(await call(dir, project.session, "handoff")), {folder:pi.cwd, text:""});
 	const req = { action: "send", id: "", message: "Explain the tradeoff", token: project.coordinator!.token };
 	editor = "unfinished";
+	await assert.rejects(call(dir, project.session, "handoff"));
 	assert.equal(await call(dir, project.session, req), "changed");
 	assert.equal(pi.sent.length, 0);
 	editor = "";

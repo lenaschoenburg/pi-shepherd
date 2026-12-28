@@ -1,3 +1,39 @@
+.shell .importText {
+	min-height: 20rem;
+	font:
+		0.92rem / 1.5 ui-monospace,
+		monospace;
+}
+.history {
+	padding: 0.9rem;
+	border: 1px solid var(--semantic-color-border-secondary);
+	border-radius: 0.8rem;
+	overflow-wrap: anywhere;
+}
+.history summary {
+	cursor: pointer;
+	font-weight: 550;
+}
+.history p {
+	white-space: pre-wrap;
+	line-height: 1.5;
+	user-select: text;
+}
+.chips {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.4rem;
+	align-items: center;
+}
+.chips button {
+	cursor: pointer;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	border-radius: 1rem;
+	padding: 0.25rem 0.7rem;
+	border: 1px solid var(--semantic-color-border-secondary);
+}
 .shell {
 	--muted: var(--semantic-color-text-secondary);
 	--line: var(--semantic-color-border-secondary);

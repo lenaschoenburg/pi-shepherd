@@ -81,7 +81,7 @@ export function deskActivity(dir: string): number {
 
 /** Opt in by creating a private directory. Each session incarnation gets its own endpoint. */
 export function serveDesk(dir: string, owns: () => boolean, snapshot: () => Promise<Project>,
-	act: (request: DeskRequest) => Promise<void>) {
+	act: (request: DeskRequest) => Promise<void>, handoff?: () => { folder: string; text: string }) {
 	let stat;
 	try { stat = fs.lstatSync(dir); } catch { return; }
 	if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) return;
@@ -91,6 +91,7 @@ export function serveDesk(dir: string, owns: () => boolean, snapshot: () => Prom
 		res.setHeader("Connection", "close");
 		try {
 			if (closed || !owns()) return res.writeHead(204).end();
+			if (req.method === "GET" && req.url === "/handoff" && handoff) return res.end(JSON.stringify(handoff()));
 			if (req.method === "GET" && req.url === "/") {
 				const project = await snapshot();
 				if (closed || !owns()) return res.writeHead(204).end();

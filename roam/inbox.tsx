@@ -191,7 +191,7 @@ export function Entry({
 				{c.gate?.choices && <Decisions key={c.gate.token} controls={controls} project={project} card={c} />}
 				{project.coordinator && (
 					<button type="button" onClick={() => controls.discuss(project, c)}>
-						Discuss with {project.name} →
+						{controls.destination(project)} →
 					</button>
 				)}
 			</div>
