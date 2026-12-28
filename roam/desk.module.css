@@ -11,12 +11,13 @@
 	container-type: inline-size;
 }
 .content {
-	max-width: 68rem;
+	max-width: 74rem;
 	margin: auto;
 	padding: clamp(1rem, 4cqw, 3rem);
 	overflow-wrap: anywhere;
 }
 .shell header,
+.connect,
 .actions,
 .notice,
 .filters,
@@ -39,6 +40,75 @@
 }
 .shell section {
 	margin: 1.7rem 0;
+}
+.shell a {
+	color: light-dark(#186657, #80dfc5);
+	text-underline-offset: 0.2em;
+}
+.shell .projectLink {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	padding: 1rem;
+	min-width: 0;
+	border-radius: 0.85rem;
+	border: 1px solid var(--line);
+	color: inherit;
+	text-decoration: none;
+}
+.projectLink:hover {
+	background: var(--wash);
+}
+.projectLink span {
+	font-size: 0.88rem;
+	margin-top: auto;
+}
+.projectLink b {
+	color: light-dark(#a43c18, #ffaa7a);
+	font-weight: 500;
+}
+.connect {
+	padding-block: 1rem;
+	border-top: 1px solid var(--line);
+	justify-content: space-between;
+}
+.connect small {
+	display: block;
+	margin-top: 0.35rem;
+}
+.projectHeader {
+	margin-top: 1.2rem;
+}
+.overview {
+	display: grid;
+	grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+	gap: 1rem;
+}
+.shell .overview section {
+	padding: 1rem 1.2rem;
+	border: 1px solid var(--line);
+	border-radius: 1rem;
+	margin: 0;
+}
+.overview section h2:first-child {
+	margin-top: 0;
+}
+.overview section > button:last-child:not(:first-child) {
+	margin-top: 0.65rem;
+}
+.excerpt {
+	display: -webkit-box;
+	-webkit-line-clamp: 5;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+}
+@container (width < 44rem) {
+	.overview {
+		grid-template-columns: 100%;
+	}
+	.shell .overview section {
+		padding: 1rem;
+	}
 }
 .shell section h2 {
 	font-size: 1.05rem;

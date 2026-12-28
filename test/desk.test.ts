@@ -7,6 +7,7 @@ import { call, snapshot } from "../roam/bridge.ts";
 import type { DeskRequest } from "../roam/model.ts";
 import { deskActivity, deskCard, deskGate, deskSelection, serveDesk } from "../src/desk.ts";
 import { deskChat, recentExchanges } from "../src/desk-chat.ts";
+import { deskFleet } from "../src/desk-fleet.ts";
 import type { ActionMenu } from "../src/flow/actions.ts";
 
 const target = { kind: "review_thread" as const, id: "abc", author: "reviewer", commentId: 321, body: "Why?" };
@@ -76,6 +77,37 @@ test("the project composer consumes an idle turn once and only shows replies to 
 		entry("assistant","Answer"),prompt,entry("user","next"),entry("assistant","unrelated"),prompt,
 		{sourceEntry:{type:"custom_message",customType:"wake"},messages:[]},entry("assistant","wake answer")] as unknown as Parameters<typeof recentExchanges>[0]);
 	assert.deepEqual(recent.map(e => [e.question,e.answer]), [["Question",undefined],["Question",undefined],["Question","Answer"]]);
+});
+
+test("the desk fetches only display metadata on fleet changes, coalesces events and unsubscribes on reload", () => {
+	const handlers = new Map<string, (value: unknown) => void>();
+	const requests: { requestId: string; method: string }[] = [];
+	const fleet = deskFleet({
+		on(name, handler) { handlers.set(name, handler); return () => handlers.delete(name); },
+		emit(name, data) {
+			assert.equal(name, "subagents:rpc:v1:request");
+			requests.push(data as typeof requests[number]);
+		},
+	});
+	assert.equal(requests.length, 0);
+	fleet.read();
+	assert.equal(requests[0]?.method, "status");
+	handlers.get("subagent:jobs-changed")!({});
+	fleet.invalidate();
+	fleet.read();
+	assert.equal(requests.length, 1);
+	const reply = (index: number) => handlers.get(`subagents:rpc:v1:reply:${requests[index]!.requestId}`)!({
+		success: true, data: { fleet: { version: 1, omitted: 0, entries: [{ key: "1", agent: "reviewer", startedAt: 4, goal: "private" }] } },
+	});
+	reply(0);
+	const visible = fleet.read();
+	assert.equal(visible?.entries[0]?.agent, "reviewer");
+	assert.doesNotMatch(JSON.stringify(visible), /private/);
+	reply(1);
+	fleet.read();
+	assert.equal(requests.length, 2);
+	fleet.stop();
+	assert.equal(handlers.size, 0);
 });
 
 test("only armed owners accept actions, reads do not keep them awake and reload invalidates the endpoint", async t => {

@@ -1,7 +1,8 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "shepherd.desk",
-	"version": "0.2.0",
+	"version": "0.3.0",
+	"requires": ["pi.coding", "pi.sessions", "pi.environments"],
 	"title": "Shepherd",
 	"description": "PR decisions, stacks and experiment reports from your running Shepherd sessions."
 }

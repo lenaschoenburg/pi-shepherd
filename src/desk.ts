@@ -65,6 +65,7 @@ export function deskCard(row: DecisionRow, hint: string, menu?: ActionMenu): Car
 		.filter(s => s && s !== title).join("\n\n");
 	return {
 		id, tier, title, tag, label, hint, detail,
+		flow: flow && { state: flow.state, step: flow.badgeText, startedAt: flow.stepStartedAt },
 		repo: pr?.repo ?? item?.repo ?? flow!.repo, number: pr?.number ?? item?.prNumber ?? flow?.prNumber,
 		head: pr?.headRefName ?? item?.headRefName ?? flow?.branch, base: pr?.baseRefName ?? item?.baseRefName ?? flow?.baseBranch,
 		sha: pr?.headRefOid?.slice(0, 8) ?? item?.headSha.slice(0, 8),

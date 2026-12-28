@@ -1,3 +1,10 @@
+## [0.3.0]
+
+### Added
+
+- Open Shepherd as a native Coding project view. Connect a project by its local folder and keep its workspace link across CLI restarts.
+- See running flows, decisions, Roam sessions and committed project documents together. Discuss a plan or experiment with the project agent.
+
 ## [0.2.0]
 
 ### Added

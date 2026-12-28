@@ -1,5 +1,19 @@
 import { method, obj, Server, str } from "@earendil-works/pi-roam/v1";
+import { Project } from "@earendil-works/pi-roam/v1/coding";
+import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { deskPlugin } from "./plugin.ts";
+
+export const projectView = deskPlugin.view("project");
+export const codingProjects = deskPlugin.selection("projects", {
+	kinds: [Project],
+	depth: "everything",
+	sort: [{ by: "madeAt", dir: "asc" }],
+});
+export const sessions = deskPlugin.selection("sessions", {
+	kinds: [SessionWorkspace],
+	depth: "here",
+	sort: [{ by: "touchedAt", dir: "desc" }],
+});
 
 export const app = deskPlugin.app("desk");
 export const messages = deskPlugin.messages({ en: { title: "Shepherd" } });

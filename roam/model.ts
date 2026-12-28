@@ -17,6 +17,7 @@ export interface Card {
 	detail?: string;
 	draft?: string;
 	gate?: { flowId: string; token: string; choices: Choice[] };
+	flow?: { state: "working" | "waiting" | "paused" | "attention"; step: string; startedAt?: number };
 }
 export interface Choice {
 	action: "answer" | "revise" | "retry" | "pause" | "resume" | "ignore" | "approve" | "reply";
@@ -39,17 +40,25 @@ export interface Coordinator {
 	blocked?: string;
 	recent: Exchange[];
 }
+export interface Fleet {
+	entries: { key: string; agent: string; role?: string; model?: string; startedAt: number }[];
+	omitted: number;
+}
 export interface Project {
 	name: string;
+	fleet?: Fleet;
+	folder?: string;
 	armedProjects?: number;
 	coordinator?: Coordinator;
 	cards: Card[];
 }
 export interface Board {
+	folders?: string[];
 	projects: (Project & { session: string })[];
 	unavailable: number;
 }
 export interface Report {
+	folder: string;
 	path: string;
 	title: string;
 	figures: string[];

@@ -155,67 +155,10 @@ function Confirm({
 	);
 }
 
-export function Projects({
-	board,
-	session,
-	open,
-	controls,
-	drafts,
-	edit,
-}: {
-	board: Board;
-	session?: string;
-	open: (session?: string) => void;
-	controls: Controls;
-	drafts: Record<string, string>;
-	edit: (session: string, message: string) => void;
-}) {
-	const project = board.projects.find((p) => p.session === session);
-	if (!project)
-		return (
-			<>
-				{session && <p>This session is no longer connected. Choose a current project.</p>}
-				<p>Send work to a running Pi session. The agent keeps its existing context, tools and worktrees.</p>
-				<div className={styles.tiles}>
-					{board.projects.map((p) => (
-						<button key={p.session} type="button" onClick={() => open(p.session)}>
-							<strong>{p.name}</strong>
-							<small>
-								{p.coordinator?.blocked ?? (p.coordinator ? "Available" : "Reload Pi to connect")} ·{" "}
-								{p.cards.filter((c) => !c.tier).length} pending decisions
-							</small>
-							{drafts[p.session] && <small>Unsent draft</small>}
-						</button>
-					))}
-				</div>
-				{!board.projects.length && <p>No armed projects connected.</p>}
-			</>
-		);
-	return (
-		<section>
-			<button type="button" onClick={() => open()}>
-				← All projects
-			</button>
-			<h2>{project.name}</h2>
-			{project.coordinator ? (
-				<Conversation
-					key={project.session}
-					project={project}
-					controls={controls}
-					draft={drafts[project.session] ?? ""}
-					edit={(v) => edit(project.session, v)}
-				/>
-			) : (
-				<p>Reload the Pi session when idle to enable messages.</p>
-			)}
-		</section>
-	);
-}
-
 function safeLink(url: string, kind: string) {
 	return kind === "link" && url.startsWith("https://") ? url : null;
 }
-function Conversation({
+export function Conversation({
 	project,
 	controls,
 	draft,

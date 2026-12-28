@@ -1,10 +1,11 @@
 import { defineFacet, untilAborted } from "@earendil-works/pi-roam/v1";
-import { admitOwner } from "@earendil-works/pi-roam/v1/server";
+import { admitOwner, serveSelections } from "@earendil-works/pi-roam/v1/server";
 import { call, snapshot } from "./bridge.ts";
-import { Desk, Pulse } from "./contract.ts";
-import { dir, library, pulse } from "./local.ts";
+import { codingProjects, Desk, Pulse, sessions } from "./contract.ts";
+import { dir, library, pulse, savedProjects } from "./local.ts";
 
 export default defineFacet((host) => {
+	serveSelections(host, [codingProjects, sessions]);
 	host.serve(
 		Pulse,
 		() => ({
@@ -24,9 +25,12 @@ export default defineFacet((host) => {
 				let timer: ReturnType<typeof setTimeout>;
 				let stopped = false;
 				const refresh = async () => {
-					const next = await snapshot(dir).catch(() => ({ projects: [], unavailable: 1 }));
+					const [next, folders] = await Promise.all([
+						snapshot(dir).catch(() => ({ projects: [], unavailable: 1 })),
+						savedProjects().catch(() => []),
+					]);
 					if (stopped) return;
-					board.set(JSON.stringify(next));
+					board.set(JSON.stringify({ ...next, folders }));
 					timer = setTimeout(refresh, 5000);
 				};
 				void refresh();

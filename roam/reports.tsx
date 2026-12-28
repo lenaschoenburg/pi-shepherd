@@ -5,7 +5,19 @@ import styles from "./desk.module.css";
 import type { Report } from "./model.ts";
 import type { Connection } from "./web.tsx";
 
-export function Reports({ held, path, go }: { held: Connection; path: string; go: (path: string) => void }) {
+export function Reports({
+	held,
+	path,
+	go,
+	folder,
+	discuss,
+}: {
+	held: Connection;
+	path: string;
+	go: (path: string) => void;
+	folder?: string;
+	discuss?: (path: string) => void;
+}) {
 	const [reports, setReports] = useState<Report[]>();
 	const [compare, setCompare] = useState("");
 	const { overlap, error } = useAction(held);
@@ -13,12 +25,13 @@ export function Reports({ held, path, go }: { held: Connection; path: string; go
 	useEffect(() => {
 		let current = true;
 		void overlap((ctx) => library({}, ctx)).then((r) => {
-			if (current && r.kind === "done") setReports(JSON.parse(r.value));
+			if (current && r.kind === "done")
+				setReports((JSON.parse(r.value) as Report[]).filter((r) => !folder || r.folder === folder));
 		});
 		return () => {
 			current = false;
 		};
-	}, [overlap, library]);
+	}, [overlap, library, folder]);
 	if (!reports) return <p>{error ?? "Reading the Projects repository…"}</p>;
 	const selected = reports.find((r) => r.path === path);
 	if (selected) {
@@ -27,8 +40,13 @@ export function Reports({ held, path, go }: { held: Connection; path: string; go
 			<>
 				<div className={styles.filters}>
 					<button type="button" onClick={() => go("")}>
-						← All reports
+						← Library
 					</button>
+					{discuss && (
+						<button type="button" onClick={() => discuss(path)}>
+							Discuss with agent
+						</button>
+					)}
 					<select
 						aria-label="Compare reports"
 						value={other?.path ?? ""}
@@ -51,23 +69,27 @@ export function Reports({ held, path, go }: { held: Connection; path: string; go
 			</>
 		);
 	}
-	const projects = [...new Set(reports.map((r) => r.path.split("/")[0]))];
+	if (!reports.length) return <p>No committed project documents in ~/Projects for this folder.</p>;
+	const group = (r: Report) =>
+		!folder ? r.path.split("/")[0] : r.path.split("/").length === 2 ? "Plans and notes" : "Experiment reports";
+	const projects = [...new Set(reports.map(group))];
 	return (
 		<>
-			<p>{path ? "Report not found. " : ""}Committed reports and project notes from ~/Projects.</p>
+			{path && <p>Document not found.</p>}
+			{!folder && <p>Committed reports and project notes from ~/Projects.</p>}
 			{projects.map((project) => (
 				<section key={project}>
 					<h2>{project}</h2>
 					<div className={styles.tiles}>
 						{reports
-							.filter((r) => r.path.startsWith(`${project}/`))
+							.filter((r) => group(r) === project)
 							.map((r) => (
 								<button key={r.path} type="button" onClick={() => go(r.path)}>
 									<strong>{r.title}</strong>
 									<small>
 										{r.figures.length
 											? `${r.figures.length} figure${r.figures.length > 1 ? "s" : ""}`
-											: r.path.split("/").at(-1)}
+											: r.path.slice(r.path.indexOf("/") + 1)}
 									</small>
 								</button>
 							))}

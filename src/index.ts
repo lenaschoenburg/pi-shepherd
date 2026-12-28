@@ -132,6 +132,7 @@ import { pickDecision, type InboxSelection } from "./inbox.ts";
 import { compactWidget, decisionHint, decisionRows } from "./decisions.ts";
 import { deskActivity, deskCard, serveDesk } from "./desk.ts";
 import { deskChat } from "./desk-chat.ts";
+import { deskFleet } from "./desk-fleet.ts";
 import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
 const STATUS_KEY = "shepherd";
@@ -339,6 +340,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let lastShepherdActivityMs = Date.now();
 	const deskDir = path.join(getStoreDir(), "desk");
 	let stopDesk: (() => void) | undefined;
+	let fleet: ReturnType<typeof deskFleet> | undefined;
 	let napCooldownUntilMs = 0;
 	let idleSequence = 0;
 	let napInFlight = false;
@@ -1688,6 +1690,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		widgetMode = "auto";
 
 		stopDesk?.();
+		fleet?.stop();
+		fleet = undefined;
 		if (ctx.mode === "tui") {
 			const owns = () => generation === myGen && ownsProjectDispatch();
 			const chat = deskChat(ctx.sessionManager, () => {
@@ -1697,6 +1701,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			});
 			stopDesk = serveDesk(deskDir, owns, async () => ({
 				name: epicConfig?.label ?? pi.getSessionName() ?? path.basename(projectRoot),
+				folder: projectRoot,
+				fleet: fleet?.read(),
 				coordinator: chat.view(),
 				armedProjects: new Set(preNapPeer?.listLiveSessions().filter(s => s.armed).map(s => s.projectRoot)).size,
 				cards: await Promise.all(decisionRows(store, flowController.getActiveFlowViews()).map(async row =>
@@ -1715,6 +1721,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 				syncSessionPresence();
 				await flowController.submitDeskAction(request, () => owns() && !napInFlight && !preNapCompacting);
 			});
+			if (stopDesk && pi.events) fleet = deskFleet(pi.events);
 			sidebar.mount(ctx);
 		}
 		void flowController.onSessionStart(ctx).then(() => {
@@ -1745,6 +1752,12 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		}
 		lastShepherdActivityMs = Date.now();
 	});
+
+	// Foreground subagents report progress as tool updates, not background job events.
+	const refreshFleet = ({ toolName }: { toolName: string }) => { if (toolName === "subagent") fleet?.invalidate(); };
+	pi.on("tool_execution_start", refreshFleet);
+	pi.on("tool_execution_update", refreshFleet);
+	pi.on("tool_execution_end", refreshFleet);
 
 	pi.on("agent_start", (_event, ctx) => {
 		compactEpoch = { attempted: false };
@@ -1820,6 +1833,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async (event) => {
 		generation++;
 		stopDesk?.();
+		fleet?.stop();
+		fleet = undefined;
 		clearInterval(resumeTimer);
 		clearInterval(dreamTimer);
 		clearPollTimer();
