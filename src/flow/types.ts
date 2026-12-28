@@ -103,8 +103,13 @@ export interface FlowStartOverrides {
 	models?: Partial<FlowModelsConfig>;
 }
 
+/** Only the pinned runner can supply a server-created PR session. */
+export type DeliverySession = { coordinator: string; workspace: string; session: string; main: string };
+export type NativeStep = { ticket: string; prompt: string; sent?: boolean; result?: string };
+
 /** Input persisted on the durable PRDeliveryTask. Plain JSON-safe values only. */
 export type PRDeliveryInput = {
+	native?: DeliverySession;
 	flowId: string;
 	title: string;
 	task: string;
@@ -169,6 +174,8 @@ export type FlowStepCost = {
 };
 
 export type FlowSummaryRecord = {
+	native?: DeliverySession;
+	nativeStep?: NativeStep;
 	flowId: string;
 	taskId: number;
 	title: string;
@@ -227,6 +234,10 @@ export const FlowLedgerDoc = defineDoc<FlowLedgerState>({
 	checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 24,
 });
 
+export const NativeResult = defineSignal({
+	name: "pr_flow.native_result", version: 1, schema: obj({ result: str() }),
+});
+
 /** Signal delivered to a parked `ask_coordinator` tool task when Coordinator replies. */
 export const HelpAnswerSignal = defineSignal({
 	name: "pr_flow.help_answer",
@@ -278,6 +289,8 @@ export type ControlSignalValue = {
 
 export type BotWatermark = {
 	lastSha?: string;
+	/** Exact draft revision pushed by Shepherd, awaiting GitHub visibility. */
+	pendingPushSha?: string;
 	seenReviewIds: string[];
 	seenCommentIds: string[];
 	seenIssueCommentIds: string[];
@@ -357,6 +370,8 @@ export type PRDeliveryCheckpoint = {
 	prDescription?: string;
 	/** Git HEAD SHA when `prDescription` was last written/refreshed. */
 	describedSha?: string;
+	/** Native review revision. Never open a draft from another local commit. */
+	reviewHead?: string;
 	watermark: BotWatermark;
 	/** Queued heavy local step waiting for a build slot when `phase === "wait_local_slot"`. */
 	queuedStep?: QueuedAgentStep;

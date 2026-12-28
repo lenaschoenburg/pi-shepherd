@@ -19,7 +19,7 @@ function choice(menu: ActionMenu, action: Action): Choice | undefined {
 		case "ignore": return { action, label: "Mark seen", preview: `Mark ${menu.feedback?.length} feedback item(s) on ${tag} seen without posting or resolving threads?` };
 		case "approve": {
 			if (menu.phase !== "awaiting_ready_ack") return { action, label: "Approve override", preview: menu.retryPhase === "open_draft"
-				? `Continue to opening a draft for ${tag}?` : `Skip another bot pass and move ${tag} to the Ready gate? This does not mark it ready.` };
+				? `Continue to opening a draft for ${tag}${menu.headSha ? ` at ${menu.headSha}` : ""}?` : `Skip another bot pass and move ${tag} to the Ready gate? This does not mark it ready.` };
 			if (!menu.prNumber || !menu.headSha || !menu.branch || !menu.baseBranch) return;
 			const reviewers = menu.reviewers ?? [];
 			const trim = reviewers.length && menu.trimReviewers ? "\nOther automatic reviewers will be removed." : "";
@@ -65,7 +65,7 @@ export function deskCard(row: DecisionRow, hint: string, menu?: ActionMenu): Car
 		.filter(s => s && s !== title).join("\n\n");
 	return {
 		id, tier, title, tag, label, hint, detail,
-		flow: flow && { state: flow.state, step: flow.badgeText, startedAt: flow.stepStartedAt },
+		flow: flow && { session: flow.deliverySession, folder: flow.deliveryFolder, state: flow.state, step: flow.badgeText, startedAt: flow.stepStartedAt },
 		repo: pr?.repo ?? item?.repo ?? flow!.repo, number: pr?.number ?? item?.prNumber ?? flow?.prNumber,
 		head: pr?.headRefName ?? item?.headRefName ?? flow?.branch, base: pr?.baseRefName ?? item?.baseRefName ?? flow?.baseBranch,
 		sha: pr?.headRefOid?.slice(0, 8) ?? item?.headSha.slice(0, 8),

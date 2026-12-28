@@ -97,6 +97,7 @@ export interface PrSnapshot {
 	headRefName: string;
 	baseRefName: string;
 	headRefOid: string;
+	headRepo?: string;
 	mergeable: string;
 	reviewDecision?: string | null;
 	inMergeQueue: boolean;
@@ -122,7 +123,24 @@ export function assertPrRevision(current: PrSnapshot, expected: Pick<PrSnapshot,
 	}
 }
 
+/** Check both fetch and push identity. Never include remote URLs in errors. */
+export async function checkDeliveryCheckout(worktree: string, branch: string, repo: string, exec: ExecFn = defaultExec) {
+	const git = async (...args: string[]) => {
+		const out = await exec("git", args, { cwd: worktree, timeoutMs: 5000 });
+		if (out.exitCode) throw new Error("Cannot verify delivery checkout");
+		return out.stdout.trim();
+	};
+	const tree = await git("rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD");
+	if (!branch || tree !== `${worktree}\n${branch}`) throw new Error("Expected the assigned worktree and branch");
+	for (const args of [[], ["--push"]]) {
+		const remote = await git("remote", "get-url", "--all", ...args, "origin");
+		const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i.exec(remote);
+		if (match?.[1]?.toLowerCase() !== repo.toLowerCase()) throw new Error("Origin does not match the assigned GitHub repository");
+	}
+}
+
 export interface OpenDraftParams {
+	reviewedHead?: string;
 	repo: string;
 	worktree: string;
 	branch: string;
@@ -145,7 +163,7 @@ export interface OpenDraftResult {
 }
 
 export interface GitHubGateway {
-	pushBranch(worktree: string, branch: string, update?: { head: string; lease?: string }): Promise<void>;
+	pushBranch(worktree: string, branch: string, update?: { head: string; lease?: string; repo?: string }): Promise<void>;
 	getHeadSha(worktree: string): Promise<string>;
 	getDiffStat(worktree: string, baseBranch: string): Promise<string>;
 	getCommitLog(worktree: string, baseRef: string): Promise<string>;
@@ -287,6 +305,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       baseRefName
       baseRefOid
       headRefOid
+      headRepository { nameWithOwner }
       mergeable
       reviewDecision
       mergeQueueEntry {
@@ -307,6 +326,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       commits(last: 1) {
         nodes {
           commit {
+            oid
             ${PR_CHECK_SUITES}
             statusCheckRollup {
               state
@@ -467,6 +487,7 @@ export function createGitHubGateway(
 	return {
 		async pushBranch(worktree, branch, update): Promise<void> {
 			if (update) {
+				if (update.repo) await checkDeliveryCheckout(worktree, branch, update.repo, exec);
 				const ref = `refs/heads/${branch}`;
 				const lease = update.lease ? [`--force-with-lease=${ref}:${update.lease}`] : [];
 				await runOrThrow(exec, "git", ["push", ...lease, "origin", `${update.head}:${ref}`], { cwd: worktree });
@@ -532,15 +553,16 @@ export function createGitHubGateway(
 				"--state",
 				"open",
 				"--json",
-				"number,url,id,isDraft",
+				params.reviewedHead ? "number,url,id,isDraft,isCrossRepository" : "number,url,id,isDraft",
 			]);
-			const existing = JSON.parse(listOut) as Array<{ number: number; url: string; id: string; isDraft: boolean }>;
+			const existing = JSON.parse(listOut) as Array<{ number: number; url: string; id: string; isDraft: boolean; isCrossRepository?:boolean }>;
 			if (existing.length > 1) throw new Error("Ambiguous open PR for branch");
 			const current = existing[0];
+			if (params.reviewedHead && current && current.isCrossRepository !== false) throw new Error("Cannot attach a fork PR to this checkout");
 			if (current && current.isDraft !== true) {
 				return { number: current.number, url: current.url, nodeId: current.id, reused: true, alreadyReady: true, notes };
 			}
-			await this.pushBranch(params.worktree, params.branch);
+			await this.pushBranch(params.worktree, params.branch, params.reviewedHead ? { head: params.reviewedHead, repo: params.repo } : undefined);
 			let number: number;
 			let url: string;
 			let nodeId: string;
@@ -679,6 +701,7 @@ export function createGitHubGateway(
 
 			const headOid = String(pr.headRefOid ?? "");
 			const commitNode = pr.commits?.nodes?.[0]?.commit;
+			if (commitNode?.oid && commitNode.oid !== headOid) throw new Error("GitHub is still updating checks for the PR head");
 			const rollup = commitNode?.statusCheckRollup;
 			const rollupState: string | undefined = typeof rollup?.state === "string" ? rollup.state : undefined;
 			const checks: PrCheckItem[] = parseCheckContextNodes(rollup?.contexts?.nodes);
@@ -773,6 +796,7 @@ export function createGitHubGateway(
 				headRefName: String(pr.headRefName ?? ""),
 				baseRefName: String(pr.baseRefName ?? ""),
 				headRefOid: headOid,
+				headRepo: pr.headRepository?.nameWithOwner,
 				mergeable: String(pr.mergeable ?? "UNKNOWN"),
 				reviewDecision: typeof pr.reviewDecision === "string" ? pr.reviewDecision : null,
 				inMergeQueue: Boolean(pr.mergeQueueEntry?.id),

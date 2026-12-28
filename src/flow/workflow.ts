@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { MAX_FLAKE_RERUNS_PER_SHA, publishWriter, rerunFailures } from "./executor.ts";
 import { admitLocalSlot, type HostLocalSlots } from "./local-slots.ts";
 import { StepDoc } from "./tools.ts";
@@ -48,6 +49,7 @@ import {
 } from "./verdicts.ts";
 import {
 	ControlSignal,
+	NativeResult,
 	FlowLedgerDoc,
 	GateDecisionSignal,
 	createEmptyWatermark,
@@ -79,7 +81,7 @@ export const LOCAL_BUILD_STEPS = new Set<string>([
 
 export function isFlowHoldingLocalSlot(f: FlowSummaryRecord): boolean {
 	return (
-		f.activeConversationId !== undefined &&
+		(f.activeConversationId !== undefined || !!f.nativeStep) &&
 		LOCAL_BUILD_STEPS.has(f.phase) &&
 		!f.pendingAttention &&
 		!f.waitingForLocalSlot
@@ -190,7 +192,7 @@ export function upsertFlowInLedger(
 	patch: Partial<FlowSummaryRecord>,
 ): FlowSummaryRecord {
 	const existing = ledger.flows[input.flowId];
-	const base: FlowSummaryRecord = existing ?? {
+	const base: FlowSummaryRecord = existing?.taskId === Number(taskId) ? existing : {
 		flowId: input.flowId,
 		taskId: Number(taskId),
 		title: input.title,
@@ -213,7 +215,7 @@ export function upsertFlowInLedger(
 		"activeConversationId" in patch && patch.activeConversationId === undefined
 			? { waitingForLocalSlot: undefined }
 			: {};
-	const merged = stripUndefined({ ...base, ...clearSlotWait, ...(patch.phase ? { reviewState: undefined, ciWaitAttempt: undefined } : {}), ...patch, updatedAt: now });
+	const merged = stripUndefined({ ...base, ...clearSlotWait, ...(patch.phase ? { reviewState: undefined, ciWaitAttempt: undefined, nativeStep: undefined } : {}), ...patch, updatedAt: now });
 	ledger.flows[input.flowId] = merged;
 	return merged;
 }
@@ -234,7 +236,7 @@ function effectiveInput(input: PRDeliveryInput, cp: PRDeliveryCheckpoint): PRDel
  *     -> ready_for_human -> human_review_loop <-> (triage | human_fix | awaiting_human_decision)
  *     -> done
  *
- * Any LLM step runs in a fresh owned conversation and parks via `SubmissionSettled`;
+ * Legacy steps park on SubmissionSettled; native steps wait on a session-bound NativeResult.
  * any phase can be interrupted cleanly via `ControlSignal` (`pause` | `resume` | `jump`).
  */
 export function createPRDeliveryTask(params: {
@@ -386,6 +388,8 @@ export function createPRDeliveryTask(params: {
 		const signalKey = `sub-${seq}`;
 		const controlKey = `ctl-${seq}`;
 		const requestId = `pr-flow-${input.flowId}-step-${seq}`;
+		const writer = opts.step === "bot_fix" || opts.step === "human_fix" || opts.step === "revise";
+		const nativeHead = input.native && (writer || opts.step === "review") ? await gateway.getHeadSha(input.worktree) : undefined;
 		const parsed = parseModelSpec(opts.modelSpec);
 		const toolsExt = readOnly ? readOnlyToolsExt : writerToolsExt;
 		const extensions: Extension[] = [toolsExt, contextExt, coordExt];
@@ -446,6 +450,24 @@ export function createPRDeliveryTask(params: {
 						acquiredHostSlot = Boolean(localSlots);
 					}
 
+					// The assignment and the sleep are one commit. Never start a second
+					// (private) worker for a session-bound task, including on replay.
+					if (input.native) {
+						const ticket = `${input.native.coordinator}:${randomUUID()}`;
+						const checkpoint = stripUndefined<PRDeliveryCheckpoint>({
+							...cp, phase: "wait_agent", seq, waitStep: opts.step, waitSignalKey: ticket,
+							waitReturnPhase: opts.returnPhase, waitStartedAt: runtime.now(), writerHead: writer ? nativeHead : undefined,
+							reviewHead: opts.step === "review" ? nativeHead : cp.reviewHead,
+							readyPush: opts.readyPush, botFixHead: opts.step === "bot_fix" ? nativeHead : undefined,
+						});
+						upsertFlowInLedger(ledger, input, taskId, runtime.now(), {
+							phase: opts.step, statusLine: opts.statusLine, stepStartedAt: runtime.now(),
+							prNumber: cp.prNumber, prUrl: cp.prUrl, controlKey, gateKey: undefined,
+							activeConversationId: undefined, pendingAttention: undefined,
+							nativeStep: { ticket, prompt: opts.prompt },
+						});
+						return { status: "sleeping", signals: [NativeResult.key(ticket), ControlSignal.key(controlKey)], checkpoint };
+					}
 					const created = await tx.createConversation({
 						ownership: { kind: "task", taskId },
 					});
@@ -482,7 +504,7 @@ export function createPRDeliveryTask(params: {
 				if (acquiredHostSlot) localSlots?.release(input.flowId);
 				throw err;
 			}
-			if (slotBlocked) {
+			if (slotBlocked || input.native) {
 				notify();
 				return;
 			}
@@ -542,7 +564,6 @@ export function createPRDeliveryTask(params: {
 			throw new Error(`Owned conversation ${convId} vanished for flow ${input.flowId}`);
 		}
 
-		const writer = opts.step === "bot_fix" || opts.step === "human_fix" || opts.step === "revise";
 		const writerHead = writer ? await runtime.memo<string>(`head.${seq}`, context)
 			?? await runtime.memo(`head.${seq}`, await gateway.getHeadSha(input.worktree), context) : undefined;
 		const legacyGuard = writer && cp.phase === "wait_local_slot"
@@ -799,9 +820,18 @@ export function createPRDeliveryTask(params: {
 				cp.prNumber!,
 				knownGreenSha ? { knownGreenSha } : undefined,
 			);
+			// GitHub can still return the previous green head immediately after our push.
+			if (input.native && snapshot.state === "OPEN" &&
+				(snapshot.number !== cp.prNumber || snapshot.headRefName !== input.branch || snapshot.headRepo?.toLowerCase() !== input.repo.toLowerCase())) {
+				throw new Error("PR no longer matches its assigned branch");
+			}
+			const expected = cp.watermark.pendingPushSha;
+			if (expected && snapshot.state === "OPEN" && snapshot.headRefOid !== expected) {
+				throw new Error(`Waiting for pushed head ${expected}; GitHub reports ${snapshot.headRefOid}`);
+			}
 			const cleanCp =
-				cp.consecutivePollErrors !== undefined
-					? stripUndefined<PRDeliveryCheckpoint>({ ...cp, consecutivePollErrors: undefined })
+				expected || cp.consecutivePollErrors !== undefined
+					? stripUndefined<PRDeliveryCheckpoint>({ ...cp, watermark: { ...cp.watermark, pendingPushSha: undefined }, consecutivePollErrors: undefined })
 					: cp;
 			const liveBase = snapshot.baseRefName?.trim();
 			const syncedCp =
@@ -978,7 +1008,15 @@ export function createPRDeliveryTask(params: {
 				const shortMsg = msg.replace(/\s+/g, " ").trim().slice(0, 160);
 				let cp = task.state.checkpoint;
 				// A later POST or resolution may fail after GitHub accepted earlier replies.
-				if (cp.waitConversationId) {
+				if (task.input.native && cp.phase === "wait_agent") {
+					const watermark = markItemsSeen(cp.watermark, []);
+					for (let i = 0; i < 32; i++) {
+						const id = await runtime.memo<string>(`posted.${cp.seq}.${i}`, context);
+						if (!id) break;
+						watermark.seenCommentIds.push(id);
+					}
+					cp = { ...cp, watermark };
+				} else if (cp.waitConversationId) {
 					const step = await runtime.snapshot(StepDoc, cp.waitConversationId, context);
 					if (step?.posted?.length) {
 						const watermark = markItemsSeen(cp.watermark, []);
@@ -1118,17 +1156,18 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 
-				const settledSig = cp.waitSignalKey
-					? await runtime.readSignal(SubmissionSettled, cp.waitSignalKey, context)
-					: undefined;
+				const nativeSig = task.input.native && cp.waitSignalKey
+					? await runtime.readSignal(NativeResult, cp.waitSignalKey, context) : undefined;
+				const settledSig = !task.input.native && cp.waitSignalKey
+					? await runtime.readSignal(SubmissionSettled, cp.waitSignalKey, context) : undefined;
 
-				if (settledSig?.kind !== "value") {
+				if (settledSig?.kind !== "value" && nativeSig?.kind !== "value") {
 					// Defensive re-sleep if woken unexpectedly
 					await runtime.commit(
 						() => ({
 							status: "sleeping",
 							signals: [
-								...(cp.waitSignalKey ? [SubmissionSettled.key(cp.waitSignalKey)] : []),
+								...(cp.waitSignalKey ? [(task.input.native ? NativeResult : SubmissionSettled).key(cp.waitSignalKey)] : []),
 								ControlSignal.key(ctlKey),
 							],
 							checkpoint: cp,
@@ -1151,9 +1190,11 @@ export function createPRDeliveryTask(params: {
 					usageTotals = summarizeUsage(usage);
 				}
 
-				const settled = settledSig.value;
+				const native = nativeSig?.kind === "value" ? JSON.parse(nativeSig.value.result) as import("./native.ts").StepResult : undefined;
+				const settled = settledSig?.kind === "value" ? settledSig.value : undefined;
 				localSlots?.release(task.input.flowId);
-				if (settled.status !== "done" || settled.type !== "input") {
+				if (native?.blocked) return parkFailure(task, cp, runtime, context, fallbackPhase, native.answer);
+				if (settled && (settled.status !== "done" || settled.type !== "input")) {
 					const reason =
 						settled.status === "unanswered"
 							? `${settled.reason}${settled.detail ? ` (${JSON.stringify(settled.detail)})` : ""}`
@@ -1193,6 +1234,10 @@ export function createPRDeliveryTask(params: {
 						const ledger = await tx.doc(FlowLedgerDoc);
 						const existing = ledger.flows[task.input.flowId];
 						if (existing) {
+							if (native) {
+								delete existing.nativeStep;
+								return undefined;
+							}
 							const recorded = existing.stepCosts ?? [];
 							if (!recorded.some((r) => r.seq === stepCostRecord.seq)) {
 								existing.totalCostUsd = Number((existing.totalCostUsd + stepCostRecord.costUsd).toFixed(4));
@@ -1202,12 +1247,12 @@ export function createPRDeliveryTask(params: {
 							delete existing.waitingForLocalSlot;
 							existing.updatedAt = completedAt;
 						}
-						answerEntry = await tx.entry(AssistantEntry, settled.answer);
+						if (settled) answerEntry = await tx.entry(AssistantEntry, settled.answer);
 						return undefined;
 					},
 					context,
 				);
-				const answerText = extractAssistantText(answerEntry);
+				const answerText = native?.answer ?? extractAssistantText(answerEntry);
 
 				const baseNext = stripUndefined<PRDeliveryCheckpoint>({
 					...cp,
@@ -1221,7 +1266,7 @@ export function createPRDeliveryTask(params: {
 				});
 
 				if (step === "implement") {
-					const nextPhase = task.input.simplify ? "simplify" : "describe_draft";
+					const nextPhase = task.input.simplify ? "simplify" : task.input.native ? "review" : "describe_draft";
 					await runtime.commit(
 						() => ({
 							status: "running",
@@ -1235,7 +1280,7 @@ export function createPRDeliveryTask(params: {
 				if (step === "simplify") {
 					const parsed = parseSimplifyVerdict(answerText);
 					// Always run reviewer on round 1 or whenever simplifier made changes
-					const nextPhase = cp.reviewRound <= 1 || parsed.verdict === "UPDATED" ? "review" : "describe_draft";
+					const nextPhase = task.input.native || cp.reviewRound <= 1 || parsed.verdict === "UPDATED" ? "review" : "describe_draft";
 					await runtime.commit(
 						() => ({
 							status: "running",
@@ -1317,7 +1362,7 @@ export function createPRDeliveryTask(params: {
 					if (refreshed.status === "UPDATED" && cp.prNumber !== undefined) {
 						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
 						if (await routeLifecycle(task.id, task.input, cp, runtime, context, current, "bot_review_loop")) return;
-						if (current.headRefOid !== cp.watermark.lastSha) throw new Error("PR head changed during description refresh");
+						if (current.headRefOid !== cp.watermark.lastSha || headSha !== current.headRefOid) throw new Error("PR head changed during description refresh");
 						const noIssueLine = task.input.issueNumber ? undefined : detectNoIssueOptOutLine(task.input.worktree);
 						const fullBody = composePrBody(
 							refreshed.description,
@@ -1363,12 +1408,17 @@ export function createPRDeliveryTask(params: {
 				}
 
 				const publish = async () => {
-					const staged = await runtime.snapshot(StepDoc, cp.waitConversationId!, context);
+					let posted = 0;
+					const staged = native ?? await runtime.snapshot(StepDoc, cp.waitConversationId!, context);
 					return publishWriter(gateway, task.input, cp, staged?.replies ?? [],
 						() => reserveMutation(runtime, context, cp.seq),
 						async (id, issue) => {
+							if (native) {
+								await runtime.memo(`posted.${cp.seq}.${posted++}`, id, context);
+								return;
+							}
 							await runtime.commit(async tx => {
-								(await tx.doc(StepDoc, cp.waitConversationId!)).posted.push({ id, issue });
+								if (cp.waitConversationId) (await tx.doc(StepDoc, cp.waitConversationId)).posted.push({ id, issue });
 								return undefined;
 							}, context);
 						});
@@ -1492,8 +1542,12 @@ export function createPRDeliveryTask(params: {
 					return;
 				}
 				const diffStat = await gateway.getDiffStat(task.input.worktree, task.input.baseBranch);
-				const headSha = await gateway.getHeadSha(task.input.worktree).catch(() => cp.describedSha ?? "");
+				const headSha = await gateway.getHeadSha(task.input.worktree).catch(() => task.input.native ? "" : cp.describedSha ?? "");
+				if (task.input.native && (!cp.reviewHead || cp.reviewHead !== headSha || headSha !== cp.describedSha)) {
+					return parkFailure(task, cp, runtime, context, "review", "Local HEAD changed after review; review the new commit before opening a draft");
+				}
 				const opened = await gateway.openDraftPr({
+					...(task.input.native ? { reviewedHead: headSha } : {}),
 					repo: task.input.repo,
 					worktree: task.input.worktree,
 					branch: task.input.branch,
@@ -1681,6 +1735,10 @@ export function createPRDeliveryTask(params: {
 					const diffStat = await gateway.getDiffStat(task.input.worktree, effInput.baseBranch);
 					const localSha = await gateway.getHeadSha(task.input.worktree).catch(() => snapshot.headRefOid);
 					const currentSha = localSha || snapshot.headRefOid;
+					if (task.input.native && currentSha !== snapshot.headRefOid) {
+						return parkFailure(task, { ...activeCp, watermark: wm }, runtime, context, "bot_review_loop",
+							"Local HEAD differs from the checked PR revision; inspect before retrying");
+					}
 					const shaChanged =
 						Boolean(cp.describedSha) &&
 						Boolean(currentSha) &&
@@ -2213,10 +2271,19 @@ export function createPRDeliveryTask(params: {
 					return finishGate(`approved to continue → ${retryPhase}`, { ...acknowledge(cp), phase: retryPhase });
 				}
 				if (decision.decision === "retry") {
+					if (retryPhase === "open_draft" && !cp.pendingError) {
+						return finishGate("retrying independent review", { ...cp, phase: "review" });
+					}
+					const watermark = retryWatermark(cp.watermark);
+					if (watermark.pendingPushSha && cp.prNumber) {
+						const current = await gateway.pollPrSnapshot(task.input.repo, cp.prNumber);
+						if (current.headRefName === task.input.branch && current.headRefOid !== cp.watermark.lastSha &&
+							current.headRefOid === await gateway.getHeadSha(task.input.worktree)) delete watermark.pendingPushSha;
+					}
 					return finishGate(`retrying ${retryPhase}`, {
 						...cp, phase: retryPhase, consecutivePollErrors: undefined, revisionNote: decision.message,
 						...(retryPhase === "bot_review_loop" ? { botFixRound: 0, botReviewRound: 0 } : {}),
-						watermark: retryWatermark(cp.watermark),
+						watermark,
 					});
 				}
 				return finishGate(`dismissed feedback → ${retryPhase}`, { ...acknowledge(cp), phase: retryPhase });

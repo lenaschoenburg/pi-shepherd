@@ -315,6 +315,8 @@ const shepherdToolSchema = Type.Object({
 
 export default function shepherdExtension(pi: ExtensionAPI, native?: {
 	session: string;
+	delivery?: () => import("./flow/types.ts").DeliverySession | undefined;
+	connect?: (controller: FlowController) => void;
 	name?: string;
 	activity?: { fleet?: Fleet; failed?: boolean; unconfirmed?: boolean; release?: string };
 	busy: () => boolean;
@@ -1755,7 +1757,8 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 			}
 		}
 		const ready = flowController.onSessionStart(ctx).then(async () => {
-			if (native && !native.paused()) {
+			if (native?.paused()) await flowController.restoreReservations(ctx);
+			else if (native) {
 				await flowController.setRunnerArmed(ctx, true);
 				armed = true;
 				renderUI(ctx);
@@ -1950,6 +1953,8 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 		};
 	});
 
+	native?.connect?.(flowController);
+
 	// --- Tool: `shepherd` ---
 
 	pi.registerTool({
@@ -1976,7 +1981,9 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 				params.action === "reply" ||
 				params.action === "control"
 			) {
-				const res = await flowController.executeFlowAction({ ...params, action: params.action }, ctx);
+				const delivery = params.action === "start" ? native?.delivery?.() : undefined;
+				if (native && params.action === "start" && !delivery) throw new Error("Expected a dedicated PR session");
+				const res = await flowController.executeFlowAction({ ...params, action: params.action }, ctx, delivery);
 				if (params.action === "start") {
 					armed = true;
 					persistArmedMode();

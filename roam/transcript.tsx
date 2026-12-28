@@ -60,19 +60,23 @@ function useProjectPlace(session: SessionId, conversation: ComposerButtonProps["
 	)
 		return;
 	const preset = defaults.defaults?.location;
-	if (
-		preset?.kind !== "folder" ||
-		preset.location.machine !== location.chosen.machine ||
-		preset.location.folder !== location.chosen.folder
-	)
-		return;
-	return { parent, folder: location.chosen.folder };
+	if (preset?.kind !== "folder" || preset.location.machine !== location.chosen.machine) return;
+	return { parent, folder: location.chosen.folder, projectFolder: preset.location.folder };
 }
 function SessionButtons({ insert, where, session }: ComposerButtonProps & { session: SessionId }) {
 	const [topic, setTopic] = usePageSlot(Topic);
 	const side = useSessionSide();
 	const place = useProjectPlace(session, where.conversation);
+	const nested = place && place.projectFolder !== place.folder;
+	const desk = useHeld(Desk, nested ? {} : undefined, READ);
 	if (!place) return null;
+	if (
+		nested &&
+		(desk.kind !== "ready" ||
+			!desk.held.data.board ||
+			!panelProjects(JSON.parse(desk.held.data.board), place, session).length)
+	)
+		return null;
 	const target =
 		topic?.session === session && topic.workspace === place.parent && topic.folder === place.folder
 			? topic
@@ -105,6 +109,14 @@ function SessionButtons({ insert, where, session }: ComposerButtonProps & { sess
 	);
 }
 
+function panelProjects(board: Board, place: { folder: string; projectFolder: string }, session: string) {
+	const matches = board.projects.filter((p) => p.folder === place.projectFolder);
+	if (place.folder === place.projectFolder || matches.length !== 1) return matches.length === 1 ? matches : [];
+	const project = matches[0];
+	const cards = project.cards.filter((c) => c.flow?.session === session && c.flow.folder === place.folder);
+	return cards.length ? [{ ...project, cards }] : [];
+}
+
 export function ProjectPanel({ session, conversation }: SidePartProps<undefined>) {
 	const me = useMe();
 	const place = useProjectPlace(session, conversation);
@@ -127,10 +139,10 @@ export function ProjectPanel({ session, conversation }: SidePartProps<undefined>
 	);
 	if (!enabled) return <p>Shepherd is available to the owner.</p>;
 	if (!place) return <p>Open the main conversation in its local Coding project folder to use Shepherd.</p>;
-	const { parent, folder } = place;
+	const { parent } = place;
 	if (desk.kind !== "ready" || !desk.held.data.board) return <p>Connecting…</p>;
 	const board = JSON.parse(desk.held.data.board) as Board;
-	const matches = board.projects.filter((p) => folder && p.folder === folder);
+	const matches = panelProjects(board, place, session);
 	return (
 		<div className={styles.shell}>
 			<div className={styles.content}>

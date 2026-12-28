@@ -25,7 +25,7 @@ import {
 	StartConversation,
 	sessions,
 } from "./contract.ts";
-import { coordinate } from "./coordinator.ts";
+import { coordinate, unavailableDeliveries } from "./coordinator.ts";
 import { dir, library, pulse, savedProjects } from "./local.ts";
 
 export default defineFacet((host) => {
@@ -119,6 +119,15 @@ export default defineFacet((host) => {
 						savedProjects().catch(() => []),
 					]);
 					if (stopped) return;
+					for (const p of next.projects) {
+						for (const c of p.cards) {
+							if (c.flow?.session && c.flow.state === "working" && unavailableDeliveries.has(c.flow.session)) {
+								c.label = "PR session unavailable";
+								c.hint = "Check its location, access and runner";
+								c.tier = 0;
+							}
+						}
+					}
 					board.set(JSON.stringify({ ...next, folders }));
 					timer = setTimeout(refresh, 5000);
 				};

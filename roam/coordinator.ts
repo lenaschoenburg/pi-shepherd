@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { join } from "node:path";
 import {
@@ -16,20 +17,29 @@ import {
 } from "@earendil-works/pi-roam/v1";
 import { Project } from "@earendil-works/pi-roam/v1/coding";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
-import { callerKey, OneThing, ServerRuntime, SessionAccess, Things } from "@earendil-works/pi-roam/v1/server";
+import {
+	callerKey,
+	makeWorkspace,
+	OneThing,
+	ServerRuntime,
+	SessionAccess,
+	Things,
+} from "@earendil-works/pi-roam/v1/server";
 import { nearestDefaults } from "@earendil-works/pi-roam/v1/server/sessions";
 import {
 	AgentKind,
 	type ConversationInfo,
+	ROOT_MAIN,
 	SessionControl,
 	SessionWorkspace,
 } from "@earendil-works/pi-roam/v1/sessions";
-import { CoordinatorTool, DreamHistory } from "./contract.ts";
+import { CoordinatorTool, DeliveryTool, DeliveryTurn, DreamHistory } from "./contract.ts";
+import { assignment, type DeliveryJob } from "./delivery.ts";
 import { dir, pulse } from "./local.ts";
 import { deskPlugin } from "./plugin.ts";
 import { forSession, pins, type Route } from "./route.ts";
 
-function call(pin: Route, path: "/tick" | "/tool" | "/history", body: object) {
+function call(pin: Route, path: "/tick" | "/tool" | "/history" | "/delivery" | "/prepare", body: object) {
 	return new Promise<string>((resolve, reject) => {
 		const req = request(
 			{
@@ -71,8 +81,8 @@ export function activeAgents(rows: readonly ConversationInfo[], main: string) {
 
 // Roam controls visibility and who can speak to the agent. The host pin, not
 // a private flag or a personal Main mark, binds automation to an exact session.
-async function target(pin: Route, root: Ctx<PiRoamPrincipal>) {
-	const session = pin.session as SessionId;
+async function target(pin: Route, root: Ctx<PiRoamPrincipal>, job?: DeliveryJob) {
+	const session = (job?.session ?? pin.session) as SessionId;
 	const workspace = pin.workspace as WorkspaceId;
 	const project = (await root.get(Workspace, { workspace })).info.value;
 	const child = (await root.get(Workspace, { workspace: session })).info.value;
@@ -96,26 +106,198 @@ async function target(pin: Route, root: Ctx<PiRoamPrincipal>) {
 	const main = await until(agent.main, (v) => v !== undefined, root);
 	const rows = (await until(agent.conversations, (v) => v !== undefined, root)).rows;
 	const current = rows.find((row) => row.conversation === main);
+	const location =
+		current?.location ?? (job && !rows.length ? await until(agent.location, (v) => v !== undefined, root) : null);
 	if (
 		!main ||
-		main !== pin.main ||
-		!current ||
-		current.location?.folder !== pin.folder ||
-		current.location.machine !== machine
+		main !== (job?.main ?? pin.main) ||
+		location?.folder !== (job?.folder ?? pin.folder) ||
+		location.machine !== machine
 	)
 		throw new Error("Conversation moved");
 	return {
 		session,
 		main,
 		owner,
-		stopped: current.run.kind === "stopped",
-		failed: current.run.kind === "failed",
+		machine: location.machine,
+		model: current?.model,
+		agent,
+		rows,
+		stopped: current?.run.kind === "stopped",
+		failed: current?.run.kind === "failed",
 		fleet: activeAgents(rows, main),
 		busy: rows.some((row) => row.run.kind === "busy"),
 	};
 }
 
+type Root = Ctx<PiRoamPrincipal>;
+type Identity = Pick<DeliveryJob, "session" | "ticket"> & { flowId?: string };
+function current(pin: Route) {
+	if (JSON.stringify(forSession(dir, pin.session)) !== JSON.stringify(pin)) throw new Error("Project pin changed");
+}
+async function lookup(pin: Route, key: Identity, root: Root, workerPid?: number) {
+	current(pin);
+	const job: DeliveryJob = JSON.parse(await call(pin, "/delivery", { op: "lookup", ...key, workerPid }));
+	if (
+		job.session !== key.session ||
+		job.ticket !== key.ticket ||
+		job.workspace !== pin.workspace ||
+		job.coordinator !== pin.session ||
+		job.session === pin.session ||
+		readFileSync(join(dir, `${job.session}.pr`), "utf8") !== pin.session
+	)
+		throw new Error("Invalid PR assignment");
+	const live = await target(pin, root, job);
+	current(pin);
+	return { job, live };
+}
+
+// Serialize starts on this host. Every runner, including a legacy flow, owns
+// its checkout until terminal. A failed create never sends an assignment.
+let starting = false;
+async function startDelivery(pin: Route, args: Record<string, unknown>, root: Root) {
+	if (starting) throw new Error("Another delivery is starting; retry shortly");
+	starting = true;
+	try {
+		const { folder, repo } = JSON.parse(await call(pin, "/prepare", { args }));
+		const all = pins(dir);
+		if (all.reserved.has(folder)) throw new Error("Use a separate Git worktree");
+		const owners: { worktree: string; repo: string; number?: number; branch: string }[] = (
+			await Promise.all(
+				[...all.routes.values()].map(async (p) => JSON.parse(await call(p, "/delivery", { op: "owners" }))),
+			)
+		).flat();
+		if (
+			owners.some(
+				(o) =>
+					o.worktree === folder ||
+					(o.repo.toLowerCase() === repo.toLowerCase() &&
+						(o.branch === args.branch || (args.prNumber && o.number === args.prNumber))),
+			)
+		) {
+			throw new Error("Already owned by another delivery");
+		}
+		const parent = await target(pin, root);
+		current(pin);
+		const { workspace } = await makeWorkspace(
+			await root.get(Things, {}),
+			SessionWorkspace,
+			{
+				workspace: pin.workspace as WorkspaceId,
+				name: `${args.prNumber ? `#${args.prNumber} · ` : ""}${args.title || args.branch}`.slice(0, 150),
+				input: {
+					shared: false,
+					location: { kind: "folder", location: { machine: parent.machine, folder } },
+					model: parent.model,
+				},
+				by: { kind: "plugin", plugin: deskPlugin.name },
+			},
+			root,
+		);
+		current(pin);
+		// Only a role hint for the worker's tool filter. The runner's current
+		// assignment, not this file, is the authority for every write and report.
+		writeFileSync(join(dir, `${workspace}.pr`), pin.session, { mode: 0o600, flag: "wx" });
+		const delivery = { coordinator: pin.session, workspace: pin.workspace, session: workspace, main: ROOT_MAIN };
+		return await call(pin, "/tool", { args: { ...args, repo, worktree: folder }, delivery });
+	} finally {
+		starting = false;
+	}
+}
+
+async function reportStep(pin: Route, key: Identity, conversation: string, result: string, root: Root) {
+	const { job, live } = await lookup(pin, key, root);
+	if (live.main !== conversation) throw new Error("Not the assigned main");
+	const data = JSON.parse(result);
+	if (job.step === "review" && !data.blocked) {
+		const settings = (await until(live.agent.settings, (v) => v !== undefined, root)).rows;
+		const reviewer = settings.find((row) => row.name === `review-${key.ticket.split(":")[1]}`);
+		const row = live.rows.find((r) => r.conversation === reviewer?.conversation);
+		if (
+			!reviewer ||
+			reviewer.conversation === live.main ||
+			reviewer.forkedAt !== undefined ||
+			reviewer.tools?.length !== 1 ||
+			reviewer.tools[0] !== "read" ||
+			!row ||
+			row.run.kind !== "idle" ||
+			row.location?.folder !== job.folder ||
+			row.location.machine !== live.machine
+		)
+			throw new Error("Expected a fresh read-only reviewer");
+		const answer = await (await root.get(SessionControl, { session: live.session })).answer(
+			{ conversation: reviewer.conversation, entries: 8 },
+			root,
+		);
+		if (answer.state !== "idle" || !answer.answers.length) throw new Error("No final review");
+		data.answer = answer.answers.at(-1)!.text;
+	}
+	current(pin);
+	await call(pin, "/delivery", { op: "report", ...key, result: data });
+}
+
+// Acceptance, an explicit report and a settled turn are three different facts.
+// A lost send acknowledgement reuses the ticket, even across server restarts.
+async function drive(pin: Route, key: Identity, root: Root) {
+	const { job, live } = await lookup(pin, key, root);
+	if (live.busy) return;
+	const turn = await root.get(DeliveryTurn, { session: live.session });
+	if (!job.sent) await pulse();
+	const status = await turn.check(
+		{
+			main: live.main,
+			ticket: job.ticket,
+			folder: job.folder,
+			step: job.step,
+			...(!job.sent ? { prompt: assignment(job) } : {}),
+		},
+		root,
+	);
+	if (!job.sent) await call(pin, "/delivery", { op: "sent", ...key });
+	if (status !== "done" && status !== "unanswered") return;
+	const verified = await lookup(pin, key, root);
+	if (verified.live.busy) return;
+	const ok = status === "done" && verified.job.reported;
+	await call(pin, "/delivery", { op: ok ? "finish" : "block", ...key });
+}
+
+// Only non-sensitive connection status reaches the owner dashboard.
+export const unavailableDeliveries = new Set<string>();
 export function coordinate(host: FacetHost<PiRoamPrincipal>) {
+	host.serve(
+		DeliveryTool,
+		(_params, principal, _admitted, self) => {
+			const runtime = self.registry(ServerRuntime);
+			return {
+				write: async ({ coordinator, conversation }, ctx) =>
+					runtime.value.host.root(async (root) => {
+						const pin = forSession(dir, coordinator);
+						if (!pin || principal.kind !== "worker") throw new Error("Not a delivery");
+						const refs: Identity[] = JSON.parse(await call(pin, "/delivery", { op: "list" }));
+						const ref = refs.find((r) => r.session === principal.session);
+						if (!ref) throw new Error("No current assignment");
+						const worker = (await runtime.value.runner(root))?.state()[principal.session];
+						if (!worker || worker.status !== "running") throw new Error("PR worker unavailable");
+						const { job, live } = await lookup(pin, ref, root, worker.pid);
+						if (
+							live.main !== conversation ||
+							job.reported ||
+							!["implement", "simplify", "bot_fix", "human_fix", "revise"].includes(job.step)
+						)
+							throw new Error("Only an assigned PR writer can edit or build");
+						return null;
+					}, ctx),
+				report: async ({ conversation, ticket, result }, ctx) =>
+					runtime.value.host.root(async (root) => {
+						const pin = forSession(dir, ticket.split(":")[0]);
+						if (!pin || principal.kind !== "worker") throw new Error("No PR assignment");
+						await reportStep(pin, { session: principal.session, ticket }, conversation, result, root);
+						return null;
+					}, ctx),
+			};
+		},
+		{ admit: (_params, p) => constant(p.kind === "worker" ? allow({}) : deny("Workers only")) },
+	);
 	host.serve(
 		CoordinatorTool,
 		(_params, principal, _admitted, self) => {
@@ -126,7 +308,32 @@ export function coordinate(host: FacetHost<PiRoamPrincipal>) {
 						const pin = principal.kind === "worker" && forSession(dir, principal.session);
 						if (!pin || (await target(pin, root)).main !== conversation)
 							throw new Error("Not the project coordinator");
-						return call(pin, "/tool", { args: JSON.parse(args) });
+						const input = JSON.parse(args);
+						// An archived session has no live worker to acknowledge Stop. Only
+						// revoke its exact sleep after the worker has exited; never reassign it.
+						if (input.action === "control" && input.command === "pause" && input.flowId) {
+							const jobs: Identity[] = JSON.parse(await call(pin, "/delivery", { op: "list" }));
+							const key = jobs.find((j) => j.flowId === input.flowId);
+							if (key) {
+								const runner = await runtime.value.runner(root);
+								const state = runner?.state()[key.session as SessionId];
+								if (!runner || (state && state.status !== "failed"))
+									throw new Error("Stop the PR worker in Roam first");
+								current(pin);
+								await call(pin, "/delivery", { op: "revoke", session: key.session, ticket: key.ticket });
+								return JSON.stringify({
+									output: [
+										{
+											type: "text",
+											text: "Revoked the inactive PR assignment. Inspect the paused flow before resuming.",
+										},
+									],
+								});
+							}
+						}
+						return input.action === "start"
+							? startDelivery(pin, input, root)
+							: call(pin, "/tool", { args: input });
 					}, ctx),
 			};
 		},
@@ -198,9 +405,30 @@ export function coordinate(host: FacetHost<PiRoamPrincipal>) {
 					state.pending = false;
 				}
 			};
+			const busySteps = new Set<string>();
+			const warned = unavailableDeliveries;
+			const deliveries = async (pin: Route) => {
+				const refs: Identity[] = JSON.parse(await call(pin, "/delivery", { op: "list" }));
+				for (const ref of refs) {
+					if (busySteps.has(ref.ticket)) continue;
+					busySteps.add(ref.ticket);
+					void runtime.value.host
+						.root((root) => drive(pin, ref, root), ctx)
+						.then(() => warned.delete(ref.session))
+						.catch(() => {
+							if (!warned.has(ref.session))
+								console.warn("Shepherd: check PR session location, access and runner", ref.session);
+							warned.add(ref.session);
+						})
+						.finally(() => busySteps.delete(ref.ticket));
+				}
+			};
 			const refresh = () => {
 				try {
-					for (const pin of pins(dir).routes.values()) void tick(pin);
+					for (const pin of pins(dir).routes.values()) {
+						void tick(pin);
+						void deliveries(pin).catch(() => {});
+					}
 				} catch {
 					// A temporarily inaccessible host directory is not permission to reuse old routes.
 				}

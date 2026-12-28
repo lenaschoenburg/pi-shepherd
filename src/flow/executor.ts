@@ -9,7 +9,8 @@ export const MAX_FLAKE_RERUNS_PER_SHA = 2;
 
 function verify(snapshot: PrSnapshot, cp: PRDeliveryCheckpoint, input: PRDeliveryInput, draft: boolean) {
 	if (lifecycle(snapshot) !== (draft ? "bot_review_loop" : "human_review_loop") || snapshot.number !== cp.prNumber ||
-		snapshot.headRefName !== input.branch || snapshot.headRefOid !== cp.watermark.lastSha) {
+		snapshot.headRefName !== input.branch || snapshot.headRefOid !== cp.watermark.lastSha ||
+		(input.native && snapshot.headRepo?.toLowerCase() !== input.repo.toLowerCase())) {
 		throw new Error("PR lifecycle, branch or remote HEAD changed; inspect before retrying");
 	}
 }
@@ -77,9 +78,9 @@ export async function publishWriter(
 	});
 	await beforeWrite();
 	if (head !== start) {
-		await gateway.pushBranch(worktree, branch, { head, ...(draft || rebase ? { lease: current.headRefOid } : {}) });
+		await gateway.pushBranch(worktree, branch, { head, ...(input.native ? { repo } : {}), ...(draft || rebase ? { lease: current.headRefOid } : {}) });
 	}
-	let watermark = cp.watermark;
+	let watermark = draft && head !== start ? { ...cp.watermark, pendingPushSha: head } : cp.watermark;
 	for (const { target, reply } of batch) {
 		const id = await gateway.replyToReviewComment(repo, number, target.commentId!, reply.body);
 		if (!id) throw new Error("GitHub did not confirm a reply node ID; inspect before retrying");

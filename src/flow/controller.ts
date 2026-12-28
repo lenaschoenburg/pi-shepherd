@@ -46,6 +46,7 @@ import type { DeskRequest } from "../../roam/model.ts";
 import { formatGitHubReply } from "./github.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
+	type DeliverySession,
 	type FlowLedgerState,
 	type FlowSummaryRecord,
 	type JumpablePhase,
@@ -88,6 +89,8 @@ export interface ShepherdFlowActionParams {
 }
 
 export interface ActiveFlowView {
+	deliverySession?: string;
+	deliveryFolder?: string;
 	flowId: string;
 	repo: string;
 	pendingCi: boolean;
@@ -223,7 +226,7 @@ export function buildActiveFlowViews(
 			state = "waiting";
 			badgeText = "queued for build";
 			detail = f.statusLine;
-		} else if (f.activeConversationId !== undefined) {
+		} else if (f.nativeStep || f.activeConversationId !== undefined) {
 			state = "working";
 			const label = humanPhaseLabel(f.phase);
 			badgeText = live ? `${label} · t${live.turns}` : label;
@@ -235,6 +238,7 @@ export function buildActiveFlowViews(
 		}
 
 		views.push({
+			deliverySession: f.native?.session, deliveryFolder: f.native && f.worktree,
 			flowId: f.flowId,
 			repo: f.repo,
 			observed: f.observed,
@@ -349,13 +353,14 @@ function formatSingleFlowDetail(
 	const elapsed = f.stepStartedAt ? ` (${formatDuration(Date.now() - f.stepStartedAt)} in step)` : "";
 	const lines = [
 		`Flow: ${f.flowId} (task #${f.taskId})`,
+		f.native ? `PR session: ${f.native.session} · follow work and usage in Roam` : "",
 		`Title: ${f.title}`,
 		`Phase: ${f.phase}${elapsed} — ${f.statusLine}`,
 		`Repo: ${f.repo} | Branch: ${f.branch} -> ${f.baseBranch}`,
 		`Worktree: ${f.worktree}`,
 		f.issueNumber ? `Issue: #${f.issueNumber}` : "",
 		f.prNumber ? `PR: #${f.prNumber} (${f.prUrl ?? ""})` : "",
-		`Rounds: simplify/review=${f.reviewRound}, bot-fix=${f.botFixRound} | Cost: $${costVal.toFixed(2)}${breakdown ? ` (${breakdown})` : ""}`,
+		`Rounds: simplify/review=${f.reviewRound}, bot-fix=${f.botFixRound}` + (f.native ? "" : ` | Cost: $${costVal.toFixed(2)}${breakdown ? ` (${breakdown})` : ""}`),
 	].filter(Boolean);
 
 	if (live) {
@@ -682,6 +687,30 @@ export class FlowController {
 		return buildActiveFlowViews(this.#ledger, this.#live);
 	}
 
+	// A paused project still owns its worktrees across service restarts.
+	async restoreReservations(ctx: ExtensionContext) {
+		await this.#openIfActiveFlows(ctx, false);
+		await this.#closeEngine();
+	}
+
+	deliveryOwners() {
+		return Object.values(this.#ledger.flows).filter(f => !TERMINAL_PHASES.has(f.phase)).map(f => ({
+			worktree: f.worktree, repo: f.repo, number: f.prNumber, branch: f.branch, id: f.flowId,
+		}));
+	}
+
+	nativeJobs(coordinator: string) {
+		return this.ownsRunner ? Object.values(this.#ledger.flows).flatMap(f =>
+			f.native?.coordinator === coordinator && f.nativeStep && !TERMINAL_PHASES.has(f.phase)
+				? [{ session: f.native.session, ticket: f.nativeStep.ticket, flowId: f.flowId }] : []) : [];
+	}
+
+	async nativeRequest(coordinator: string, request: import("./native.ts").NativeRequest) {
+		const eng = this.#engine;
+		if (!eng || !this.ownsRunner) throw new Error("Delivery runner unavailable");
+		return eng.nativeRequest(coordinator, request, () => this.ownsRunner && eng === this.#engine);
+	}
+
 	async deskMenu(id: string): Promise<ActionMenu | undefined> {
 		const eng = this.#engine;
 		if (!eng || !this.ownsRunner) return;
@@ -741,6 +770,8 @@ export class FlowController {
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
 		if (next) {
 			await this.#openIfActiveFlows(ctx, true);
+		} else if (this.#engine && Object.values((await this.#engine.snapshotLedger()).flows).some(f => f.native && !TERMINAL_PHASES.has(f.phase) && f.phase !== "paused")) {
+			throw new Error("Pause active PR deliveries before disarming their runner");
 		}
 		this.#persistArmed(next);
 		if (!next) await this.#closeEngine();
@@ -1238,6 +1269,7 @@ export class FlowController {
 	async executeFlowAction(
 		params: ShepherdFlowActionParams,
 		ctx: ExtensionContext,
+		native?: DeliverySession,
 	): Promise<{ content: Array<{ type: "text"; text: string }>; details: unknown }> {
 		this.#ctx = ctx;
 		this.#projectRoot = resolveProjectRoot(ctx.cwd);
@@ -1342,6 +1374,7 @@ export class FlowController {
 
 			const flowId = params.flowId?.trim() || slugifyFlowId(params.branch, params.issue);
 			const input: PRDeliveryInput = {
+				native,
 				flowId,
 				title: params.title?.trim() || `${params.branch}`,
 				task: params.task?.trim() || params.title?.trim() || `Deliver PR for ${params.branch}`,
@@ -1384,6 +1417,7 @@ export class FlowController {
 						text: [
 							`Started durable PR flow "${record.flowId}" (task #${record.taskId}) at phase \`${record.phase}\`.`,
 							`Worktree: ${record.worktree} | Branch: ${record.branch} -> ${record.baseBranch}`,
+							native ? `Delivery belongs to Roam session ${native.session}. Open it from the PR card. Do not write to this worktree in parallel.` :
 							`Live progress shows in the shepherd sidebar & above-editor widget (or /shepherd watch ${record.flowId}). Return control — you'll wake on escalations, the Ready-for-Review gate, substantial human feedback, or merge.`,
 						].join("\n"),
 					},

@@ -17,7 +17,9 @@ Polling runs inside Pi via batched `gh api graphql`. `pi-shepherd` adds three th
    - **`epic`**: renders a GitHub epic as `Epic → Feature → Task → Open PRs` with issue statuses and milestone due dates.
    Works in plain git repos without an epic config by showing your watched PRs.
 2. **Idle-waking PR backlog (`shepherd` tool + `/shepherd`)** — Polls watched PRs while Pi is idle and, with `/shepherd on`, wakes the session one event at a time: reviews, comments, CI failures, conflicts, merge-queue ejections, merges, and one-shot `onGreen`.
-3. **In-process PR delivery flows** — Optional single-PR workflows (`implement → simplify/review → draft PR → CI/bot loop → ready gate → human review loop`, ending when the PR is merged) checkpointed in SQLite via `@earendil-works/pi-durable`, including automatic stacked-PR base retargeting when a parent PR merges. Heavy local build steps are serialized host-wide across all Pi sessions with `maxConcurrentLocalSteps`.
+3. **Durable PR delivery flows** — Optional single-PR workflows (`implement → simplify/review → draft PR → CI/bot loop → ready gate → human review loop`, ending when the PR is merged) checkpointed in SQLite via `@earendil-works/pi-durable`, including automatic stacked-PR base retargeting when a parent PR merges. Heavy local build steps are serialized host-wide across all Pi sessions with `maxConcurrentLocalSteps`.
+
+With the [Roam integration](roam/README.md), `start` from a pinned coordinator creates **one native session per delivery**. Follow the PR card straight to its transcript, tools and subagents. Existing flows and CLI-only installations keep their original workers. No transcript migration or second GitHub poller.
 
 State is stored per project under `~/.pi/agent/shepherd/` (`<slug>.json` and `<slug>.flows.sqlite`).
 

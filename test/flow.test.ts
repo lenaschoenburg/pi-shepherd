@@ -94,6 +94,7 @@ function baseSnapshot(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
 		isDraft: true,
 		headRefName: "ls/test-flow",
 		baseRefName: "main",
+		headRepo: "org/repo",
 		headRefOid: "sha-1111111",
 		mergeable: "MERGEABLE",
 		inMergeQueue: false,
@@ -378,6 +379,7 @@ describe("pure helpers & config", () => {
 		assert.equal(parseSimplifyVerdict("Clean.\nSIMPLIFY_VERDICT: NO_CUTS").verdict, "NO_CUTS");
 		assert.equal(parseReviewVerdict("Looks solid.\nREVIEW_VERDICT: HAPPY").verdict, "HAPPY");
 		assert.equal(parseReviewVerdict("No marker here").verdict, "NEEDS_CHANGES");
+		assert.equal(parseReviewVerdict("REVIEW_VERDICT: HAPPY\nREVIEW_VERDICT: NEEDS_CHANGES").verdict, "NEEDS_CHANGES");
 		assert.equal(parseTriageVerdict("TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nTypo\nDRAFT_REPLY:\nFixed").classification, "SIMPLE_NIT");
 		assert.equal(parseTriageVerdict("Unclear prose").classification, "SUBSTANTIAL");
 		assert.equal(
@@ -1197,6 +1199,133 @@ describe("durable PRDeliveryTask end-to-end lifecycle with SQLite crash/reopen",
 			await eng.close();
 		} finally {
 			fs.rmSync(tmpDir, { recursive: true, force: true });
+		}
+	});
+
+	it("runs one native PR session across restart, rejects stale reports, and gates publication", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-session-"));
+		const db = path.join(dir, "flow.sqlite");
+		const native = { coordinator: "project", session: "child", workspace: "workspace", main: "1" };
+		const { models } = makeModelsWithFaux();
+		let draft = 0, ready = 0, pushes = 0, polls = 0, refreshed = 0;
+		let head = "sha-1111111";
+		const gateway: GitHubGateway = {
+			...createGitHubGateway(async () => assert.fail("Unexpected publication")),
+			async getHeadSha() { return head; },
+			async pushBranch(_dir, _branch, update) {
+				assert.deepEqual(update, ready ? { head, repo: "org/repo" } : { head, repo: "org/repo", lease: "sha-1111111" });
+				pushes++;
+			},
+			async getDiffStat() { return "1 file"; },
+			async getCommitLog() { return "Feature"; },
+			async openDraftPr(params) { assert.equal(params.reviewedHead, head); draft++; return { number: 42, url: "https://example.org/42", nodeId: "PR_node_42", reused: false, notes: [] }; },
+			async pollPrSnapshot() {
+				if (ready) return baseSnapshot({
+					isDraft: false, state: pushes === 2 ? "MERGED" : "OPEN", headRefOid: "sha-2222222",
+					issueComments: [{ id: "nit", databaseId: 51, author: "reviewer", actorKind: "human", body: "Fix spelling", createdAt: "" }],
+				});
+				if (!pushes || ++polls === 1) return baseSnapshot(); // pre-push green still visible
+				if (polls === 2) return baseSnapshot({ headRefOid: head, checks: [{ name: "CI", status: "IN_PROGRESS", conclusion: "" }] });
+				return baseSnapshot({ headRefOid: head });
+			},
+			async updatePrBody() { refreshed++; },
+			async markPrReady() { ready++; return { notes: [] }; },
+			async setIssueStatus() {},
+		};
+		const open = async () => PrFlowEngine.open({ storage: await openNodeSqliteStorage(db), projectRoot: dir, models,
+			gateway, startScheduling: true, maxConcurrentLocalSteps: 1, localSlotsDir: path.join(dir, "slots") });
+		let engine = await open();
+		const flow = async () => (await engine.snapshotLedger()).flows["flow-42"]!;
+		const wait = async (phase: string) => {
+			await waitForCondition(async () => (await flow()).phase === phase && !!(await flow()).nativeStep);
+			const f = await flow();
+			assert.equal(f.activeConversationId, undefined);
+			assert.deepEqual(f.native, native);
+			return f.nativeStep!.ticket;
+		};
+		const request = (ticket: string, op: "sent"|"report"|"finish"|"lookup"|"block"|"revoke", answer?: string, session = native.session) =>
+			engine.nativeRequest(native.coordinator, { session, ticket, op, result: answer ? { answer } : undefined }, () => true);
+		const complete = async (ticket: string, text: string) => {
+			await request(ticket, "sent");
+			await request(ticket, "report", text);
+			await request(ticket, "finish");
+		};
+		try {
+			const input = makeInput(dir, { native, maxReviewRounds: 1, simplify: false, prConfig: { ...makeInput(dir).prConfig, copilotReview: false } });
+			await engine.startFlow(input);
+			const first = await wait("implement");
+			await assert.rejects(request(first, "report", "alien", "different"));
+			await assert.rejects(request(first, "finish"));
+			await assert.rejects(engine.startFlow({ ...input, flowId: "duplicate" }), /owned/);
+			await engine.close();
+			engine = await open();
+			assert.equal(await wait("implement"), first);
+			assert.match((await request(first, "lookup"))!.prompt, /Implement feature X/);
+			await request(first, "sent");
+			await request(first, "report", "Implemented");
+			await request(first, "report", "Implemented");
+			await assert.rejects(request(first, "report", "changed"));
+			assert.equal(draft, 0);
+			await engine.close();
+			engine = await open();
+			const pending = (await request(first, "lookup"))!;
+			assert.ok(pending.sent && pending.reported && !pending.prompt);
+			await request(first, "finish");
+			const review = await wait("review");
+			await assert.rejects(request(first, "finish"));
+			await request(review, "sent");
+			await request(review, "block");
+			await waitForCondition(async () => (await flow()).phase === "awaiting_human_decision");
+			assert.equal(draft, 0);
+			await engine.replyFlow({ flowId: input.flowId, decision: "retry" });
+			const retried = await wait("review");
+			assert.notEqual(retried, review);
+			await complete(retried, "REVIEW_VERDICT: NEEDS_CHANGES");
+			await complete(await wait("simplify"), "SIMPLIFY_VERDICT: NO_CUTS");
+			await complete(await wait("review"), "REVIEW_VERDICT: NEEDS_CHANGES");
+			await waitForCondition(async () => (await flow()).phase === "awaiting_human_decision");
+			await engine.replyFlow({flowId:input.flowId, decision:"retry"});
+			const afterCap = await wait("review");
+			assert.equal(draft, 0, "retry must not override reviewer findings");
+			await request(afterCap, "revoke");
+			await waitForCondition(async () => (await flow()).phase === "paused");
+			await assert.rejects(request(afterCap, "report", "REVIEW_VERDICT: HAPPY"));
+			await assert.rejects(engine.controlFlow({flowId:input.flowId, command:"resume",prNumber:123}));
+			await engine.controlFlow({flowId:input.flowId, command:"resume"});
+			await complete(await wait("review"), "REVIEW_VERDICT: HAPPY");
+			await complete(await wait("describe_draft"), "A useful description.");
+			await waitForCondition(async () => (await flow()).phase === "awaiting_ready_ack");
+			assert.equal(draft, 1);
+			assert.equal(ready, 0);
+			assert.equal((await flow()).nativeStep, undefined);
+			const menu = (await engine.inspectMenu(await flow()))!;
+			assert.deepEqual(menu.choices, ["approve", "revise"]);
+			await engine.submitAction(menu, { action: "revise", message: "Change the title" }, () => true);
+			const revise = await wait("revise");
+			head = "sha-2222222";
+			await complete(revise, "Committed the revision");
+			const refresh = await wait("describe_ready");
+			assert.equal(pushes, 1);
+			assert.ok(polls >= 3, "Do not refresh from the previous green checks");
+			await complete(refresh, "PR_DESCRIPTION_STATUS: UPDATED\n\nNew title and changes.");
+			await waitForCondition(async () => (await flow()).phase === "awaiting_ready_ack");
+			assert.equal(refreshed, 1);
+			const revised = (await engine.inspectMenu(await flow()))!;
+			assert.equal(revised.headSha, head);
+			assert.equal(ready, 0);
+			await assert.rejects(engine.submitAction(menu, {action:"approve"}, () => true));
+			await engine.submitAction(revised, {action:"approve"}, () => true);
+			await complete(await wait("human_triage"), "TRIAGE_CLASSIFICATION: SIMPLE_NIT\nTRIAGE_SUMMARY:\nSpelling.");
+			const fix = await wait("human_fix");
+			head = "sha-3333333";
+			await complete(fix, "Corrected spelling.");
+			await waitForCondition(async () => (await flow()).phase === "done");
+			assert.equal(pushes, 2);
+			assert.equal(ready, 1);
+			assert.deepEqual((await flow()).native, native);
+		} finally {
+			await engine.close();
+			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
 

@@ -1,3 +1,6 @@
+import type { WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { CodingApp } from "@earendil-works/pi-roam/v1/coding";
+import { useLinks } from "@earendil-works/pi-roam/v1/web";
 import { useState } from "react";
 import styles from "./desk.module.css";
 import { type Controls, Decisions } from "./interact.tsx";
@@ -148,6 +151,7 @@ export function Entry({
 	card: Card;
 	stack?: boolean;
 }) {
+	const links = useLinks();
 	const base = project.cards.find(
 		(p) => p.repo === c.repo && p.head && p.head === c.base && !p.id.startsWith("item:"),
 	);
@@ -159,6 +163,16 @@ export function Entry({
 						{stack ? `From ${base?.tag ?? c.base}` : project.name} · {c.tag}
 					</small>
 					<strong>{c.title}</strong>
+					{c.flow?.session && (
+						<a
+							href={links.href(
+								{ kind: "workspace", workspace: c.flow.session as WorkspaceId },
+								{ kind: "app", app: CodingApp },
+							)}
+						>
+							{c.flow.state === "working" ? "● Follow live" : "Open PR session"} →
+						</a>
+					)}
 				</div>
 				<div>
 					<b>{c.label}</b>

@@ -1,8 +1,12 @@
 /** Host one Shepherd extension, without a terminal, CLI conversation, or second model loop. */
+import { checkDeliveryCheckout } from "./flow/github.ts";
+import { loadProjectFlowConfig } from "./flow/config.ts";
+import type { FlowController } from "./flow/controller.ts";
+import type { DeliverySession } from "./flow/types.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { Fleet } from "../roam/model.ts";
 import {
 	createAgentSession,
@@ -73,6 +77,14 @@ let working = true;
 let stopped = false;
 let seen = 0;
 let executing = false;
+let controller: FlowController | undefined;
+let delivery: DeliverySession | undefined;
+async function checkout(worktree: string, branch: string, repo: string) {
+	const folder = realpathSync(resolve(pin!.folder, worktree));
+	if (folder === pin!.folder) throw new Error("Use a separate worktree");
+	await checkDeliveryCheckout(folder, branch, repo);
+	return folder;
+}
 const connected = () => seen > 0 && Date.now() - seen < 20_000;
 const loader = new DefaultResourceLoader({
 	cwd: pin.folder,
@@ -105,6 +117,8 @@ const loader = new DefaultResourceLoader({
 				},
 				{
 					session: pin.session,
+					connect: (flows) => { controller = flows; },
+					delivery: () => delivery,
 					name: instance || undefined,
 					activity,
 					messages,
@@ -159,6 +173,20 @@ const server = createServer(async (req, res) => {
 			JSON.stringify(pins(dir).routes.get(instance)) !== JSON.stringify(pin)
 		)
 			throw new Error();
+		if (req.url === "/delivery" && controller) {
+			if (input.op === "owners") return res.end(JSON.stringify(controller.deliveryOwners()));
+			if (input.op === "list") return res.end(JSON.stringify(controller.nativeJobs(pin.session)));
+			const result = await controller.nativeRequest(pin.session, input);
+			return res.end(JSON.stringify(result));
+		}
+		if (req.url === "/prepare" && input.args?.action === "start" && Check(tool.parameters, input.args)) {
+			const { worktree, branch, startPhase = "implement", prNumber, task } = input.args;
+			if (executing || !worktree || !branch || (startPhase === "implement" && !task) ||
+				!(prNumber ? ["bot_review_loop", "human_review_loop"] : ["implement", "simplify", "review"]).includes(startPhase)) throw new Error();
+			const repo = input.args.repo?.trim() || loadProjectFlowConfig(pin.folder).repo;
+			if (!repo || (prNumber !== undefined && (!Number.isSafeInteger(prNumber) || prNumber < 1))) throw new Error();
+			return res.end(JSON.stringify({ folder: await checkout(worktree, branch, repo), repo }));
+		}
 		if (req.url === "/history" && history && input.id === history.id && Array.isArray(input.rows)) {
 			history.resolve(input.rows);
 			return res.end("ok");
@@ -200,6 +228,13 @@ const server = createServer(async (req, res) => {
 			if (input.args.action === "reply" && (input.args.decision === "approve" || input.args.decision === "reply")) {
 				throw new Error("Confirm public actions in the Shepherd panel");
 			}
+			if (input.args.action === "start") {
+				const target = input.delivery;
+				if (!target || !/^[0-9a-f-]{36}$/.test(target.session) || target.session === pin.session ||
+					target.main !== "1" || target.workspace !== pin.workspace || target.coordinator !== pin.session ||
+					await checkout(input.args.worktree, input.args.branch, input.args.repo) !== input.args.worktree) throw new Error("Invalid native delivery");
+				delivery = target;
+			}
 			const id = randomUUID();
 			const result = await tool.execute(
 				id,
@@ -213,6 +248,7 @@ const server = createServer(async (req, res) => {
 		} catch (err) {
 			res.end(JSON.stringify({ isError: true, output: [{ type: "text", text: String(err) }] }));
 		} finally {
+			delivery = undefined;
 			executing = false;
 		}
 	} catch {

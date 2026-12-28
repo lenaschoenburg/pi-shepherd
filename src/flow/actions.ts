@@ -41,6 +41,7 @@ function sleepingOn(task: Task, signal: string, key: string) {
 
 /** Only the task's current sleep can authorize a menu. The ledger supplies identity, not permissions. */
 export async function actionMenu(flow: FlowSummaryRecord, task: Task, readTask: (id: TaskId) => Promise<Task>): Promise<ActionMenu | undefined> {
+	if (flow.nativeStep) return;
 	if (!task || task.abortRequested || task.id !== flow.taskId || task.kind !== "pr_flow.delivery" || task.state.status !== "sleeping" ||
 		["done", "faulted", "aborted"].includes(flow.phase)) return;
 	const cp = task.state.checkpoint as PRDeliveryCheckpoint;
@@ -48,7 +49,7 @@ export async function actionMenu(flow: FlowSummaryRecord, task: Task, readTask: 
 	const phase = cp.phase === "wait_agent" ? cp.waitStep : cp.phase;
 	if (input.flowId !== flow.flowId || input.repo !== flow.repo || phase !== flow.phase) return;
 	const base = { flowId: input.flowId, taskId: flow.taskId, repo: input.repo, prNumber: cp.prNumber, phase: cp.phase,
-		headSha: cp.watermark?.lastSha, branch: input.branch, baseBranch: cp.baseBranch || input.baseBranch };
+		headSha: cp.watermark?.lastSha ?? cp.reviewHead, branch: input.branch, baseBranch: cp.baseBranch || input.baseBranch };
 	const choices: Action[] = [];
 	const attention = flow.pendingAttention;
 	if (attention?.kind === "ask_coordinator") {

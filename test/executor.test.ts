@@ -10,7 +10,7 @@ import { createFlowToolExtensions } from "../src/flow/engine.ts";
 import { publishWriter, rerunFailures } from "../src/flow/executor.ts";
 import { HostLocalSlots } from "../src/flow/local-slots.ts";
 import { captureProcessIdentity, isProcessIdentityAlive } from "../src/process-id.ts";
-import { createGitHubGateway, type PrSnapshot } from "../src/flow/github.ts";
+import { checkDeliveryCheckout, createGitHubGateway, type PrSnapshot } from "../src/flow/github.ts";
 import { readyPlan } from "../src/flow/policy.ts";
 import { inspectionTools } from "../src/flow/tools.ts";
 import { createEmptyWatermark, type PRDeliveryCheckpoint, type PRDeliveryInput } from "../src/flow/types.ts";
@@ -63,6 +63,31 @@ function setup() {
 	return { input, cp, snapshot, calls, gateway, publish };
 }
 
+test("native drafts verify the checked-out branch and both origin URLs before pushing the exact reviewed commit", async () => {
+	let branch = "feature";
+	let pushUrl = "git@github.com:org/project.git";
+	const calls: string[][] = [];
+	const exec = async (command: string, args: readonly string[]) => {
+		assert.equal(command, "git");
+		calls.push([...args]);
+		const stdout = args[0] === "rev-parse" ? `/worktree\n${branch}` :
+			args.includes("--push") ? pushUrl : "https://github.com/org/project.git";
+		return { exitCode: 0, stdout, stderr: "" };
+	};
+	const gateway = createGitHubGateway(exec);
+	const push = () => gateway.pushBranch("/worktree", "feature", { repo: "org/project", head: "reviewed-sha" });
+	await push();
+	assert.deepEqual(calls.at(-1), ["push", "origin", "reviewed-sha:refs/heads/feature"]);
+	branch = "other";
+	await assert.rejects(push(), /branch/);
+	branch = "feature";
+	for (pushUrl of ["git@github.com:elsewhere/project.git", "https://notgithub.com/org/project", "git@github.com:org/project.git\nextra"]) {
+		await assert.rejects(push(), /Origin/);
+	}
+	assert.equal(calls.filter(args => args[0] === "push").length, 1);
+	await assert.rejects(checkDeliveryCheckout("/wrong", "feature", "org/project", exec), /worktree/);
+});
+
 test("Ready push is additive; conflict needs fresh authorization and explicit expected lease", async () => {
 	const { snapshot, calls, cp, publish } = setup();
 	const wm = await publish();
@@ -75,6 +100,14 @@ test("Ready push is additive; conflict needs fresh authorization and explicit ex
 	snapshot.mergeable = "CONFLICTING";
 	await publish();
 	assert.deepEqual(calls[0], ["git", "push", "--force-with-lease=refs/heads/feature:old", "origin", "new:refs/heads/feature"]);
+});
+
+test("native writers never push to a same-name branch for a fork PR", async () => {
+	const { input, snapshot, publish, calls } = setup();
+	input.native = { coordinator:"project", workspace:"parent",session:"worker",main:"1" };
+	snapshot.headRepo = "other/project";
+	await assert.rejects(publish(), /remote HEAD changed/);
+	assert.deepEqual(calls, []);
 });
 
 test("no fallback force or public replies after non-fast-forward, stale HEAD, closed PR or invalid resolution", async () => {
@@ -190,6 +223,31 @@ test("publishWriter authorizes conflict rebase after stacked PR retargets to mai
 	// Mid-flight base drift while writer was running must still fail closed
 	snapshot.baseRefName = "release/8.9";
 	await assert.rejects(publishWriter(gateway, input, cp, [], async () => {}), /Ready rebase/);
+});
+
+test("a native build keeps its slot across runner loss until settlement or worker exit", t => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-lease-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const live = new Set([1001, 1002, 1003, process.pid]);
+	const slots = (pid: number) => new HostLocalSlots({ dir, pid, isPidAlive: p => live.has(p) });
+	const first = slots(1001), other = slots(1002), recovery = slots(1003);
+	const job = { flowId: "job", limit: 1, step: "implement", projectRoot: "/p" };
+	assert.ok(first.tryAcquire(job).acquired);
+	first.bindWorker("job", "delivery", process.pid);
+	first.dispose();
+	live.delete(1001);
+	assert.equal(other.tryAcquire({ ...job, nativeSession: "another" }).acquired, false);
+	assert.equal(other.tryAcquire({ ...job, projectRoot: "/other", nativeSession: "delivery" }).acquired, false);
+	assert.ok(recovery.tryAcquire({ ...job, nativeSession: "delivery" }).acquired);
+	recovery.release("job");
+	assert.ok(other.tryAcquire(job).acquired);
+	other.bindWorker("job", "delivery", process.pid);
+	live.delete(1002);
+	assert.equal(recovery.tryAcquire(job).acquired, false);
+	live.delete(process.pid);
+	assert.ok(recovery.tryAcquire(job).acquired);
+	recovery.dispose();
+	other.dispose();
 });
 
 test("HostLocalSlots enforces host-wide build cap across processes, reaps dead PIDs, and releases cleanly", () => {

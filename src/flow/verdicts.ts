@@ -55,9 +55,7 @@ export function parseSimplifyVerdict(text: string): SimplifyVerdict {
 }
 
 export function parseReviewVerdict(text: string): ReviewVerdict {
-	const match = text.match(/REVIEW_VERDICT:\s*(HAPPY|NEEDS_CHANGES)/i);
-	// Default conservatively to NEEDS_CHANGES if marker is missing so silent failures can't slip through
-	const verdict = match && match[1]!.toUpperCase() === "HAPPY" ? "HAPPY" : "NEEDS_CHANGES";
+	const verdict = finalMarker(text, "REVIEW_VERDICT", ["HAPPY","NEEDS_CHANGES"] as const) ?? "NEEDS_CHANGES";
 	return { verdict, summary: text.trim().slice(0, 32_000) };
 }
 

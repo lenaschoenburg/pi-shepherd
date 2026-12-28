@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { blockingWait, remoteWrite } from "../../roam/delivery.ts";
 import os from "node:os";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -26,11 +27,12 @@ import {
 	createWriteTool,
 } from "@earendil-works/pi-durable/tools";
 import { obj, opt, str } from "@earendil-works/pi-schema";
-import { prKey, type CiTimingStats, type PrSummary } from "../types.ts";
+import type { CiTimingStats, PrSummary } from "../types.ts";
 import { getStoreDir, loadBotLogins } from "../store.ts";
 import { acquirePidLock, releasePidLock } from "./config.ts";
 import { createGitHubGateway, type GitHubGateway } from "./github.ts";
 import { admitLocalSlot, HostLocalSlots } from "./local-slots.ts";
+import { nativeRequest, type NativeRequest } from "./native.ts";
 import { inspectionTools, stageReply, StepDoc } from "./tools.ts";
 import { actionMenu, deliverAction, type ActionMenu, type Selection } from "./actions.ts";
 import { gateDecision, validateControl } from "./policy.ts";
@@ -80,11 +82,8 @@ export interface PrFlowEngineOptions {
 
 const TERMINAL_FLOW_PHASES = new Set<string>(["done", "aborted", "faulted"]);
 
-const BLOCKING_WAIT_CMD_RE =
-	/\bgh\s+(?:event\s+listen|run\s+watch|pr\s+checks\b[^\n;|&]*--watch)\b/i;
-
 export function assertNoBlockingWaitCommand(command: string): void {
-	if (BLOCKING_WAIT_CMD_RE.test(command)) {
+	if (blockingWait.test(command)) {
 		throw new Error(
 			"Blocking CI/GitHub wait commands (gh event listen / gh run watch / gh pr checks --watch) are disallowed in shepherd sub-agents. Finish the step (use BOT_FIX_VERDICT: WAIT_CI if a workflow is still running) so bot_review_loop polls CI without holding the local build slot.",
 		);
@@ -102,7 +101,7 @@ export function createGuardedBashTool(defaultTimeoutSec = DEFAULT_BASH_TIMEOUT_S
 		prepare(execution) {
 			assertNoBlockingWaitCommand(execution.command);
 			// Catch direct mistakes, not a sandbox: builds still need a general local shell.
-			if (/\bgit\s+push\b|\bgh\s+(?:run\s+rerun|pr\s+(?:comment|review|edit|merge|ready)|api\b[^\n]*(?:graphql|--method|-X|-f\b|-F\b|--input|--field|--raw-field))/i.test(execution.command)) {
+			if (remoteWrite.test(execution.command)) {
 				throw new Error("Remote writes belong to Shepherd. Commit locally and use stage_pr_reply or a flake verdict.");
 			}
 		},
@@ -734,6 +733,7 @@ export class PrFlowEngine {
 	readonly #now: () => number;
 	#resumeTimer?: ReturnType<typeof setTimeout>;
 	#closed = false;
+	#slotsReady = false;
 
 	private constructor(
 		harness: Harness,
@@ -931,6 +931,7 @@ export class PrFlowEngine {
 				for (const flow of heavy) {
 					const res = this.#localSlots.tryAcquire({
 						flowId: flow.flowId,
+						nativeSession: flow.native?.session,
 						prNumber: flow.prNumber,
 						projectRoot: this.#projectRoot,
 						step: flow.phase,
@@ -946,11 +947,14 @@ export class PrFlowEngine {
 						this.#resumeTimer.unref?.();
 						return;
 					}
-					acquiredIds.push(flow.flowId);
+					if (!flow.native) acquiredIds.push(flow.flowId);
 				}
 			}
 		}
-		if (!this.#closed) this.harness.resume();
+		if (!this.#closed) {
+			this.#slotsReady = true;
+			this.harness.resume();
+		}
 	}
 
 	resumeScheduling(): void {
@@ -1010,6 +1014,7 @@ export class PrFlowEngine {
 							? `aborted (${shortReason})`
 							: `PR #${f.prNumber ?? "?"} merged`;
 				delete f.activeConversationId;
+				delete f.nativeStep;
 				delete f.waitingForLocalSlot;
 				delete f.controlKey;
 				delete f.gateKey;
@@ -1051,6 +1056,14 @@ export class PrFlowEngine {
 		return dead.length;
 	}
 
+	async nativeRequest(coordinator: string, req: NativeRequest, owns: () => boolean) {
+		const job = await this.harness.commit(tx => nativeRequest(tx, coordinator, req, () => !this.#closed && this.#slotsReady && owns()), BACKGROUND_CONTEXT);
+		if (job && req.workerPid && this.#maxConcurrentLocalSteps > 0) {
+			this.#localSlots?.bindWorker(job.flowId, job.session, req.workerPid);
+		}
+		return job;
+	}
+
 	async startFlow(input: PRDeliveryInput): Promise<FlowSummaryRecord> {
 		const root = await this.harness.root(BACKGROUND_CONTEXT);
 		await this.reconcileFaultedFlows();
@@ -1064,7 +1077,8 @@ export class PrFlowEngine {
 		for (const f of Object.values(existing.flows)) {
 			if (
 				!TERMINAL_FLOW_PHASES.has(f.phase) &&
-				(path.resolve(f.worktree) === canonicalWt || (input.prNumber && f.prNumber && prKey(input.repo, input.prNumber) === prKey(f.repo, f.prNumber)))
+				(path.resolve(f.worktree) === canonicalWt || (f.repo.toLowerCase() === input.repo.toLowerCase() &&
+					((input.prNumber && f.prNumber === input.prNumber) || (input.native && f.branch === input.branch))))
 			) {
 				throw new Error(
 					`Worktree "${input.worktree}" is already owned by active flow "${f.flowId}" (${f.phase}). Pause or abort it first.`,
@@ -1073,6 +1087,7 @@ export class PrFlowEngine {
 		}
 
 		if (input.startPhase === "ready_for_human") throw new Error("Start at awaiting_ready_ack; Ready requires approval");
+		if (input.native && !this.#slotsReady && this.#resumeTimer) throw new Error("Waiting for host build slots before starting new work");
 		const safeInput = stripUndefined(input);
 		const record = await root.commit(async (tx) => {
 			const taskId = await tx.createTask(this.#deliveryTask, safeInput, {
@@ -1081,6 +1096,7 @@ export class PrFlowEngine {
 			const ledger = await tx.doc(FlowLedgerDoc);
 			return upsertFlowInLedger(ledger, safeInput, taskId, Date.now(), {
 				taskId: Number(taskId),
+				native: safeInput.native, nativeStep: undefined,
 				phase: safeInput.startPhase,
 				statusLine: `starting (${safeInput.startPhase})`,
 				...(safeInput.prNumber !== undefined ? { prNumber: safeInput.prNumber } : {}),
@@ -1094,7 +1110,7 @@ export class PrFlowEngine {
 			});
 		}, BACKGROUND_CONTEXT);
 
-		this.harness.resume();
+		await this.#resumeRespectingHostSlots();
 		this.#callbacks.onLedgerUpdated?.(await this.snapshotLedger());
 		return record;
 	}
@@ -1160,6 +1176,8 @@ export class PrFlowEngine {
 		const flow = ledger.flows[params.flowId];
 		if (!flow) throw new Error(`Unknown flow "${params.flowId}"`);
 
+		if (flow.nativeStep) throw new Error("Stop the active PR session in Roam first; Shepherd will park the step.");
+		if (flow.native && (params.command === "jump" || params.prNumber !== undefined || params.prUrl !== undefined)) throw new Error("Native delivery cannot skip review or approval. Retry the current gate.");
 		if (params.command === "abort") {
 			const res = await this.harness.abortTask(flow.taskId as TaskId, BACKGROUND_CONTEXT);
 			await this.reconcileFaultedFlows("aborted by user");

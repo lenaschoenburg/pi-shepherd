@@ -18,6 +18,8 @@ import {
 } from "../process-id.ts";
 
 export interface LocalSlotHolder extends ProcessIdentity {
+	/** Roam can keep executing after its Shepherd process exits. */
+	worker?: ProcessIdentity & { session: string };
 	slot: number;
 	flowId: string;
 	prNumber?: number;
@@ -27,6 +29,7 @@ export interface LocalSlotHolder extends ProcessIdentity {
 }
 
 export interface AcquireLocalSlotParams {
+	nativeSession?: string;
 	flowId: string;
 	prNumber?: number;
 	projectRoot: string;
@@ -221,6 +224,7 @@ export class HostLocalSlots {
 			}
 			return {
 				slot: raw.slot,
+				...(raw.worker?.session && Number.isSafeInteger(raw.worker.pid) ? {worker:raw.worker} : {}),
 				pid: raw.pid,
 				...(typeof raw.bootId === "string" ? { bootId: raw.bootId } : {}),
 				...(typeof raw.startTicks === "string" ? { startTicks: raw.startTicks } : {}),
@@ -262,7 +266,7 @@ export class HostLocalSlots {
 				this.#tryUnlink(full);
 				continue;
 			}
-			const dead = !this.#isAlive(holder);
+			const dead = !this.#isAlive(holder) && !(holder.worker && this.#isAlive(holder.worker));
 			const staleLocal =
 				this.#isOwnRecord(holder) &&
 				options?.isLocalFlowActive !== undefined &&
@@ -291,6 +295,12 @@ export class HostLocalSlots {
 		this.#ensureExitHook();
 		return this.#withMutex(() => {
 			const allLive = this.#scanAndReapLocked({ isLocalFlowActive: params.isLocalFlowActive });
+			const prior = params.nativeSession && allLive.find(h => h.worker?.session === params.nativeSession &&
+				h.projectRoot === params.projectRoot && h.flowId === params.flowId && !this.#isAlive(h));
+			if (prior) {
+				writeJsonAtomic(this.#slotPath(prior.slot), { ...prior, ...this.#identity });
+				return { acquired: true, slot: prior.slot };
+			}
 			const owned = allLive.find((h) => this.#isOwnRecord(h) && h.flowId === params.flowId);
 			if (owned) return { acquired: true, slot: owned.slot };
 
@@ -313,6 +323,18 @@ export class HostLocalSlots {
 			};
 			writeJsonAtomic(this.#slotPath(targetSlot), record);
 			return { acquired: true, slot: targetSlot };
+		});
+	}
+
+	/** Bind before authorizing a native edit/build, not on an eventual heartbeat. */
+	bindWorker(flowId: string, session: string, pid: number): void {
+		this.#withMutex(() => {
+			const held = this.#scanAndReapLocked().find(h => this.#isOwnRecord(h) && h.flowId === flowId);
+			const worker = { ...captureProcessIdentity(pid), session };
+			if (!held || !this.#isAlive(worker)) throw new Error("No active build lease");
+			if (held.worker?.pid === pid && held.worker.session === session && this.#isAlive(held.worker)) return;
+			if (held.worker && this.#isAlive(held.worker)) throw new Error("Another PR worker is still running");
+			writeJsonAtomic(this.#slotPath(held.slot), { ...held, worker });
 		});
 	}
 
@@ -350,7 +372,7 @@ export class HostLocalSlots {
 					if (!/^slot-\d+\.lock$/.test(name)) continue;
 					const full = path.join(this.#dir, name);
 					const holder = this.#readSlot(full);
-					if (holder && this.#isOwnRecord(holder)) {
+					if (holder && this.#isOwnRecord(holder) && !(holder.worker && this.#isAlive(holder.worker))) {
 						this.#tryUnlink(full);
 					}
 				}

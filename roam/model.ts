@@ -21,7 +21,13 @@ export interface Card {
 	detail?: string;
 	draft?: string;
 	gate?: { flowId: string; token: string; choices: Choice[] };
-	flow?: { state: "working" | "waiting" | "paused" | "attention"; step: string; startedAt?: number };
+	flow?: {
+		state: "working" | "waiting" | "paused" | "attention";
+		step: string;
+		startedAt?: number;
+		session?: string;
+		folder?: string;
+	};
 }
 export interface Choice {
 	action: "answer" | "revise" | "retry" | "pause" | "resume" | "ignore" | "approve" | "reply";

@@ -77,6 +77,33 @@ export const DreamHistory = deskPlugin.remote("dream-history", {
 	methods: { read: method(obj({ main: str(), owner: PersonId, after: int({ min: 0 }) }), str()) },
 });
 
+// Read and place only the named assignment, without exposing the PR transcript.
+export const DeliveryTurn = deskPlugin.remote("delivery-turn", {
+	version: 1,
+	params: { session: SessionId },
+	hostAddress: ({ session }) => Session({ session }),
+	admission: obj({}),
+	state: {},
+	methods: {
+		check: method(
+			obj({ main: str(), ticket: str({ max: 80 }), folder: str(), step: str(), prompt: opt(str({ max: 1000000 })) }),
+			str(),
+		),
+	},
+});
+
+export const DeliveryTool = deskPlugin.remote("delivery-tool", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	state: {},
+	methods: {
+		write: method(obj({ coordinator: str({ max: 36 }), conversation: str() })),
+		report: method(obj({ conversation: str(), ticket: str({ max: 80 }), result: str({ max: 180000 }) })),
+	},
+});
+
 export const CoordinatorTool = deskPlugin.remote("coordinator-tool", {
 	version: 1,
 	params: {},

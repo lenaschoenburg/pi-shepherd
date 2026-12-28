@@ -1,3 +1,8 @@
+## [0.9.0]
+
+- Run new deliveries in persistent native PR sessions. Open them from the inbox or stacks and follow native review subagents. Keep existing flow checkpoints and owner confirmation gates.
+- Wait for the actual pushed revision before using its CI results. Show superseded workflow links and recent CI durations. Report flaky-test warnings on explicit green requests.
+
 ## [0.8.0]
 
 ### Changed
