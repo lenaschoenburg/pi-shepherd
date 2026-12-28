@@ -125,7 +125,7 @@ function Reader({ held, report }: { held: Connection; report: Report }) {
 	);
 }
 
-function safeUrl(url: string, kind: string) {
+export function safeUrl(url: string, kind: string) {
 	return kind === "link" && url.startsWith("https://") ? url : null;
 }
 function Document({ held, path }: { held: Connection; path: string }) {

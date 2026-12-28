@@ -1,3 +1,4 @@
+import { Markdown } from "@earendil-works/elanor-markdown/react";
 import { mayMake, PI_WORKSPACE, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { CodingApp, Project, ProjectView } from "@earendil-works/pi-roam/v1/coding";
 import { ThisDevice } from "@earendil-works/pi-roam/v1/environments";
@@ -19,9 +20,9 @@ import { useCallback, useLayoutEffect, useMemo, useState } from "react";
 import { app, codingProjects, Desk, projectView, sessions } from "./contract.ts";
 import styles from "./desk.module.css";
 import { Entry, Inbox } from "./inbox.tsx";
-import { Conversation, useControls } from "./interact.tsx";
+import { type Controls, Conversation, useControls } from "./interact.tsx";
 import type { Board } from "./model.ts";
-import { Reports } from "./reports.tsx";
+import { Reports, safeUrl } from "./reports.tsx";
 import type { Connection } from "./web.tsx";
 
 type Live = Board["projects"][number];
@@ -271,8 +272,7 @@ function ProjectBody({
 			edit={(text) => edit(project, text)}
 		/>
 	) : null;
-	const attention = project?.cards.filter((c) => !c.tier) ?? [];
-	const working = project?.cards.filter((c) => c.flow?.state === "working" && c.tier !== 0) ?? [];
+	const last = project?.coordinator?.recent[0];
 	const tab = route.value.split("/")[0];
 	const library = (
 		<Reports
@@ -317,10 +317,14 @@ function ProjectBody({
 									Message {project?.name}
 								</button>
 							)}
-							{project?.coordinator?.recent[0] && (
-								<p className={styles.excerpt}>
-									{project.coordinator.recent[0].answer ?? project.coordinator.recent[0].question}
-								</p>
+							{last && (
+								<div className={styles.excerpt}>
+									{last.answer ? (
+										<Markdown text={last.answer} urlTransform={safeUrl} />
+									) : (
+										<p>{last.question}</p>
+									)}
+								</div>
 							)}
 							{project?.fleet && (project.fleet.entries.length > 0 || project.fleet.omitted > 0) && (
 								<>
@@ -346,37 +350,7 @@ function ProjectBody({
 							<Sessions workspace={workspace} />
 						</section>
 						<section>
-							<h2>
-								Needs you <small>{attention.length}</small>
-							</h2>
-							{project && !attention.length && <p>No pending decisions.</p>}
-							{project &&
-								attention.map((card) => (
-									<Entry
-										key={`${project.session}:${card.id}`}
-										card={card}
-										project={project}
-										controls={controls}
-									/>
-								))}
-							{project && working.length > 0 && (
-								<>
-									<h2>Running now</h2>
-									{working.map((c) => (
-										<Entry
-											key={`${project.session}:${c.id}`}
-											card={c}
-											project={project}
-											controls={controls}
-										/>
-									))}
-								</>
-							)}
-							{project && (
-								<button type="button" onClick={() => route.go("prs")}>
-									All work · {project.cards.length} →
-								</button>
-							)}
+							<WorkSummary project={project} controls={controls} open={() => route.go("prs")} />
 						</section>
 					</div>
 					{library}
@@ -385,6 +359,53 @@ function ProjectBody({
 		</>
 	);
 }
+function WorkSummary({ project, controls, open }: { project?: Live; controls: Controls; open: () => void }) {
+	if (!project)
+		return (
+			<>
+				<h2>Project library</h2>
+				<p>Saved plans and reports are available without the CLI.</p>
+			</>
+		);
+	if (!project.cards.length)
+		return (
+			<>
+				<h2>No open work</h2>
+				<p>Send a task to the project agent or start a conversation about a document.</p>
+			</>
+		);
+	const attention = project.cards.filter((c) => !c.tier);
+	const working = project.cards.filter((c) => c.flow?.state === "working" && c.tier !== 0);
+	const other = project.cards
+		.filter((c) => c.tier !== 0 && c.flow?.state !== "working")
+		.slice(0, Math.max(0, 3 - attention.length - working.length));
+	const groups = [
+		{ title: "Needs you", cards: attention },
+		{ title: "Running now", cards: working },
+		{ title: "Work in progress", cards: other },
+	];
+
+	return (
+		<>
+			{groups
+				.filter((g) => g.cards.length)
+				.map(({ title, cards }) => (
+					<div key={title}>
+						<h2>
+							{title} <small>{cards.length}</small>
+						</h2>
+						{cards.map((card) => (
+							<Entry key={`${project.session}:${card.id}`} card={card} project={project} controls={controls} />
+						))}
+					</div>
+				))}
+			<button type="button" onClick={open}>
+				All work · {project.cards.length} →
+			</button>
+		</>
+	);
+}
+
 function Sessions({ workspace }: { workspace: WorkspaceId }) {
 	const list = useSelection(sessions, { workspace });
 	const links = useLinks();

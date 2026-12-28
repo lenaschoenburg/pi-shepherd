@@ -3,6 +3,7 @@ import { useAction } from "@earendil-works/pi-roam/v1/web";
 import { useEffect, useRef, useState } from "react";
 import styles from "./desk.module.css";
 import type { Board, Card, Choice, DeskRequest } from "./model.ts";
+import { safeUrl } from "./reports.tsx";
 import type { Connection } from "./web.tsx";
 
 type Session = Board["projects"][number];
@@ -155,9 +156,6 @@ function Confirm({
 	);
 }
 
-function safeLink(url: string, kind: string) {
-	return kind === "link" && url.startsWith("https://") ? url : null;
-}
 export function Conversation({
 	project,
 	controls,
@@ -216,7 +214,7 @@ export function Conversation({
 					<small>{new Date(turn.at).toLocaleString()}</small>
 					<p className={styles.detail}>{turn.question}</p>
 					{turn.answer ? (
-						<Markdown text={turn.answer} urlTransform={safeLink} />
+						<Markdown text={turn.answer} urlTransform={safeUrl} />
 					) : (
 						<p>{i === 0 && chat.blocked ? "Waiting for an answer…" : "No final answer recorded. Check Pi."}</p>
 					)}

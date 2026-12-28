@@ -69,7 +69,11 @@ export async function library(cwd = join(homedir(), "Projects")) {
 		const parts = path.split("/");
 		const title = path.endsWith("/README.md") ? parts.at(-2)!.replaceAll("-", " ") : parts.at(-1)!.slice(0, -3);
 		const figures = [...blobs.keys()].filter(
-			(p) => p.endsWith(".png") && p.slice(0, p.lastIndexOf("/")) === path.slice(0, path.lastIndexOf("/")),
+			(p) =>
+				p.endsWith(".png") &&
+				(p === `${path.slice(0, -3)}.png` ||
+					(path.endsWith("/README.md") &&
+						p.slice(0, p.lastIndexOf("/")) === path.slice(0, path.lastIndexOf("/")))),
 		);
 		reports.push({ folder: join(cwd, parts[0]), path, title: headings.get(path) || title, figures });
 	}

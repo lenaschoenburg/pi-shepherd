@@ -28,6 +28,7 @@ test("only committed reports and adjacent charts are visible, never raw exports,
 	mkdirSync(dir, { recursive: true });
 	writeFileSync(join(dir, "README.md"), "# Result");
 	writeFileSync(join(dir, "chart.png"), "chart");
+	writeFileSync(join(cwd, "project", "overview.png"), "unrelated");
 	writeFileSync(join(dir, "export.json"), "private");
 	symlinkSync("export.json", join(dir, "Validation.md"));
 	writeFileSync(join(cwd, "project", "Alpha 3 action plan.md"), "# Next steps");
@@ -58,6 +59,7 @@ test("only committed reports and adjacent charts are visible, never raw exports,
 		project.map((r) => r.title),
 		["Next steps", "Result"],
 	);
+	assert.deepEqual(project[0].figures, []);
 	assert.deepEqual(project[1].figures, ["project/run-1/chart.png"]);
 	assert.equal(await read(project[1].path), "# Result");
 	assert.equal(await read(project[1].figures[0]), Buffer.from("chart").toString("base64"));
