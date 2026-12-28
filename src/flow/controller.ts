@@ -41,6 +41,7 @@ import {
 } from "./config.ts";
 import { chooseAction } from "./action-ui.ts";
 import type { ActionMenu } from "./actions.ts";
+import { privateGate } from "../desk.ts";
 import { formatGitHubReply } from "./github.ts";
 import { bridgePiModelRegistry, type PiModelRegistryLike } from "./models-bridge.ts";
 import {
@@ -678,6 +679,21 @@ export class FlowController {
 
 	getActiveFlowViews(): ActiveFlowView[] {
 		return buildActiveFlowViews(this.#ledger, this.#live);
+	}
+
+	async deskMenu(id: string): Promise<ActionMenu | undefined> {
+		const eng = this.#engine;
+		if (!eng || !this.ownsRunner) return;
+		const flow = (await eng.snapshotLedger()).flows[id];
+		if (flow) return (await eng.inspectProgress(flow, true)).menu;
+	}
+
+	async guide(id: string, token: string, message: string, current: () => boolean): Promise<void> {
+		const eng = this.#engine;
+		const menu = await this.deskMenu(id);
+		const gate = privateGate(menu);
+		if (!eng || !menu || !gate || gate.token !== token) throw new Error("Gate changed");
+		await eng.submitAction(menu, { action: gate.action, message }, () => current() && this.ownsRunner && eng === this.#engine);
 	}
 
 	get managedElsewhere(): boolean {

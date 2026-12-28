@@ -1,0 +1,197 @@
+.shell {
+	--muted: var(--semantic-color-text-secondary);
+	--line: var(--semantic-color-border-secondary);
+	--wash: color-mix(in srgb, currentColor 5%, transparent);
+	width: 100%;
+	height: 100%;
+	min-height: 0;
+	overflow: auto;
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-primary);
+	container-type: inline-size;
+}
+.content {
+	max-width: 68rem;
+	margin: auto;
+	padding: clamp(1rem, 4cqw, 3rem);
+	overflow-wrap: anywhere;
+}
+.shell header,
+.filters,
+.shell nav,
+.entry summary {
+	display: flex;
+	align-items: center;
+	gap: 0.7rem;
+	flex-wrap: wrap;
+}
+.shell header {
+	justify-content: space-between;
+	margin-bottom: 1.5rem;
+}
+.shell header h1 {
+	font-size: 1.65rem;
+	font-weight: 600;
+	letter-spacing: -0.04em;
+	margin: 0;
+}
+.shell section {
+	margin: 1.7rem 0;
+}
+.shell section h2 {
+	font-size: 1.05rem;
+	font-weight: 600;
+	margin-bottom: 0.65rem;
+}
+.shell small {
+	font-size: 0.81rem;
+	color: var(--muted);
+	font-weight: 400;
+}
+.shell h2 small {
+	margin-inline-start: 0.45rem;
+}
+.shell button,
+.shell input,
+.shell select,
+.shell textarea {
+	font: inherit;
+	color: inherit;
+	border: 1px solid var(--line);
+	background: transparent;
+	border-radius: 0.65rem;
+	padding: 0.6rem 0.85rem;
+}
+.shell button,
+.entry summary,
+.shell select {
+	cursor: pointer;
+}
+.shell button:hover,
+.shell button[aria-pressed="true"],
+.entry summary:hover,
+.entry[open] summary {
+	background: var(--wash);
+}
+.shell button:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+.shell nav {
+	gap: 0.2rem;
+}
+.shell nav button {
+	border: 0;
+}
+.shell nav button[aria-pressed="true"] {
+	font-weight: 600;
+}
+.filters input {
+	flex: 1;
+	min-width: 13rem;
+}
+.shell textarea {
+	display: block;
+	width: 100%;
+	min-height: 6rem;
+	resize: vertical;
+	box-sizing: border-box;
+	margin: 1rem 0 0.5rem;
+}
+.entry {
+	border-block-start: 1px solid var(--line);
+}
+.entry summary {
+	justify-content: space-between;
+	list-style: none;
+	padding: 0.85rem 0.6rem;
+}
+.entry summary > div:first-child {
+	flex: 1;
+}
+.entry summary > div:last-child {
+	text-align: end;
+	max-width: 38%;
+}
+.entry strong,
+.tiles strong {
+	display: block;
+	font-weight: 550;
+	margin-top: 0.17rem;
+}
+.entry b {
+	display: block;
+	font-weight: 500;
+	font-size: 0.88rem;
+}
+.entry[data-tier="0"] b {
+	color: light-dark(#a43c18, #ffaa7a);
+}
+.entry[data-tier="1"] b {
+	color: light-dark(#067258, #78d5ba);
+}
+.inspect {
+	padding: 0.9rem 1rem 1.3rem;
+	border-inline-start: 3px solid var(--line);
+}
+.inspect p,
+.shell p {
+	margin-block: 0.65rem;
+}
+.inspect a {
+	text-decoration: underline;
+}
+.detail {
+	white-space: pre-wrap;
+	line-height: 1.6;
+}
+.branch {
+	border-inline-start: 2px solid var(--line);
+}
+.tiles,
+.figures {
+	display: grid;
+	gap: 0.75rem;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+}
+.tiles button {
+	text-align: start;
+	padding: 1rem;
+}
+.tiles small {
+	display: block;
+	margin-top: 0.7rem;
+}
+.figures {
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 26rem), 1fr));
+}
+.figures figure {
+	margin: 0;
+	overflow: auto;
+}
+.figures img {
+	width: 100%;
+}
+.shell article {
+	max-width: 100%;
+	overflow: auto;
+}
+@container (width < 36rem) {
+	.entry summary > div:first-child {
+		flex-basis: 100%;
+	}
+	.entry summary > div:last-child {
+		text-align: start;
+		max-width: 100%;
+	}
+	.entry b {
+		display: inline;
+		margin-right: 0.5rem;
+	}
+	.shell nav button {
+		padding: 0.6rem;
+	}
+	.filters select {
+		width: 100%;
+	}
+}

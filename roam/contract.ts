@@ -1,0 +1,33 @@
+import { method, obj, Server, str } from "@earendil-works/pi-roam/v1";
+import { deskPlugin } from "./plugin.ts";
+
+export const app = deskPlugin.app("desk");
+export const messages = deskPlugin.messages({ en: { title: "Shepherd" } });
+export const Pulse = deskPlugin.remote("pulse", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	state: {},
+	methods: { input: method() },
+});
+export const Desk = deskPlugin.remote("board", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	state: { board: str() },
+	methods: {
+		guide: method(
+			obj({
+				session: str({ max: 36 }),
+				id: str({ max: 512 }),
+				token: str({ max: 64 }),
+				message: str({ max: 8000 }),
+			}),
+			str(),
+		),
+		library: method(obj({}), str()),
+		read: method(obj({ path: str({ max: 1024 }) }), str()),
+	},
+});

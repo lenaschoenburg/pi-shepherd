@@ -1,0 +1,58 @@
+import { readdir } from "node:fs/promises";
+import { request } from "node:http";
+import { join } from "node:path";
+import type { Board, Project } from "./model.ts";
+
+const sessionId = /^[0-9a-f-]{36}$/;
+export function call(
+	dir: string,
+	session: string,
+	guide?: { id: string; token: string; message: string },
+): Promise<string> {
+	return new Promise((resolve, reject) => {
+		if (!sessionId.test(session)) throw new Error("Invalid session");
+		const req = request(
+			{
+				socketPath: join(dir, `${session}.sock`),
+				agent: false,
+				method: guide ? "POST" : "GET",
+				path: guide ? "/guide" : "/",
+				signal: AbortSignal.timeout(4000),
+			},
+			(res) => {
+				res.setEncoding("utf8");
+				let result = "";
+				res.on("data", (chunk) => {
+					result += chunk;
+				});
+				res.on("error", reject);
+				res.on("end", () =>
+					res.statusCode === 200 || res.statusCode === 204
+						? resolve(result)
+						: reject(new Error("Session changed")),
+				);
+			},
+		);
+		req.on("error", reject);
+		req.end(guide && JSON.stringify(guide));
+	});
+}
+
+export async function snapshot(dir: string): Promise<Board> {
+	const sessions = (await readdir(dir)).filter((f) => f.endsWith(".sock") && sessionId.test(f.slice(0, -5))).sort();
+	const results = await Promise.allSettled(
+		sessions.map(async (name) => {
+			const session = name.slice(0, -5);
+			const data = await call(dir, session);
+			return data ? { ...(JSON.parse(data) as Project), session } : undefined;
+		}),
+	);
+	const board: Board = { projects: [], unavailable: 0 };
+	for (const result of results) {
+		if (result.status === "fulfilled") {
+			if (result.value) board.projects.push(result.value);
+		} else if (!["ECONNREFUSED", "ENOENT"].includes(result.reason?.code)) board.unavailable++;
+	}
+	board.projects.sort((a, b) => a.name.localeCompare(b.name));
+	return board;
+}

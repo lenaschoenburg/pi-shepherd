@@ -136,6 +136,10 @@ An active delivery flow owns passive automation for its repository and PR number
 
 Running Pi on a GCE build VM? See [docs/sentinel.md](docs/sentinel.md) to suspend it while idle.
 
+## Optional Pi Roam app
+
+[Shepherd for Roam](roam/README.md) brings the decision inbox, PR stacks and committed experiment reports across projects into one browser view. It connects to armed CLI sessions on the same machine. Roam is not required to run Shepherd or deliver PRs.
+
 ## Development
 
 ```bash

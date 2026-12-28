@@ -130,6 +130,7 @@ import {
 } from "./types.ts";
 import { pickDecision, type InboxSelection } from "./inbox.ts";
 import { compactWidget, decisionRows } from "./decisions.ts";
+import { deskActivity, deskCard, serveDesk } from "./desk.ts";
 import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
 const STATUS_KEY = "shepherd";
@@ -335,6 +336,8 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 	let idleNapTimer: ReturnType<typeof setTimeout> | undefined;
 	let napTimer: NapTimer | undefined;
 	let lastShepherdActivityMs = Date.now();
+	const deskDir = path.join(getStoreDir(), "desk");
+	let stopDesk: (() => void) | undefined;
 	let napCooldownUntilMs = 0;
 	let idleSequence = 0;
 	let napInFlight = false;
@@ -582,7 +585,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					: "Idle check superseded or another session leads auto-nap",
 			);
 		}
-		const baselineLatestActivityMs = Math.max(lastShepherdActivityMs, preHostEval.latestActivityMs);
+		const baselineLatestActivityMs = Math.max(lastShepherdActivityMs, preHostEval.latestActivityMs, deskActivity(deskDir));
 
 		napInFlight = true;
 		try {
@@ -633,7 +636,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 					const postDecision = evaluateIdleNap({
 						nowMs: Date.now(),
 						idleWindowMs: (sentinelCfg.autoNapIdleMin ?? 0) * 60_000,
-						lastShepherdActivityMs: Math.max(lastShepherdActivityMs, postHostEval.latestActivityMs),
+						lastShepherdActivityMs: Math.max(lastShepherdActivityMs, postHostEval.latestActivityMs, deskActivity(deskDir)),
 						lastPtyInputMs,
 						cooldownUntilMs: napCooldownUntilMs,
 						hasActiveWork: safety.hasActiveFlowWork,
@@ -675,7 +678,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 						!canAutoNap(options.auto.sequence, { ignoreNapInFlight: true }) ||
 						finalHostEval.role !== "leader" ||
 						hasUnackedPeer ||
-						finalHostEval.latestActivityMs > baselineLatestActivityMs
+						Math.max(finalHostEval.latestActivityMs, deskActivity(deskDir)) > baselineLatestActivityMs
 					) {
 						throw new Error("Host session state changed during pre-nap handshake; deferring auto-nap");
 					}
@@ -790,7 +793,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const now = Date.now();
 			const decision = evaluateIdleNap({
 				nowMs: now, idleWindowMs: cfg.autoNapIdleMin * 60_000,
-				lastShepherdActivityMs: Math.max(lastShepherdActivityMs, hostEval.latestActivityMs),
+				lastShepherdActivityMs: Math.max(lastShepherdActivityMs, hostEval.latestActivityMs, deskActivity(deskDir)),
 				lastPtyInputMs, cooldownUntilMs: napCooldownUntilMs,
 				hasActiveWork: safety.hasActiveFlowWork, hasExternalBuild: safety.hasExternalBuild,
 			});
@@ -1683,7 +1686,18 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 		sidebarViewMode = restoreSidebarViewMode(ctx);
 		widgetMode = "auto";
 
+		stopDesk?.();
 		if (ctx.mode === "tui") {
+			const owns = () => generation === myGen && ownsProjectDispatch();
+			stopDesk = serveDesk(deskDir, owns, async () => ({
+				name: epicConfig?.label ?? pi.getSessionName() ?? path.basename(projectRoot),
+				cards: await Promise.all(decisionRows(store, flowController.getActiveFlowViews()).map(async row =>
+					deskCard(row, row.flow?.state === "attention" ? await flowController.deskMenu(row.flow.flowId) : undefined))),
+			}), async (id, token, message) => {
+				lastShepherdActivityMs = Date.now();
+				syncSessionPresence();
+				await flowController.guide(id, token, message, owns);
+			});
 			sidebar.mount(ctx);
 		}
 		void flowController.onSessionStart(ctx).then(() => {
@@ -1788,6 +1802,7 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async (event) => {
 		generation++;
+		stopDesk?.();
 		clearInterval(resumeTimer);
 		clearInterval(dreamTimer);
 		clearPollTimer();
