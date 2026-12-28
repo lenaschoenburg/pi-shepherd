@@ -13,7 +13,7 @@ import { buildActiveFlowViews, FlowController } from "../src/flow/controller.ts"
 import { createEmptyStore, loadStore, saveStore } from "../src/store.ts";
 import type { ExecFn } from "../src/github.ts";
 
-function session(t: TestContext, exec: ExecFn, armed = false) {
+function session(t: TestContext, exec: ExecFn, armed = false, native?: Parameters<typeof shepherdExtension>[1]) {
 	const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "shepherd-session-"));
 	t.mock.method(os, "homedir", () => cwd);
 	const paths = resolveStoragePaths(cwd);
@@ -42,7 +42,7 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 		sendMessage(msg: unknown) { sent.push(msg); },
 		getSessionName: () => "test", registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {},
 	};
-	shepherdExtension(pi as unknown as Parameters<typeof shepherdExtension>[0]);
+	shepherdExtension(pi as unknown as Parameters<typeof shepherdExtension>[0], native);
 	const emit = (name: string) => events.get(name)!({ reason: "reload" }, ctx);
 	t.after(async () => {
 		await emit("session_shutdown");
@@ -52,6 +52,26 @@ function session(t: TestContext, exec: ExecFn, armed = false) {
 }
 
 const ok = (stdout: string) => ({ code: 0, stdout, stderr: "" });
+
+test("native startup refreshes the configured epic and waits for delivery ownership without a TUI", async t => {
+	let fetched = false;
+	const pi = session(t, async (cmd, args) => {
+		if (cmd === "gh" && args.includes("graphql")) fetched = true;
+		return ok("{}");
+	}, false, {
+		session: "native", busy: () => false, connected: () => true,
+		paused: () => false, setPaused() {}, messages: async () => [],
+	});
+	const project = path.join(pi.cwd,"project");
+	fs.mkdirSync(project);
+	fs.writeFileSync(path.join(project,".shepherd.json"), JSON.stringify({repo:"owner/repo",epic:42}));
+	pi.ctx.cwd = project;
+	let resumed = false;
+	t.mock.method(FlowController.prototype, "setRunnerArmed", async () => { await flush(); resumed = true; });
+	await pi.emit("session_start");
+	assert.equal(fetched, true);
+	assert.equal(resumed, true);
+});
 
 test("the Roam import preserves Pi's long recap after a system message without importing the system prompt or file inventories", () => {
 	const manager = SessionManager.inMemory();

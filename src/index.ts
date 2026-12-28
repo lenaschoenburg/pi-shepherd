@@ -1743,7 +1743,7 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 				sidebar.mount(ctx);
 			}
 		}
-		void flowController.onSessionStart(ctx).then(async () => {
+		const ready = flowController.onSessionStart(ctx).then(async () => {
 			if (native && !native.paused()) {
 				await flowController.setRunnerArmed(ctx, true);
 				armed = true;
@@ -1756,7 +1756,7 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 		renderUI(ctx);
 		syncSessionPresence();
 
-		if (epicConfig && ctx.hasUI) {
+		if (epicConfig && (ctx.hasUI || native)) {
 			const cachedEpic = store.epic && store.epic.epicNumber === epicConfig.epic ? store.epic : null;
 			const stale = !cachedEpic || Date.now() - cachedEpic.fetchedAt > EPIC_CACHE_TTL_MS;
 			if (stale) {
@@ -1775,6 +1775,8 @@ export default function shepherdExtension(pi: ExtensionAPI, native?: {
 			});
 		}
 		lastShepherdActivityMs = Date.now();
+		// Do not publish the native tool socket while the runner is still acquiring the flow store.
+		if (native) return ready;
 	});
 
 	// Foreground subagents report progress as tool updates, not background job events.

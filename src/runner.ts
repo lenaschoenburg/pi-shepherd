@@ -120,7 +120,15 @@ const runner = session.extensionRunner;
 const tool = runner.getAllRegisteredTools().find((t) => t.definition.name === "shepherd")?.definition;
 if (!tool) throw new Error("Shepherd was not loaded");
 writeFileSync(`${name}.schema`, JSON.stringify(tool.parameters), { mode: 0o600 });
-await session.bindExtensions({ onError: (error) => console.error(error.error) });
+// Pi reports extension startup failures to a listener rather than rejecting bindExtensions.
+let startupError: Error | undefined;
+await session.bindExtensions({
+	onError: (error) => {
+		if (error.event === "session_start") startupError = new Error(error.error);
+		else console.error(error.error);
+	},
+});
+if (startupError) throw startupError;
 
 async function reportActivity(busy: boolean, aborted = false) {
 	if (busy === working && !aborted) return;

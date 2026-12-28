@@ -1,3 +1,9 @@
+## [0.6.1]
+
+### Fixed
+
+- Wait for existing delivery flows to reopen before serving coordinator requests. Refresh the configured epic without a terminal and distinguish imported context from live flow ownership.
+
 ## [0.6.0]
 
 ### Added
