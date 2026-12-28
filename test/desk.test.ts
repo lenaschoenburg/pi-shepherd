@@ -21,7 +21,7 @@ test("Desk exposes only private actions bound to the displayed gate, never a pub
 		assert.notEqual(privateGate({ ...menu, ...change })?.token, gate.token);
 	}
 	const card = deskCard({ id: "flow:x", tag: "#5", label: "Decision", tier: 0, title: "A PR",
-		pr: { repo: "a/b", number: 5, url: "", title: "A PR", headRefName: "x", baseRefName: "main", isDraft: false, checkState: "green" } }, menu);
+		pr: { repo: "a/b", number: 5, url: "", title: "A PR", headRefName: "x", baseRefName: "main", isDraft: false, checkState: "green" } }, "CI green", menu);
 	assert.deepEqual(card.gate, gate);
 	assert.equal(card.detail, menu.summary);
 	assert.doesNotMatch(JSON.stringify(card), /gate-4|taskId|choices/);

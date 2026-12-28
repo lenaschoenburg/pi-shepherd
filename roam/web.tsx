@@ -40,12 +40,17 @@ function useOwner() {
 }
 function Tile({ onTile }: HomeTileProps) {
 	const owner = useOwner();
+	const hold = useHeld(Desk, owner ? {} : undefined, READ);
+	const data = hold.kind === "ready" ? hold.held.data.board : "";
+	const count = data
+		? (JSON.parse(data) as Board).projects.flatMap((p) => p.cards).filter((c) => c.tier === 0).length
+		: 0;
 	useLayoutEffect(
 		() =>
 			onTile(
 				owner
 					? {
-							title: "Shepherd",
+							title: count ? `Shepherd · ${count} need you` : "Shepherd",
 							path: homePath([], app),
 							glyph: {
 								columns: 5,
@@ -64,7 +69,7 @@ function Tile({ onTile }: HomeTileProps) {
 						}
 					: null,
 			),
-		[owner, onTile],
+		[owner, onTile, count],
 	);
 	return null;
 }
@@ -146,10 +151,12 @@ function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
 	const board = useMemo(() => (held.data.board ? (JSON.parse(held.data.board) as Board) : null), [held.data.board]);
 	if (!board) return <p>Reading sessions…</p>;
 	const { projects, unavailable } = board;
+	const expected = Math.max(projects.length, ...projects.map((p) => p.armedProjects ?? 0));
 	const active = projects.some((p) => p.session === filter) ? filter : "";
 	const entries = projects
 		.filter((p) => !active || active === p.session)
 		.flatMap((p) => p.cards.map((card) => ({ p, card })))
+		.filter(({ card }) => !stacks || !card.id.startsWith("item:"))
 		.filter(({ card: c }) =>
 			[c.title, c.tag, c.label, c.head, c.hint, c.detail]
 				.join(" ")
@@ -160,13 +167,18 @@ function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
 	return (
 		<>
 			{!!unavailable && <p role="alert">Some sessions could not be read. Check Pi on the build host.</p>}
+			{expected > projects.length && (
+				<p role="alert">
+					Showing {projects.length} of {expected} armed projects. Reload the remaining Pi sessions when idle.
+				</p>
+			)}
 			{!projects.length ? (
 				<p>No armed sessions connected. Open a project in Pi and turn Shepherd on.</p>
 			) : (
 				<>
 					<div className={styles.filters}>
 						<select aria-label="Project" value={active} onChange={(e) => setFilter(e.target.value)}>
-							<option value="">All projects · {projects.length}</option>
+							<option value="">Connected projects · {projects.length}</option>
 							{projects.map((p) => (
 								<option key={p.session} value={p.session}>
 									{p.name}
@@ -182,12 +194,10 @@ function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
 						/>
 					</div>
 					{!entries.length ? (
-						<p>No matching work.</p>
+						<p>{query ? "No matching work." : "No active work in this view."}</p>
 					) : stacks ? (
 						projects.map((p) => {
-							const cards = entries
-								.filter((e) => e.p === p && !e.card.id.startsWith("item:"))
-								.map((e) => e.card);
+							const cards = entries.filter((e) => e.p === p).map((e) => e.card);
 							return cards.length ? (
 								<section key={p.session}>
 									<h2>
@@ -207,7 +217,9 @@ function Inbox({ held, stacks }: { held: Connection; stacks: boolean }) {
 						})
 					) : (
 						<>
-							{!count && <p>Nothing needs your decision.</p>}
+							{!count && !unavailable && expected === projects.length && (
+								<p>No decisions pending in this view.</p>
+							)}
 							{groups.map((title, tier) => {
 								const rows = entries.filter((e) => e.card.tier === tier);
 								return rows.length ? (
@@ -302,7 +314,7 @@ function Entry({
 						key={c.gate.token}
 						held={held}
 						session={project.session}
-						id={c.id.slice(5)}
+						id={c.gate.flowId}
 						gate={c.gate}
 						notify={setNotice}
 					/>

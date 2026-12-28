@@ -3,21 +3,21 @@ import fs from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import type { Card, Project } from "../roam/model.ts";
-import { decisionHint, type DecisionRow } from "./decisions.ts";
+import type { DecisionRow } from "./decisions.ts";
 import type { ActionMenu } from "./flow/actions.ts";
 
 export function privateGate(menu?: ActionMenu): Card["gate"] {
 	const action = menu?.choices.find(a => a === "answer" || a === "revise");
-	if (action) return { action, token: createHash("sha256").update(JSON.stringify(menu)).digest("hex") };
+	if (menu && action) return { flowId: menu.flowId, action, token: createHash("sha256").update(JSON.stringify(menu)).digest("hex") };
 }
 
-export function deskCard(row: DecisionRow, menu?: ActionMenu): Card {
+export function deskCard(row: DecisionRow, hint: string, menu?: ActionMenu): Card {
 	const { id, tier, title, tag, label, pr, item, flow } = row;
-	const detail = [menu?.question ?? menu?.summary ?? item?.summary ?? flow?.detail,
+	const detail = [menu?.question ?? menu?.summary ?? item?.summary ?? (flow?.state === "working" ? undefined : flow?.detail),
 		...menu?.feedback?.map(f => `@${f.author}${f.path ? ` · ${f.path}` : ""}\n${f.body}`) ?? []]
 		.filter(s => s && s !== title).join("\n\n");
 	return {
-		id, tier, title, tag, label, hint: decisionHint(row), detail,
+		id, tier, title, tag, label, hint, detail,
 		repo: pr?.repo ?? item?.repo ?? flow!.repo, number: pr?.number ?? item?.prNumber ?? flow?.prNumber,
 		head: pr?.headRefName ?? item?.headRefName ?? flow?.branch, base: pr?.baseRefName ?? item?.baseRefName ?? flow?.baseBranch,
 		sha: pr?.headRefOid?.slice(0, 8) ?? item?.headSha.slice(0, 8),

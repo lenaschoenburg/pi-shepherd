@@ -32,6 +32,7 @@ test("only committed reports and adjacent charts are visible, never raw exports,
 	writeFileSync(join(dir, "README.md"), "dirty");
 	const { reports, read } = await library(cwd);
 	assert.equal(reports.length, 1);
+	assert.equal(reports[0].title, "Result");
 	assert.deepEqual(reports[0].figures, ["project/run-1/chart.png"]);
 	assert.equal(await read(reports[0].path), "# Result");
 	assert.equal(await read(reports[0].figures[0]), Buffer.from("chart").toString("base64"));

@@ -170,7 +170,53 @@
 	overflow: auto;
 }
 .figures img {
+	display: block;
 	width: 100%;
+}
+.figures figure > button {
+	padding: 0;
+	cursor: zoom-in;
+}
+.figures dialog {
+	max-width: 95vw;
+	max-height: 90vh;
+	border: 1px solid var(--line);
+	border-radius: 0.75rem;
+}
+.figures dialog::backdrop {
+	background: rgb(0 0 0 / 55%);
+}
+.figures dialog button {
+	position: sticky;
+	top: 0;
+	left: 0;
+	background: Canvas;
+}
+.figures dialog img {
+	width: auto;
+	max-width: none;
+}
+.filters select {
+	max-width: 100%;
+	min-width: 0;
+}
+.compare {
+	display: grid;
+	gap: 1.25rem;
+	grid-template-columns: 1fr 1fr;
+	margin-top: 1rem;
+}
+.compare article {
+	min-width: 0;
+	max-height: 70dvh;
+}
+@container (width < 48rem) {
+	.compare {
+		grid-template-columns: 100%;
+	}
+	.compare article {
+		max-height: 35dvh;
+	}
 }
 .shell article {
 	max-width: 100%;

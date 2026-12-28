@@ -16,10 +16,11 @@ export interface Card {
 	review?: string;
 	detail?: string;
 	draft?: string;
-	gate?: { action: "answer" | "revise"; token: string };
+	gate?: { flowId: string; action: "answer" | "revise"; token: string };
 }
 export interface Project {
 	name: string;
+	armedProjects?: number;
 	cards: Card[];
 }
 export interface Board {

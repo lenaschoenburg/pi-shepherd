@@ -27,6 +27,17 @@ export async function library(cwd = join(homedir(), "Projects")) {
 			blobs.set(path, sha);
 	}
 	const reports: Report[] = [];
+	const headings = new Map<string, string>();
+	// Use the first Markdown heading rather than presenting a wall of README filenames.
+	const { stdout: titles } = await git(
+		"git",
+		["grep", "-z", "-I", "-m1", "^# ", "HEAD", "--", "*/README.md", "*/Validation.md"],
+		options,
+	).catch(() => ({ stdout: "" }));
+	for (const line of titles.toString().split("\n")) {
+		const [path, title] = line.split("\0# ");
+		if (title) headings.set(path.slice(5), title.trim());
+	}
 	for (const path of blobs.keys()) {
 		if (!path.endsWith(".md")) continue;
 		const parts = path.split("/");
@@ -34,7 +45,7 @@ export async function library(cwd = join(homedir(), "Projects")) {
 		const figures = [...blobs.keys()].filter(
 			(p) => p.endsWith(".png") && p.slice(0, p.lastIndexOf("/")) === path.slice(0, path.lastIndexOf("/")),
 		);
-		reports.push({ path, title, figures });
+		reports.push({ path, title: headings.get(path) || title, figures });
 	}
 	return {
 		reports,

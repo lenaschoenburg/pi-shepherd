@@ -129,7 +129,7 @@ import {
 	type WorktreeInfo,
 } from "./types.ts";
 import { pickDecision, type InboxSelection } from "./inbox.ts";
-import { compactWidget, decisionRows } from "./decisions.ts";
+import { compactWidget, decisionHint, decisionRows } from "./decisions.ts";
 import { deskActivity, deskCard, serveDesk } from "./desk.ts";
 import { buildWorkspaceView, type SidebarViewMode } from "./view.ts";
 
@@ -1691,8 +1691,9 @@ export default function shepherdExtension(pi: ExtensionAPI) {
 			const owns = () => generation === myGen && ownsProjectDispatch();
 			stopDesk = serveDesk(deskDir, owns, async () => ({
 				name: epicConfig?.label ?? pi.getSessionName() ?? path.basename(projectRoot),
+				armedProjects: new Set(preNapPeer?.listLiveSessions().filter(s => s.armed).map(s => s.projectRoot)).size,
 				cards: await Promise.all(decisionRows(store, flowController.getActiveFlowViews()).map(async row =>
-					deskCard(row, row.flow?.state === "attention" ? await flowController.deskMenu(row.flow.flowId) : undefined))),
+					deskCard(row, decisionHint(row), row.flow?.state === "attention" ? await flowController.deskMenu(row.flow.flowId) : undefined))),
 			}), async (id, token, message) => {
 				lastShepherdActivityMs = Date.now();
 				syncSessionPresence();
